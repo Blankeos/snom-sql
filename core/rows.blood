@@ -109,6 +109,14 @@ pub fn Rows.append(mut r: Rows, more: Rows) {
     r.more = more.more
 }
 
+/// Keeps only the first `n` rows.
+pub fn Rows.cut(mut r: Rows, n: u64) {
+    let cells = n * r.cols.len()
+    if cells >= r.kinds.len() { return }
+    r.kinds.truncate(cells)
+    r.ends.truncate(cells)
+}
+
 /// How many bytes of memory the cells take.
 pub fn Rows.weight(r: Rows) -> u64 { r.text.len() + r.ends.len() * 9 }
 
@@ -132,3 +140,10 @@ pub struct Outcome {
     sql: str = ""
     took_ns: u64 = 0
 }
+
+/// A whole number, or nothing.
+pub fn whole(text: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(text)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+pub fn bytes_of(text: str) -> Vec<u8> { let b: [u8] = text; b.to_vec() }

@@ -1,0 +1,101 @@
+/// The one way the rest of the app talks to a database, whatever it is.
+namespace snom
+
+/// An open connection. Exactly one of the drivers is in place.
+pub struct Db {
+    engine: Engine
+    /// What the server calls itself, with its version.
+    greeting: str = ""
+    priv pg: Vec<PgDb>
+}
+
+pub fn Db.open(p: Profile, password: str) -> Db needs { Line } fails { Fault } {
+    let d = Db { engine: p.engine, pg: [] }
+    errdefer d.close()
+    match p.engine.traits().speech {
+        .Pg => d.pg.push(PgDb.open(p, password)?)
+        _ => fail Fault { text: "${p.engine.name()} is not ready yet", gone: true }
+    }
+    d.greeting = d.hello() ?? ""
+    d
+}
+
+pub fn Db.close(move d: Db) needs { Line } {
+    for x in move d.pg { x.close() }
+}
+
+/// Runs one statement and gives back at most `limit` rows. 0 means all.
+pub fn Db.run(mut d: Db, sql: str, args: Vec<Option<str>>, limit: u64) -> Outcome needs { Line } fails { Fault } {
+    let began = std.sys.Clock.now()
+    let o = if !d.pg.is_empty() { d.pg[0].run(sql, args, limit)? }
+    else { fail Fault.lost("The connection is closed") }
+    o.took_ns = std.sys.Clock.now() - began
+    o
+}
+
+/// The first cell of a small question.
+pub fn Db.word(mut d: Db, sql: str) -> str needs { Line } fails { Fault } { d.run(sql, [], 1)?.rows.cell(0, 0) }
+
+priv fn Db.hello(mut d: Db) -> str needs { Line } fails { Fault } {
+    match d.engine.traits().speech {
+        .Pg => { let v = d.word("SELECT version()")?; first_words(v) }
+        _ => ""
+    }
+}
+
+/// `PostgreSQL 17.2 on aarch64…` is enough at `PostgreSQL 17.2`.
+priv fn first_words(text: str) -> str {
+    let end = try { text.find(" on ")? } catch { NotFound { .. } => text.len() }
+    let cut = try { text[0..end].find("(")? } catch { NotFound { .. } => end }
+    text[0..cut].trim().clone()
+}
+
+/// Runs orders as one: all of them, or none. Gives back how many rows changed.
+pub fn Db.apply(mut d: Db, orders: Vec<Order>) -> u64 needs { Line } fails { Fault } {
+    let whole_or_none = d.engine.traits().transactions
+    let (begin, commit, back) = match d.engine.traits().speech {
+        .Tds => ("BEGIN TRANSACTION", "COMMIT", "ROLLBACK")
+        .Oracle | .Fire => ("", "COMMIT", "ROLLBACK")
+        .MySql => ("START TRANSACTION", "COMMIT", "ROLLBACK")
+        _ => ("BEGIN", "COMMIT", "ROLLBACK")
+    }
+    let total: u64 = 0
+    if whole_or_none && begin.len() > 0 { let _ = d.run(begin, [], 0)? }
+    let wrong: Option<Fault> = .None
+    for o in orders {
+        let r = try { d.run(o.sql, o.args, 0)? } catch { f => { wrong = .Some(f); break } }
+        if r.changed is .Some(n) {
+            total += n
+            if o.single && n != 1 {
+                let text = if n == 0 { "A row changed or disappeared since it was loaded" } else { "One change would have touched ${n} rows" }
+                wrong = .Some(Fault { text, hint: "Nothing was saved. Reload the table and try again." })
+                break
+            }
+        }
+    }
+    if wrong is .Some(f) {
+        if whole_or_none && !f.gone { try { let _ = d.run(back, [], 0)? } catch { Fault { .. } => () } }
+        fail f
+    }
+    if whole_or_none { let _ = d.run(commit, [], 0)? }
+    total
+}
+
+/// One page of a table. The extra row that proves there is a next page is taken off.
+pub fn Db.page(mut d: Db, a: Ask, shape: Shape) -> Outcome needs { Line } fails { Fault } {
+    let o = a.order(d.engine, shape.fields, shape.keys())
+    let r = d.run(o.sql, o.args, 0)?
+    r.rows.more = r.rows.count() > a.limit
+    if r.rows.more { r.rows.cut(a.limit) }
+    // The table knows its types better than the reply does.
+    for i in 0..r.rows.cols.len() {
+        if shape.field(r.rows.cols[i].name) is .Some(f) { r.rows.cols[i].type_name = f.type_name.clone() }
+    }
+    r
+}
+
+pub fn Db.count(mut d: Db, a: Ask, shape: Shape) -> u64 needs { Line } fails { Fault } {
+    let o = a.count_order(d.engine, shape.fields)
+    let r = d.run(o.sql, o.args, 1)?
+    whole(r.rows.cell(0, 0)) ?? 0
+}

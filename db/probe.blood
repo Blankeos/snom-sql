@@ -1,0 +1,145 @@
+/// `snom-sql --probe URL`: puts one real database through everything the app needs from it.
+/// It makes a table called `snom_probe`, uses it, and drops it again.
+namespace snom
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("${line}\n") ?? () }
+
+priv fn grid(o: Outcome) needs { std.sys.Stdio } {
+    let names: Vec<str> = []
+    for c in o.rows.cols { names.push("${c.name}:${c.type_name}") }
+    if !names.is_empty() { say("    ${std.text.join(names, " | ")}") }
+    for r in 0..std.num.min<u64>(o.rows.count(), 12) {
+        let cells: Vec<str> = []
+        for c in 0..o.rows.width() { cells.push(o.rows.value(r, c) ?? "∅") }
+        say("    ${std.text.join(cells, " | ")}")
+    }
+    let changed = if o.changed is .Some(n) { "${n} changed" } else { "" }
+    say("    (${o.rows.count()} rows${if o.rows.more { "+" } else { "" }}, ${changed} ${o.note}, ${o.took_ns / 1000} µs)")
+}
+
+/// `--query URL SQL`: runs statements and prints what they give.
+pub fn query(url: str, sql: str, limit: u64) -> u8 needs { Line, std.sys.Stdio } {
+    let .Some(p) = read_url(url) else { say("That is not a connection URL"); return 2 }
+    try {
+        let d = Db.open(p.profile, p.password)?
+        errdefer d.close()
+        for s in statements(sql, p.profile.engine) { grid(d.run("${sql[s.at..s.end]}", [], limit)?) }
+        d.close()
+        0
+    } catch { f => { say("FAILED ${f.text} ${f.hint} ${f.code} at ${f.at}"); 1 } }
+}
+
+pub fn probe(url: str) -> u8 needs { Line, std.sys.Stdio } {
+    let .Some(p) = read_url(url) else { say("That is not a connection URL"); return 2 }
+    try { probe_all(p.profile, p.password)?; 0 } catch { f => { say("FAILED ${f.text} | ${f.hint} | ${f.code}"); 1 } }
+}
+
+priv fn expect(good: bool, what: str) needs { std.sys.Stdio } fails { Fault } {
+    if !good { fail Fault.of("not as expected: ${what}") }
+    say("  ok ${what}")
+}
+
+priv fn probe_all(p: Profile, password: str) needs { Line, std.sys.Stdio } fails { Fault } {
+    let began = std.sys.Clock.now()
+    let d = Db.open(p, password)?
+    errdefer d.close()
+    say("${d.greeting} in ${(std.sys.Clock.now() - began) / 1000} µs")
+    let e = p.engine
+    let t = e.traits()
+    if t.sql { probe_sql(mut d, e)? }
+    d.close()
+}
+
+priv fn probe_sql(mut d: Db, e: Engine) needs { Line, std.sys.Stdio } fails { Fault } {
+    let speech = e.traits().speech
+    try { let _ = d.run("DROP TABLE snom_probe", [], 0)? } catch { f => if f.gone { fail f } }
+    let text = match speech { .Pg | .Sqlite | .Hrana | .Duck => "text", .Click => "Nullable(String)", .Tds => "nvarchar(200)", .Big => "STRING", .Oracle => "VARCHAR2(200)", _ => "varchar(200)" }
+    let big = match speech { .Oracle => "NUMBER(19)", .Click => "Int64", .Big => "INT64", _ => "bigint" }
+    let dec = match speech { .Click => "Nullable(Decimal(30, 10))", .Big => "BIGNUMERIC", .Oracle => "NUMBER(30, 10)", .Fire => "decimal(18, 10)", _ => "decimal(30, 10)" }
+    let when = match speech { .Tds => "datetime2", .Click => "Nullable(DateTime64(6))", .MySql => "datetime(6)", _ => "timestamp" }
+    let tail = if speech is .Click { " ENGINE = MergeTree ORDER BY id" } else { "" }
+    let key = if speech is .Click { "id ${big}" } else { "id ${big} NOT NULL PRIMARY KEY" }
+    let _ = d.run("CREATE TABLE snom_probe (${key}, words ${text}, price ${dec}, seen ${when})${tail}", [], 0)?
+    say("  ok made a table")
+    let seen: Option<Thing> = .None
+    for x in d.things()? { if std.text.ascii_lower_str(x.name) == "snom_probe" { seen = .Some(x.clone()) } }
+    let .Some(thing) = seen else { fail Fault.of("the new table is not in the list") }
+    let shape = d.shape(thing)?
+    let kinds: Vec<str> = []
+    for f in shape.fields { kinds.push("${f.name} ${f.type_name}${if f.key > 0 { " key" } else { "" }}${if f.nullable { "" } else { " not null" }}") }
+    say("  ok shape: ${std.text.join(kinds, ", ")}")
+    expect(shape.keys().len() == 1, "the primary key is known")?
+
+    // New rows through the grid's own path.
+    let cols: Vec<Column> = []
+    for f in shape.fields { cols.push(Column { name: f.name.clone(), type_name: f.type_name.clone(), kind: f.kind }) }
+    let target = Target { engine: e, schema: thing.schema.clone(), table: thing.name.clone(), cols, keys: [0] }
+    let odd = "it's \"né\" 雪\\ ${"$$"}1 ? \n--;"
+    let draft = Draft {}
+    draft.fresh.push([.Text { text: "9007199254740993" }, .Text { text: odd.clone() }, .Text { text: "12345678.0123456789" }, .Text { text: "2026-02-03 04:05:06.789" }])
+    draft.fresh.push([.Text { text: "2" }, .Null, .Null, .Null])
+    draft.fresh.push([.Text { text: "3" }, .Text { text: "" }, .Text { text: "-1" }, .Null])
+    let _ = d.apply(draft.orders(target, Rows {})?)?
+    say("  ok three rows added")
+    let ask = Ask { thing: thing.clone(), sorts: [By { col: shape.fields[0].name.clone(), down: true }], limit: 2 }
+    let page = d.page(ask, shape)?
+    grid(page)
+    expect(page.rows.count() == 2 && page.rows.more, "a page of two, and more to come")?
+    expect(page.rows.cell(0, 0) == "9007199254740993", "a big whole number survives")?
+    expect(page.rows.cell(0, 1) == odd, "quotes, new lines and snow survive")?
+    expect(page.rows.cell(0, 2).starts_with("12345678.0123456789"), "a decimal keeps every digit")?
+    expect(page.rows.cell(0, 3).starts_with("2026-02-03"), "a time reads as a time")?
+    let next = d.page(Ask { thing: thing.clone(), sorts: ask.sorts.clone(), limit: 2, offset: 2 }, shape)?
+    expect(next.rows.count() == 1 && !next.rows.more && next.rows.is_null(0, 1), "the second page ends, with a NULL")?
+    let has = d.page(Ask { thing: thing.clone(), filters: [Filter { col: shape.fields[1].name.clone(), op: .Has, text: "NÉ".clone() }] }, shape)?
+    say("  -- contains, other case: ${has.rows.count()} row")
+    let some = d.page(Ask { thing: thing.clone(), filters: [Filter { col: shape.fields[1].name.clone(), op: .Has, text: "\\ $$1" }] }, shape)?
+    expect(some.rows.count() == 1, "a filter takes odd characters literally")?
+    let in_ = d.page(Ask { thing: thing.clone(), filters: [Filter { col: shape.fields[0].name.clone(), op: .In, text: "2, 3" }] }, shape)?
+    expect(in_.rows.count() == 2, "is one of")?
+    expect(d.count(Ask { thing: thing.clone() }, shape)? == 3, "counting")?
+
+    // Change one, remove one.
+    let all = d.page(Ask { thing: thing.clone(), sorts: [By { col: shape.fields[0].name.clone() }] }, shape)?
+    let change = Draft {}
+    change.set(all.rows, 0, 1, .Text { text: "changed" })
+    change.set(all.rows, 0, 2, .Text { text: "0.5" })
+    change.toggle_gone(1)
+    say("    ${change.orders(target, all.rows)?[0].preview(e)}")
+    let _ = d.apply(change.orders(target, all.rows)?)?
+    let after = d.page(Ask { thing: thing.clone(), sorts: [By { col: shape.fields[0].name.clone() }] }, shape)?
+    grid(after)
+    expect(after.rows.count() == 2 && after.rows.cell(0, 1) == "changed", "one changed, one removed")?
+
+    if e.traits().transactions {
+        // The second order cannot work, so the first must not stay.
+        let bad: Vec<Order> = [
+            Order { sql: "UPDATE ${e.path(thing.schema, thing.name)} SET ${e.ident(shape.fields[1].name)} = 'no' WHERE ${e.ident(shape.fields[0].name)} = 2", single: true },
+            Order { sql: "UPDATE ${e.path(thing.schema, thing.name)} SET ${e.ident(shape.fields[1].name)} = 'no' WHERE ${e.ident(shape.fields[0].name)} = 777", single: true },
+        ]
+        let refused = try { let _ = d.apply(bad)?; false } catch { f => { say("    ${f.text}"); true } }
+        let same = d.page(Ask { thing: thing.clone(), sorts: [By { col: shape.fields[0].name.clone() }] }, shape)?
+        expect(refused && same.rows.cell(0, 1) == "changed", "a half-done change is undone")?
+    }
+    let wrong = try { let _ = d.run("SELECT nothing_here FROM snom_probe", [], 10)?; Fault.of("") } catch { f => f }
+    say("    ${wrong.text} [${wrong.code}] at ${wrong.at}")
+    expect(wrong.text.len() > 0 && !wrong.gone, "a mistake is explained and the connection lives")?
+
+    // Stop something slow, then go on using the connection.
+    let slow = match speech {
+        .Pg => "SELECT pg_sleep(20)", .MySql => "SELECT sleep(20)", .Tds => "WAITFOR DELAY '00:00:20'"
+        .Click => "SELECT sleepEachRow(1) FROM numbers(20) SETTINGS max_block_size = 1"
+        .Sqlite | .Hrana | .Duck => "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3000000000) SELECT count(*) FROM c"
+        _ => ""
+    }
+    if slow.len() > 0 {
+        let from = std.sys.Clock.now()
+        let ended = provide { Stop.After(from + 400_000_000) } { try { let _ = d.run(slow, [], 10)?; "finished" } catch { f => f.text } }
+        let took = (std.sys.Clock.now() - from) / 1_000_000
+        say("    ${ended} after ${took} ms")
+        expect(ended == "Stopped" && took < 6000, "a slow statement stops")?
+        expect(d.count(Ask { thing: thing.clone() }, shape)? == 2, "and the connection still works")?
+    }
+    let _ = d.run("DROP TABLE snom_probe", [], 0)?
+    say("  ok cleaned up")
+}

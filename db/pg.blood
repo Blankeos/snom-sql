@@ -1,0 +1,321 @@
+/// PostgreSQL's wire protocol, version 3. Also CockroachDB, Redshift, Greengage and the other compatibles.
+///
+/// Message layouts come from Blood's `pg` package. The session is our own: it adds MD5 logins, IPv6,
+/// TLS 1.2, a row limit and stopping a statement without losing the connection.
+namespace snom
+
+pub struct PgDb {
+    priv w: Wire
+    priv engine: Engine
+    priv pid: u32 = 0
+    priv secret: u32 = 0
+    /// What the server said about itself, like `server_version`.
+    said: Map<str, str>
+    /// Types that are not built in, by number.
+    priv types: Map<u32, str>
+    /// In a transaction: `I` no, `T` yes, `E` yes and it failed.
+    state: u8 = 'I'
+}
+
+priv fn pg_wrong(e: pg.Error) -> Fault { Fault.odd("${e}") }
+
+priv fn pg_fault(e: pg.ServerError) -> Fault {
+    let hint = if e.hint.len() > 0 { e.hint.clone() } else { e.detail.clone() }
+    if e.hint.len() > 0 && e.detail.len() > 0 { hint = "${e.detail}\n${e.hint}" }
+    Fault { text: e.message.clone(), hint, code: e.code.clone(), at: e.position.to_u64(), gone: e.severity == "FATAL" || e.severity == "PANIC" }
+}
+
+pub fn PgDb.open(p: Profile, password: str) -> PgDb needs { Line } fails { Fault } {
+    let w = pg_dial(p)?
+    let d = PgDb { w, engine: p.engine, said: Map.new(), types: Map.new() }
+    errdefer d.w.close()
+    let out: Vec<u8> = []
+    let user = if p.user.len() > 0 { p.user.clone() } else { p.engine.traits().user }
+    let options = p.option("options")
+    try { pg.encode_startup(pg.StartupParams { user: user.clone(), database: p.database.clone(), application_name: "snom-sql", options }, mut out)? } catch { e => fail pg_wrong(e) }
+    d.w.patience_ms = 20000
+    d.w.send(out.view_of())?
+    d.login(user, password)?
+    d.w.patience_ms = 0
+    d
+}
+
+/// Connects, and encrypts when the profile asks for it.
+priv fn pg_dial(p: Profile) -> Wire needs { Line } fails { Fault } {
+    let w = Wire.dial(p.host, p.port, 10000)?
+    if p.secure is .Off { return w }
+    errdefer w.close()
+    w.patience_ms = 15000
+    if !pg_offer(mut w)? {
+        if p.secure is .Try { return w }
+        fail Fault { text: "The server does not offer an encrypted connection", hint: "Turn SSL off for this connection, or ask whoever runs the server.", gone: true }
+    }
+    if !(p.secure is .Check) { w.secure_mac(false)?; return w }
+    let done = try { w.secure(.Check)?; true } catch { Fault { .. } => false }
+    if done { return w }
+    // Not TLS 1.3, or a certificate only this Mac trusts. The Mac decides.
+    let again = Wire.dial(p.host, p.port, 10000)?
+    let old = std.mem.replace(mut w, move again)
+    old.close()
+    w.patience_ms = 15000
+    if !pg_offer(mut w)? { fail Fault.lost("The server stopped offering encryption") }
+    w.secure_mac(true)?
+    w
+}
+
+priv fn pg_offer(mut w: Wire) -> bool needs { Line } fails { Fault } {
+    let ask: Vec<u8> = []
+    pg.encode_ssl_request(mut ask)
+    w.send(ask.view_of())?
+    let a = w.take(1)?
+    a[0] == 'S'
+}
+
+priv fn PgDb.login(mut d: PgDb, user: str, password: str) needs { Line } fails { Fault } {
+    let scram: Vec<pg.ScramClient> = []
+    while true {
+        let m = d.next()?
+        let out: Vec<u8> = []
+        match m {
+            .AuthOk => {}
+            .AuthCleartext => {
+                if !d.w.secured { fail Fault { text: "The server wants the password in plain text", hint: "Turn SSL on for this connection first.", gone: true } }
+                try { pg.encode_password(password, mut out)? } catch { e => fail pg_wrong(e) }
+            }
+            .AuthMd5 { salt } => {
+                let inner = std.enc.hex_str(std.crypto.md5("${password}${user}"))
+                let salted: Vec<u8> = []
+                let half: [u8] = inner
+                for b in half { salted.push(b) }
+                for b in salt { salted.push(b) }
+                try { pg.encode_password("md5${std.enc.hex_str(std.crypto.md5(salted.view_of()))}", mut out)? } catch { e => fail pg_wrong(e) }
+            }
+            .AuthSasl { mechanisms } => {
+                if !mechanisms.contains("SCRAM-SHA-256") { fail Fault.lost("The server wants a login method this app does not know: ${std.text.join(mechanisms, ", ")}") }
+                let nonce = std.enc.hex_str((try { std.sys.Random.bytes(18)? } catch { _ => fail Fault.lost("No random numbers") }).view_of())
+                try {
+                    let (sc, first) = pg.ScramClient.client_first(nonce)?
+                    scram.push(sc)
+                    pg.encode_sasl_initial_response("SCRAM-SHA-256", first, mut out)?
+                } catch { e => fail pg_wrong(e) }
+            }
+            .AuthSaslContinue { data } => {
+                try {
+                    if !scram.is_empty() { pg.encode_sasl_response(scram[0].handle_server_first(password, std.text.from_utf8_lossy(data.view_of()))?, mut out)? }
+                } catch { e => fail pg_wrong(e) }
+            }
+            .AuthSaslFinal { data } => {
+                try {
+                    if !scram.is_empty() { scram[0].verify_server_final(std.text.from_utf8_lossy(data.view_of()))? }
+                } catch { _ => fail Fault.lost("The server could not prove that it knows the password") }
+            }
+            .AuthUnknown(n) => fail Fault { text: "The server wants a login method this app does not know", hint: "Method ${n}, perhaps Kerberos.", gone: true }
+            .ParameterStatus { name, value } => { let _ = d.said.insert(name, value) }
+            .BackendKeyData { pid, secret_key } => { d.pid = pid; d.secret = secret_key }
+            .ReadyForQuery { .. } => return
+            .ErrorResponse(e) => { let f = pg_fault(e); f.gone = true; fail f }
+            _ => {}
+        }
+        if !out.is_empty() { d.w.send(out.view_of())? }
+    }
+}
+
+/// Reads one message's head: its tag and how long its body is.
+priv fn PgDb.head(mut d: PgDb) -> (u8, u64) needs { Line } fails { Fault } {
+    d.w.need(5)?
+    let h = d.w.peek(5)
+    let tag = h[0]
+    let n = (h[1].to_u64() << 24) | (h[2].to_u64() << 16) | (h[3].to_u64() << 8) | h[4].to_u64()
+    if n < 4 || n > 1_100_000_000 { fail Fault.odd("a message of ${n} bytes") }
+    d.w.skip(5)
+    d.w.need(n - 4)?
+    (tag, n - 4)
+}
+
+priv fn PgDb.next(mut d: PgDb) -> pg.BackendMsg needs { Line } fails { Fault } {
+    let (tag, n) = d.head()?
+    d.body(tag, n)?
+}
+
+priv fn PgDb.body(mut d: PgDb, tag: u8, n: u64) -> pg.BackendMsg fails { Fault } {
+    let m = try { pg.decode_backend(tag, d.w.peek(n))? } catch { e => fail pg_wrong(e) }
+    d.w.skip(n)
+    m
+}
+
+/// The names of the types every Postgres has.
+priv fn pg_builtin(oid: u32) -> str {
+    match oid {
+        16 => "bool", 17 => "bytea", 18 => "char", 19 => "name", 20 => "int8", 21 => "int2", 23 => "int4", 25 => "text", 26 => "oid"
+        114 => "json", 142 => "xml", 600 => "point", 650 => "cidr", 700 => "float4", 701 => "float8", 705 => "unknown", 790 => "money"
+        829 => "macaddr", 869 => "inet", 1000 => "bool[]", 1005 => "int2[]", 1007 => "int4[]", 1009 => "text[]", 1015 => "varchar[]", 1016 => "int8[]"
+        1021 => "float4[]", 1022 => "float8[]", 1042 => "bpchar", 1043 => "varchar", 1082 => "date", 1083 => "time", 1114 => "timestamp"
+        1184 => "timestamptz", 1186 => "interval", 1231 => "numeric[]", 1266 => "timetz", 1560 => "bit", 1562 => "varbit", 1700 => "numeric"
+        2249 => "record", 2950 => "uuid", 2951 => "uuid[]", 3802 => "jsonb", 3614 => "tsvector", 3904 => "int4range", 3910 => "tstzrange"
+        _ => ""
+    }
+}
+
+priv fn PgDb.type_name(d: PgDb, oid: u32) -> str {
+    let known = pg_builtin(oid)
+    if known.len() > 0 { return known }
+    if d.types.get_view(oid) is .Some(t) { return "${t}" }
+    ""
+}
+
+/// Runs one statement. `limit` 0 means every row.
+pub fn PgDb.run(mut d: PgDb, sql: str, args: Vec<Option<str>>, limit: u64) -> Outcome needs { Line } fails { Fault } {
+    let out: Vec<u8> = []
+    let params: Vec<pg.Param> = []
+    for a in args { params.push(pg.Param { oid: 0, binary: false, bytes: match a { .Some(t) => Option<Vec<u8>>.Some(bytes_of(t)), .None => .None } }) }
+    let limited = std.num.min<u64>(limit, 2_000_000_000).to_u32()
+    try {
+        pg.encode_parse("", sql, [], mut out)?
+        pg.encode_bind_params("", "", params, mut out)?
+        pg.encode_describe('P', "", mut out)?
+        pg.encode_execute("", limited, mut out)?
+        pg.encode_sync(mut out)
+    } catch { e => fail pg_wrong(e) }
+    d.w.send(out.view_of())?
+    let got = Outcome { sql: sql.clone() }
+    let fault: Option<Fault> = .None
+    let strange: Vec<(u64, u32)> = []
+    let asked = false
+    while true {
+        let head: Option<(u8, u64)> = try { .Some(d.head()?) } catch {
+            f => {
+                if asked || f.text != "Stopped" { fail f }
+                .None
+            }
+        }
+        let (tag, n) = match head {
+            .Some(h) => h
+            .None => {
+                // Ask the server to stop, then read on until it has.
+                asked = true
+                d.stop()?
+                provide { Stop.Never } { d.w.patience_ms = 5000; d.drain()? }
+                d.w.patience_ms = 0
+                fail Fault { text: "Stopped" }
+            }
+        }
+        if tag == 'D' {
+            pg_row(d.w.peek(n), mut got.rows)?
+            d.w.skip(n)
+            continue
+        }
+        match d.body(tag, n)? {
+            .RowDescription { fields } => {
+                let cols: Vec<Column> = []
+                for f in fields {
+                    let ty = d.type_name(f.type_oid)
+                    if ty.len() == 0 { strange.push((cols.len(), f.type_oid)) }
+                    cols.push(Column { name: f.name.clone(), kind: kind_of_type(ty), type_name: ty })
+                }
+                got.rows = Rows.new(move cols)
+            }
+            .CommandComplete { tag: word } => pg_done(word, mut got)
+            .PortalSuspended => got.rows.more = true
+            .ErrorResponse(e) => if fault is .None { fault = .Some(pg_fault(e)) }
+            .NoticeResponse(e) => got.note = if got.note.len() > 0 { "${got.note}\n${e.message}" } else { e.message.clone() }
+            .ParameterStatus { name, value } => { let _ = d.said.insert(name, value) }
+            .CopyInResponse { .. } => {
+                let no: Vec<u8> = []
+                try { pg.encode_copy_fail("COPY from this app is not supported", mut no)?; pg.encode_sync(mut no) } catch { e => fail pg_wrong(e) }
+                d.w.send(no.view_of())?
+            }
+            .ReadyForQuery { status } => { d.state = pg_state(status); break }
+            _ => {}
+        }
+    }
+    if fault is .Some(f) { fail f }
+    if !strange.is_empty() { d.learn(strange, mut got)? }
+    got
+}
+
+priv fn pg_state(s: pg.TxStatus) -> u8 { match s { .Idle => 'I', .InTx => 'T', _ => 'E' } }
+
+/// Finds out the names of types that are not built in.
+priv fn PgDb.learn(mut d: PgDb, strange: Vec<(u64, u32)>, mut got: Outcome) needs { Line } fails { Fault } {
+    let ids: Vec<str> = []
+    for s in strange { ids.push("${s.1}") }
+    if d.state != 'E' {
+        let r = d.run("SELECT oid::text, typname, typcategory::text FROM pg_catalog.pg_type WHERE oid IN (${std.text.join(ids, ",")})", [], 0)?
+        for i in 0..r.rows.count() {
+            let name = r.rows.cell(i, 1)
+            if r.rows.cell(i, 2) == "A" && name.starts_with("_") { name = "${name[1..]}[]" }
+            let _ = d.types.insert((whole(r.rows.cell(i, 0)) ?? 0).to_u32(), name)
+        }
+    }
+    for s in strange {
+        let t = d.type_name(s.1)
+        got.rows.cols[s.0].kind = kind_of_type(t)
+        got.rows.cols[s.0].type_name = t
+    }
+}
+
+/// `INSERT 0 5`, `UPDATE 3`, `CREATE TABLE`.
+priv fn pg_done(word: str, mut got: Outcome) {
+    let last = ""
+    for w in word.split(" ") { last = w.clone() }
+    if word.starts_with("SELECT") || word.starts_with("SHOW") || word.starts_with("FETCH") { return }
+    if whole(last) is .Some(n) { got.changed = .Some(n) }
+    if got.note.len() == 0 { got.note = word.clone() }
+}
+
+/// One row, straight from the buffer into the grid.
+priv fn pg_row(b: [u8], mut rows: Rows) fails { Fault } {
+    if b.len() < 2 { fail Fault.odd("a short row") }
+    let n = (b[0].to_u64() << 8) | b[1].to_u64()
+    if n != rows.cols.len() { fail Fault.odd("a row of ${n} cells") }
+    let i: u64 = 2
+    for c in 0..n {
+        if i + 4 > b.len() { fail Fault.odd("a short row") }
+        let len = (b[i].to_u64() << 24) | (b[i + 1].to_u64() << 16) | (b[i + 2].to_u64() << 8) | b[i + 3].to_u64()
+        i += 4
+        if len == 0xFFFFFFFF { rows.put_null(); continue }
+        if i + len > b.len() { fail Fault.odd("a short row") }
+        let cell = b[i..i + len]
+        let kind = rows.cols[c].kind
+        if kind == BYTES && len >= 2 && cell[0] == '\\' && cell[1] == 'x' {
+            rows.text.push_str("0x")
+            rows.put(BYTES, cell[2..])
+        } else if kind == BOOL && len == 1 { rows.put_str(BOOL, if cell[0] == 't' { "true" } else { "false" }) }
+        else { rows.put(kind, cell) }
+        i += len
+    }
+}
+
+/// Asks the server, over a second connection, to stop what this one is doing.
+priv fn PgDb.stop(d: PgDb) needs { Line } fails { Fault } {
+    provide { Stop.Never } {
+        let w = Wire.dial(d.w.host, d.w.port, 4000)?
+        errdefer w.close()
+        if d.w.secured {
+            w.patience_ms = 4000
+            if pg_offer(mut w)? { w.secure_mac(false)? }
+        }
+        let b = std.bytes.Bytes.new()
+        for v in [16u32, 80877102u32, d.pid, d.secret] {
+            b.push_byte((v >> 24).to_u8()); b.push_byte(((v >> 16) & 255).to_u8()); b.push_byte(((v >> 8) & 255).to_u8()); b.push_byte((v & 255).to_u8())
+        }
+        w.send(b.view_of())?
+        w.close()
+    }
+}
+
+/// Reads and drops everything up to the point where the server is ready again.
+priv fn PgDb.drain(mut d: PgDb) needs { Line } fails { Fault } {
+    while true {
+        let (tag, n) = d.head()?
+        if tag == 'Z' { d.state = if n > 0 { d.w.peek(1)[0] } else { 'I' }; d.w.skip(n); return }
+        d.w.skip(n)
+    }
+}
+
+pub fn PgDb.close(move d: PgDb) needs { Line } {
+    let bye: Vec<u8> = []
+    pg.encode_terminate(mut bye)
+    try { d.w.send(bye.view_of())? } catch { Fault { .. } => () }
+    d.w.close()
+}

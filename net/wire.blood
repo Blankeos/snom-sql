@@ -362,3 +362,8 @@ pub fn Wire.take(mut w: Wire, n: u64) -> Vec<u8> needs { Line } fails { Fault } 
     w.skip(n)
     out
 }
+
+/// Stops by itself at a moment. For trying out what stopping does.
+pub layer Stop.After(at_ns: u64): Stop needs { std.sys.Clock } {
+    fn asked() -> bool { std.sys.Clock.now() > at_ns }
+}
