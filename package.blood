@@ -1,0 +1,24 @@
+/// snom-sql: a small, keyboard-first database app.
+Package {
+    name: "snom"
+    version: "0.1.0"
+    toolchain: "0.0.23"
+    entry: "snom.main"
+    ffi: Ffi {
+        symbols: ["snom_*"]
+        macos: Link {
+            c_sources: ["mac/shell.m", "mac/tls.m"]
+            c_flags: ["-fobjc-arc", "-Wall", "-Wextra", "-Werror"]
+            frameworks: ["AppKit", "Security"]
+        }
+    }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "redis", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+}
