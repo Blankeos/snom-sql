@@ -1,0 +1,124 @@
+namespace snom
+
+priv fn ready(version: u64) -> Talk {
+    let t = Talk { rules: "RULES", text: "TEXT", room: "/room", version }
+    let _ = t.hello()
+    let _ = t.hear("{\"id\":1,\"result\":{\"protocolVersion\":${version},\"agentInfo\":{\"name\":\"fake\"}}}")
+    let _ = t.hear("{\"id\":2,\"result\":{\"sessionId\":\"s1\"}}")
+    t
+}
+
+priv fn update(what: str) -> str { "{\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{${what}}}}" }
+
+test "an agent is offered no files, no terminal and no servers" {
+    let t = Talk { rules: "RULES", text: "TEXT", room: "/room" }
+    let hello = t.hello()
+    assert hello.contains("\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false")
+    let next = t.hear("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"x\",\"title\":\"Some Agent\"}}}")
+    assert next.len() == 1 && next[0].contains("\"cwd\":\"/room\",\"mcpServers\":[]") && next[0].contains("\"disableBuiltInTools\":true")
+    assert t.name == "Some Agent"
+    let ask = t.hear("{\"id\":2,\"result\":{\"sessionId\":\"s1\"}}")
+    assert ask == ["{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"s1\",\"prompt\":[{\"type\":\"text\",\"text\":\"RULES\\n\\nTEXT\"}]}}"]
+}
+
+test "the rules go into the agent's own when it takes them" {
+    let t = Talk { rules: "RULES", text: "TEXT", room: "/room" }
+    let _ = t.hello()
+    let next = t.hear("{\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"sessionCapabilities\":{\"systemPrompt\":{}}}}}")
+    assert next[0].contains("\"systemPrompt\":{\"mode\":\"append\",\"content\":[{\"type\":\"text\",\"text\":\"RULES\"}]}")
+    let ask = t.hear("{\"id\":2,\"result\":{\"sessionId\":\"s1\"}}")
+    assert ask[0].contains("\"text\":\"TEXT\"") && !ask[0].contains("RULES")
+}
+
+test "the mode that can do least is picked, and then the model" {
+    let t = Talk { rules: "", text: "TEXT", room: "/", model: "small" }
+    let _ = t.hello()
+    let _ = t.hear("{\"id\":1,\"result\":{\"protocolVersion\":1}}")
+    let options = "\"configOptions\":[{\"id\":\"mode\",\"category\":\"mode\",\"currentValue\":\"auto\",\"options\":[{\"value\":\"auto\"},{\"value\":\"plan\"},{\"value\":\"read-only\"}]},{\"id\":\"model\",\"category\":\"model\",\"currentValue\":\"big\",\"options\":[{\"group\":\"g\",\"options\":[{\"value\":\"big\",\"name\":\"Big\"},{\"value\":\"m-2\",\"name\":\"The Small One\"}]}]}]"
+    let mode = t.hear("{\"id\":2,\"result\":{\"sessionId\":\"s1\",${options}}}")
+    assert mode[0].contains("\"configId\":\"mode\",\"type\":\"id\",\"value\":\"read-only\"")
+    let model = t.hear("{\"id\":3,\"result\":{${options}}}")
+    assert model[0].contains("\"configId\":\"model\",\"type\":\"id\",\"value\":\"m-2\"")
+    assert t.hear("{\"id\":4,\"result\":{${options}}}")[0].contains("session/prompt")
+}
+
+test "older agents have modes of their own, and one that will not change is asked anyway" {
+    let t = Talk { rules: "", text: "TEXT", room: "/" }
+    let _ = t.hello()
+    let _ = t.hear("{\"id\":1,\"result\":{\"protocolVersion\":1}}")
+    let mode = t.hear("{\"id\":2,\"result\":{\"sessionId\":\"s1\",\"modes\":{\"currentModeId\":\"default\",\"availableModes\":[{\"id\":\"default\"},{\"id\":\"bypassPermissions\"},{\"id\":\"plan\"}]}}}")
+    assert mode[0].contains("session/set_mode") && mode[0].contains("\"modeId\":\"plan\"")
+    assert t.hear("{\"id\":3,\"error\":{\"code\":-32603,\"message\":\"no\"}}")[0].contains("session/prompt")
+}
+
+test "a mode that may act is never picked" {
+    assert calmest([("default", ""), ("acceptEdits", ""), ("bypassPermissions", "")]) is .None
+    assert calmest([("dontAsk", ""), ("plan", "")]) == .Some("dontAsk")
+}
+
+test "an answer is put together from its pieces, and thoughts are left out" {
+    let t = ready(1)
+    let _ = t.hear(update("\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"hmm\"}"))
+    let _ = t.hear(update("\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"SELECT \"}"))
+    let _ = t.hear(update("\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"1\"}"))
+    let _ = t.hear("{\"method\":\"session/update\",\"params\":{\"sessionId\":\"other\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"NO\"}}}}")
+    assert !t.done()
+    let _ = t.hear("{\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}")
+    assert t.done() && t.fault is .None && t.answer() == "SELECT 1"
+}
+
+test "the second version ends with a state and may send a message whole" {
+    let t = ready(2)
+    let _ = t.hear("{\"id\":3,\"result\":{}}")
+    assert !t.done()
+    let _ = t.hear(update("\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m\",\"content\":{\"type\":\"text\",\"text\":\"SEL\"}"))
+    let _ = t.hear(update("\"sessionUpdate\":\"agent_message\",\"messageId\":\"m\",\"content\":[{\"type\":\"text\",\"text\":\"SELECT 1\"}]"))
+    let _ = t.hear(update("\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"end_turn\""))
+    assert t.done() && t.answer() == "SELECT 1"
+}
+
+test "permission is refused, and everything else an agent wants is not there" {
+    let t = ready(1)
+    let no = t.hear("{\"id\":\"p-1\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s1\",\"options\":[{\"optionId\":\"yes\",\"kind\":\"allow_always\"},{\"optionId\":\"no\",\"kind\":\"reject_once\"}]}}")
+    assert no == ["{\"jsonrpc\":\"2.0\",\"id\":\"p-1\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"no\"}}}"]
+    let only = t.hear("{\"id\":9,\"method\":\"session/request_permission\",\"params\":{\"options\":[{\"optionId\":\"yes\",\"kind\":\"allow_once\"}]}}")
+    assert only == ["{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}"]
+    for m in ["fs/read_text_file", "fs/write_text_file", "terminal/create", "elicitation/create", "anything"] {
+        let back = t.hear("{\"id\":10,\"method\":\"${m}\",\"params\":{\"path\":\"/etc/passwd\"}}")
+        assert back.len() == 1 && back[0].contains("-32601") && !back[0].contains("result")
+    }
+    assert t.refused == 2
+}
+
+test "lines that make no sense change nothing" {
+    let t = ready(1)
+    for l in ["", "hello", "{", "[]", "null", "{\"id\":99,\"result\":{}}", "{\"id\":null}", "{\"method\":\"session/update\"}", "{\"method\":5}", "\u{0}\u{1}"] { assert t.hear(l).is_empty() }
+    assert !t.done() && t.fault is .None
+}
+
+test "an agent that is not signed in says so" {
+    let t = Talk { rules: "", text: "", room: "/", name: "Some Agent" }
+    let _ = t.hello()
+    let _ = t.hear("{\"id\":1,\"result\":{\"protocolVersion\":1}}")
+    let _ = t.hear("{\"id\":2,\"error\":{\"code\":-32000,\"message\":\"Authentication required\"}}")
+    assert t.fault is .Some(f) && f.text == "Some Agent is not signed in"
+}
+
+test "an agent that only knows the second version is started again for it" {
+    let t = Talk { rules: "", text: "", room: "/" }
+    let _ = t.hello()
+    let _ = t.hear("{\"id\":1,\"error\":{\"code\":-32022,\"message\":\"Unsupported protocol version\"}}")
+    assert t.newer && t.done() && t.fault is .None
+}
+
+test "an answer without an end is cut off" {
+    let t = ready(1)
+    let big = "x".repeat(50_000)
+    for _ in 0..5 { let _ = t.hear(update("\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"${big}\"}")) }
+    assert t.done() && t.fault is .Some(_)
+}
+
+test "a command is split without a shell" {
+    assert command_words("npx -y  'a b' \"c d\"e f\\ g ''") == ["npx", "-y", "a b", "c de", "f g", ""]
+    assert command_words("x $$(rm) `y` ; z") == ["x", "$$(rm)", "`y`", ";", "z"]
+}
