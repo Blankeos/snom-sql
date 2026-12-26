@@ -7,7 +7,7 @@ pub fn App.act(mut a: App, x: Act) {
         .None => {}
         .NewQuery => a.query_tab("", "")
         .NewConnection => a.fresh_form(.Postgres)
-        .Home => { a.home = true; a.need(.Title { text: "snom-sql" }) }
+        .Home => { a.home = true; a.refocus(); a.need(.Title { text: "snom-sql" }) }
         .Settings => a.sheet = .Settings
         .Keys => a.sheet = .Keys
         .History => a.hear_msg(.Pal(.Some(.History)))

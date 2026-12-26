@@ -65,6 +65,7 @@ pub fn App.held(mut a: App) -> bool {
 
 /// Puts the keyboard back where the work is.
 pub fn App.refocus(mut a: App) {
+    if a.home || !a.working() { a.focus = .Some(ui.key("root").child("face").child(if a.store.profiles.is_empty() { "first" } else { "home" }).child("body").child(if a.store.profiles.is_empty() { "url" } else { "find" })); return }
     if !a.has_tab() { return }
     let k = a.sessions[a.here].tabs[a.sessions[a.here].tab].kind
     a.focus = .Some(if k is .Table { grid_id(.Table) } else { editor_id() })
@@ -75,8 +76,8 @@ impl ui.App<Msg> for App {
     fn on(mut a: App, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         a.hear_msg(msg)
         a.settle()
+        // The window asks again if this is only drawn later.
         if a.focus is .Some(id) { cmds.focus(id) }
-        a.focus = .None
     }
 }
 
@@ -120,7 +121,8 @@ pub fn App.hear_msg(mut a: App, msg: Msg) {
         .ShowMenu(m) => a.menu = m.clone()
         .Toasted => { if a.toast_path.len() > 0 { a.need(.Reveal { path: a.toast_path.clone() }) }; a.toast = "" }
         .CopyText(t) => { a.need(.Copy { text: t.clone() }); a.tell("Copied", false) }
-        .HomeText(t) => a.home_text = t.clone()
+        .HomeText(t) => { a.home_text = t.clone(); a.home_at = 0 }
+        .HomeMove(by) => { let n = a.shown_connections().len(); if n > 0 { a.home_at = ((std.num.min<u64>(a.home_at, n - 1).to_i64() + by + n.to_i64()) % n.to_i64()).to_u64() } }
         .Connect(id) => a.need(.Connect { id })
         .Edit(id) => { a.menu = .None; if a.profile(id) is .Some(p) { a.sheet = .Form { form: Form { profile: p.clone(), keep: true, keep_ssh: true, port: "${p.port}", ssh_port: "${p.tunnel.port}" } } } }
         .Double(id) => if a.profile(id) is .Some(p) {

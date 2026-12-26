@@ -19,34 +19,41 @@ pub fn draw_home(mut v: ui.View<Msg>, a: App) {
                     press(mut v, l, "new", "New connection", .Main, .Do(.NewConnection))
                 }
                 v.field("find", "Search, or paste a connection URL", a.home_text, ui.FieldSpec { h: .Fixed { pt: 34.0 }, style: v.style(ui.Style { font: face(13.0, ui.FACE_REGULAR), pad: ui.Insets.xy(12.0, 8.5), radius: 9.0, ..field_style(l, a.home_text) }) }) { move t => if t.contains("://") { .Url(t) } else { .HomeText(t) } }
-                v.on_key(.Enter, ui.Mods {}, home_go(a, find))
+                let ids = a.shown_connections()
+                let at = std.num.min<u64>(a.home_at, std.num.max<u64>(ids.len(), 1) - 1)
+                v.on_key(.Enter, ui.Mods {}, if at < ids.len() { .Connect(ids[at]) } else { .None })
+                v.on_key(.Down, ui.Mods {}, .HomeMove(1))
+                v.on_key(.Up, ui.Mods {}, .HomeMove(-1))
                 v.col("list", ui.Box { gap: 2.0 }) { mut v =>
-                    let shown: u64 = 0
-                    for p in a.store.profiles {
-                        if find.len() > 0 && match_score(p.label(), find) == 0 && match_score(p.engine.name(), find) == 0 && !p.place().contains(find) { continue }
-                        shown += 1
-                        connection_row(mut v, a, p)
-                    }
-                    if shown == 0 { words(mut v, "none", "No connection called ${find}", 12.5, ui.FACE_REGULAR, l.faint) }
+                    for i in 0..ids.len() { if a.profile(ids[i]) is .Some(p) { connection_row(mut v, a, p, i == at) } }
+                    if ids.is_empty() { words(mut v, "none", "No connection called ${find}", 12.5, ui.FACE_REGULAR, l.faint) }
                 }
             }
         }
     }
 }
 
-/// What ↩ in the search does: opens the best match.
-priv fn home_go(a: App, find: str) -> Msg {
-    let best: u64 = 0
-    let id: u64 = 0
-    for p in a.store.profiles { let m = if find.len() == 0 { 0 } else { match_score(p.label(), find) }; if m > best { best = m; id = p.id } }
-    if id > 0 { .Connect(id) } else { .None }
+/// The connections that fit the search, best first; all of them, in order, without one.
+pub fn App.shown_connections(a: App) -> Vec<u64> {
+    let find = a.home_text.trim().clone()
+    let out: Vec<u64> = []
+    let marks: Vec<u64> = []
+    for p in a.store.profiles {
+        let m = if find.len() == 0 { 1 } else { std.num.max<u64>(match_score(p.label(), find), std.num.max<u64>(match_score(p.engine.name(), find), if p.place().contains(find) { 1 } else { 0 })) }
+        if m == 0 { continue }
+        let k = marks.len()
+        while k > 0 && marks[k - 1] < m { k -= 1 }
+        marks.insert(k, m) ?? ()
+        out.insert(k, p.id) ?? ()
+    }
+    out
 }
 
-priv fn connection_row(mut v: ui.View<Msg>, a: App, p: Profile) {
+priv fn connection_row(mut v: ui.View<Msg>, a: App, p: Profile, on: bool) {
     let l: view Look = a.look
     v.stack_ix(p.id, ui.Box { h: .Fixed { pt: 52.0 } }) { mut v =>
         let id = v.scope_id().child("open")
-        v.button_box("open", "Connect to ${p.label()}", .Fill, .Fill, v.style(ui.Style { font: face(0.0, 0), radius: 10.0, squircle: true, bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hush), pressed_bg: .Some(l.pick), pad: ui.Insets.zero(), focus_for: id }), .Connect(p.id))
+        v.button_box("open", "Connect to ${p.label()}", .Fill, .Fill, v.style(ui.Style { font: face(0.0, 0), radius: 10.0, squircle: true, bg: .Some(if on { l.hush } else { ui.Color.clear() }), hover_bg: .Some(l.hush), pressed_bg: .Some(l.pick), pad: ui.Insets.zero(), focus_for: id }), .Connect(p.id))
         let over = v.hover_within(v.scope_id())
         v.row("over", ui.Box { h: .Fill, align: .Center, gap: 12.0, pad: ui.Insets { left: 9.0, top: 0.0, right: 9.0, bottom: 0.0 } }) { mut v =>
             v.row("what", ui.Box { h: .Fill, align: .Center, gap: 12.0 }) { mut v =>

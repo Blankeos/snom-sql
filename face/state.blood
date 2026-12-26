@@ -216,7 +216,7 @@ pub enum Msg {
     Pal(Option<Hunt>), PalText(str), PalMove(i64), PalPick(u64)
     ShowMenu(Menu), Toasted, CopyText(str)
     // Home and the form
-    HomeText(str), Connect(u64), Edit(u64), Forget(u64), Double(u64), Fresh(Engine), Fill(Blank, str), FormEngine(Engine), FormSecure(Secure), FormStage(Stage), FormFlag(Flag), FormTest, FormSave, FormGo, FormFile
+    HomeText(str), HomeMove(i64), Connect(u64), Edit(u64), Forget(u64), Double(u64), Fresh(Engine), Fill(Blank, str), FormEngine(Engine), FormSecure(Secure), FormStage(Stage), FormFlag(Flag), FormTest, FormSave, FormGo, FormFile
     // Connection
     Schema(str), OpenThing(u64), ThingMenu(u64, f32, f32), SideText(str), SideMove(i64), SideGo, SideShut(str), DropThing(u64, bool), Session(u64), Leave(u64), Database(str), Retry
     Pick(u64), Close(u64), Move(u64, u64)
@@ -242,6 +242,8 @@ pub struct App {
     now: u64 = 0
     today: u64 = 0
     calm: bool = false
+    /// The connection the arrows are on, counted among those shown.
+    home_at: u64 = 0
     dark: bool = false
     /// How wide one letter of the fixed-width face is, for each point of its size.
     cell: f32 = 0.6

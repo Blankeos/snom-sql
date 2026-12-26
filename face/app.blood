@@ -110,7 +110,7 @@ pub fn App.leave(mut a: App, i: u64) {
     for k in 0..a.sessions.len() { if k != i { kept.push(a.sessions[k].clone()) } }
     a.sessions = kept
     if a.here >= a.sessions.len() { a.here = if a.sessions.is_empty() { 0 } else { a.sessions.len() - 1 } }
-    if a.sessions.is_empty() { a.home = true }
+    if a.sessions.is_empty() { a.home = true; a.refocus() }
     a.need(.Title { text: if a.working() { a.sessions[a.here].profile.label() } else { "snom-sql" } })
 }
 
