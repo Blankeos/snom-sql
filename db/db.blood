@@ -12,6 +12,7 @@ pub struct Db {
     home: str = ""
     priv tds: Vec<TdsDb> = []
     priv cql: Vec<CqlDb> = []
+    priv fire: Vec<FireDb> = []
     priv lite: Vec<SqliteDb> = []
     priv hrana: Vec<HranaDb> = []
     priv duck: Vec<DuckDb> = []
@@ -27,6 +28,7 @@ pub fn Db.open(p: Profile, password: str) -> Db needs { Line } fails { Fault } {
         .Pg => d.pg.push(PgDb.open(p, password)?)
         .MySql => d.my.push(MyDb.open(p, password)?)
         .Tds => d.tds.push(TdsDb.open(p, password)?)
+        .Fire => d.fire.push(FireDb.open(p, password)?)
         .Cql => d.cql.push(CqlDb.open(p, password)?)
         .Sqlite => d.lite.push(SqliteDb.open(p)?)
         .Hrana => d.hrana.push(HranaDb.open(p, password)?)
@@ -44,6 +46,7 @@ pub fn Db.close(move d: Db) needs { Line } {
     for x in move d.pg { x.close() }
     for x in move d.my { x.close() }
     for x in move d.tds { x.close() }
+    for x in move d.fire { x.close() }
     for x in move d.cql { x.close() }
     for x in move d.lite { x.close() }
     for x in move d.hrana { x.close() }
@@ -59,6 +62,7 @@ pub fn Db.run(mut d: Db, sql: str, args: Vec<Option<str>>, limit: u64) -> Outcom
     let o = if !d.pg.is_empty() { d.pg[0].run(sql, args, limit)? }
     else if !d.my.is_empty() { d.my[0].run(sql, args, limit)? }
     else if !d.tds.is_empty() { d.tds[0].run(sql, args, limit)? }
+    else if !d.fire.is_empty() { d.fire[0].run(sql, args, limit)? }
     else if !d.cql.is_empty() { d.cql[0].run(sql, args, limit)? }
     else if !d.lite.is_empty() { d.lite[0].run(sql, args, limit)? }
     else if !d.hrana.is_empty() { d.hrana[0].run(sql, args, limit)? }
@@ -82,6 +86,7 @@ priv fn Db.hello(mut d: Db) -> str needs { Line } fails { Fault } {
         .Redis => "Redis ${d.redis[0].version}"
         .Mongo => "MongoDB ${d.mongo[0].version}"
         .Click => "ClickHouse ${d.word("SELECT version()")?}"
+        .Fire => "Firebird ${d.word("SELECT rdb$$get_context('SYSTEM', 'ENGINE_VERSION') FROM rdb$$database")?}"
         .Cql => {
             let own = if d.engine is .Scylla { try { d.word("SELECT version FROM system.versions")? } catch { Fault { .. } => "" } } else { "" }
             if cut_at(own, "-") is .Some((v, _)) { return "ScyllaDB ${v}" }
@@ -111,7 +116,8 @@ pub fn Db.apply(mut d: Db, orders: Vec<Order>) -> u64 needs { Line } fails { Fau
     let whole_or_none = d.engine.traits().transactions
     let (begin, commit, back) = match d.engine.traits().speech {
         .Tds => ("BEGIN TRANSACTION", "COMMIT", "ROLLBACK")
-        .Oracle | .Fire => ("", "COMMIT", "ROLLBACK")
+        .Oracle => ("", "COMMIT", "ROLLBACK")
+        .Fire => ("SET TRANSACTION", "COMMIT", "ROLLBACK")
         .MySql => ("START TRANSACTION", "COMMIT", "ROLLBACK")
         _ => ("BEGIN", "COMMIT", "ROLLBACK")
     }

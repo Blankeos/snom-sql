@@ -1,0 +1,769 @@
+/// Firebird's wire protocol, version 13: Firebird 3 and later.
+///
+/// The login is SRP: both sides prove they know the password and neither sends it. The key that comes out
+/// of it encrypts everything after with Arc4, the one cipher every version has.
+namespace snom
+
+pub struct FireDb {
+    priv w: Wire
+    /// What has arrived, decrypted.
+    priv body: std.bytes.Bytes
+    priv at: u64 = 0
+    priv out_key: Vec<Arc4> = []
+    priv in_key: Vec<Arc4> = []
+    priv db: u64 = 0
+    /// The open transaction, and whether the person opened it.
+    priv deal: Option<u64> = .None
+    priv own: bool = false
+    /// Where the message being read began, and its columns, to pick up from there after stopping.
+    priv mark: u64 = 0
+    priv cols: Vec<FireCol> = []
+}
+
+/// A stream cipher from another time. Firebird 3 speaks no other.
+pub struct Arc4 { s: Vec<u8>, i: u8 = 0, j: u8 = 0 }
+
+pub fn Arc4.new(key: [u8]) -> Arc4 {
+    let s: Vec<u8> = []
+    for i in 0..256u64 { s.push(i.to_u8()) }
+    let j: u64 = 0
+    for i in 0..256u64 {
+        j = (j + s[i].to_u64() + key[i % key.len()].to_u64()) & 255
+        let t = s[i]
+        s[i] = s[j]
+        s[j] = t
+    }
+    Arc4 { s }
+}
+
+pub fn Arc4.turn(mut a: Arc4, b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = a.i.to_u64()
+    let j = a.j.to_u64()
+    for x in b {
+        i = (i + 1) & 255
+        j = (j + a.s[i].to_u64()) & 255
+        let t = a.s[i]
+        a.s[i] = a.s[j]
+        a.s[j] = t
+        out.push(x ^ a.s[(a.s[i].to_u64() + a.s[j].to_u64()) & 255])
+    }
+    a.i = i.to_u8()
+    a.j = j.to_u8()
+    out
+}
+
+/// A column or a slot, as the server describes it.
+priv struct FireCol { type: u64 = 0, sub: i64 = 0, scale: i64 = 0, size: u64 = 0, name: str = "" }
+
+/// The answer to most questions.
+priv struct FireReply { handle: u64, id: Vec<u8>, data: Vec<u8> }
+
+// Kinds of value.
+priv const FT_TEXT: u64 = 452
+priv const FT_VARY: u64 = 448
+priv const FT_BLOB: u64 = 520
+
+pub fn FireDb.open(p: Profile, password: str) -> FireDb needs { Line } fails { Fault } {
+    let d = FireDb { w: Wire.dial(p.host, p.port, 10000)?, body: std.bytes.Bytes.new() }
+    errdefer d.w.close()
+    d.w.patience_ms = 20000
+    d.login(p, password)?
+    if d.out_key.is_empty() && p.secure is .On | .Check { fail Fault { text: "The server does not offer an encrypted connection", hint: "Turn SSL off for this connection, or ask whoever runs the server.", gone: true } }
+    let dpb: Vec<u8> = [1u8]
+    put_tag(mut dpb, 48, "UTF8")
+    put_tag(mut dpb, 28, fire_user(p.user))
+    put_tag(mut dpb, 77, "")
+    let out: Vec<u8> = []
+    put_be(mut out, 19, 4)
+    put_be(mut out, 0, 4)
+    put_fire(mut out, p.database)
+    put_fire(mut out, dpb.view_of())
+    d.send(out.view_of())?
+    d.db = d.reply()?.handle
+    d.w.patience_ms = 0
+    // These two are written in ways only Firebird itself should have to read. Version 3 has neither.
+    for sql in ["SET BIND OF DECFLOAT TO VARCHAR", "SET BIND OF TIME ZONE TO VARCHAR"] {
+        try { let _ = d.run(sql, [], 0)? } catch { f => if f.gone { fail f } }
+    }
+    d
+}
+
+pub fn FireDb.close(move d: FireDb) needs { Line } {
+    let out: Vec<u8> = []
+    put_be(mut out, 21, 4)
+    put_be(mut out, d.db, 4)
+    try { d.send(out.view_of())? } catch { Fault { .. } => () }
+    d.w.close()
+}
+
+/// Names are kept in capitals unless they were quoted.
+priv fn fire_user(name: str) -> str {
+    let n = if name.len() > 0 { name.clone() } else { "SYSDBA" }
+    if n.len() > 2 && n.starts_with("\"") && n.ends_with("\"") { return "${n[1..n.len() - 1]}" }
+    std.text.ascii_upper_str(n).clone()
+}
+
+priv fn put_tag(mut out: Vec<u8>, tag: u8, b: [u8]) { out.push(tag); out.push(b.len().to_u8()); put_all(mut out, b) }
+
+/// Bytes with their length in front, filled up to a multiple of four.
+priv fn put_fire(mut out: Vec<u8>, b: [u8]) {
+    put_be(mut out, b.len(), 4)
+    put_all(mut out, b)
+    while out.len() % 4 != 0 { out.push(0) }
+}
+
+priv fn FireDb.send(mut d: FireDb, b: [u8]) needs { Line } fails { Fault } {
+    if d.out_key.is_empty() { return d.w.send(b)? }
+    let hidden = d.out_key[0].turn(b)
+    d.w.send(hidden.view_of())?
+}
+
+/// Makes sure `n` bytes are there to read.
+priv fn FireDb.need(mut d: FireDb, n: u64) needs { Line } fails { Fault } {
+    while d.body.len() - d.at < n {
+        if d.w.held() == 0 { if d.w.fill()? == 0 { fail Fault.lost("The server closed the connection") } }
+        if d.mark > 262144 {
+            let rest = d.body.view_of()[d.mark..].to_vec()
+            d.body.clear()
+            d.body.push_bytes(rest.view_of())
+            d.at -= d.mark
+            d.mark = 0
+        }
+        let k = d.w.held()
+        if d.in_key.is_empty() { d.body.push_bytes(d.w.peek(k)) } else { let clear = d.in_key[0].turn(d.w.peek(k)); d.body.push_bytes(clear.view_of()) }
+        d.w.skip(k)
+    }
+}
+
+priv fn FireDb.num(mut d: FireDb) -> u64 needs { Line } fails { Fault } {
+    d.need(4)?
+    read_be(d.body.view_of(), mut d.at, 4)?
+}
+
+priv fn FireDb.some(mut d: FireDb, n: u64) -> Vec<u8> needs { Line } fails { Fault } {
+    let whole_n = (n + 3) / 4 * 4
+    if n > 1_000_000_000 { fail Fault.odd("a value of ${n} bytes") }
+    d.need(whole_n)?
+    let out = read_some(d.body.view_of(), mut d.at, n)?.to_vec()
+    d.at += whole_n - n
+    out
+}
+
+priv fn FireDb.text(mut d: FireDb) -> Vec<u8> needs { Line } fails { Fault } { let n = d.num()?; d.some(n)? }
+
+/// The next message's number, past the ones that only keep the line awake.
+priv fn FireDb.op(mut d: FireDb) -> u64 needs { Line } fails { Fault } {
+    while true { let n = d.num()?; if n != 71 { return n } }
+    0
+}
+
+priv fn FireDb.reply(mut d: FireDb) -> FireReply needs { Line } fails { Fault } {
+    d.mark = d.at
+    let op = d.op()?
+    if op != 9 { fail Fault.odd("message ${op}") }
+    d.rest_of_reply()?
+}
+
+priv fn FireDb.rest_of_reply(mut d: FireDb) -> FireReply needs { Line } fails { Fault } {
+    let handle = d.num()?
+    let id = d.some(8)?
+    let data = d.text()?
+    let parts: Vec<(u64, Vec<str>)> = []
+    let state = ""
+    while true {
+        let kind = d.num()?
+        match kind {
+            0 => break
+            1 | 18 => { let code = d.num()?; if code != 0 { parts.push((code, [])) } }
+            4 => { let v = signed(d.num()?, 4); if !parts.is_empty() { parts[parts.len() - 1].1.push("${v}") } }
+            19 => state = std.text.from_utf8_lossy(d.text()?.view_of())
+            _ => { let v = std.text.from_utf8_lossy(d.text()?.view_of()); if !parts.is_empty() { parts[parts.len() - 1].1.push(v) } }
+        }
+    }
+    if !parts.is_empty() { fail fire_fault(parts, state) }
+    FireReply { handle, id, data }
+}
+
+/// Firebird sends numbers and leaves the words to the client. These are the ones people meet.
+priv fn fire_words(code: u64) -> str {
+    match code {
+        335544321 => "Arithmetic exception, numeric overflow, or string truncation"
+        335544334 => "“@1” cannot be converted"
+        335544336 => "Deadlock"
+        335544344 => "“@2” could not be opened (@1)"
+        335544345 => "Another transaction holds a lock on this"
+        335544347 => "Validation error for column @1, value “@2”"
+        335544351 => "The change to the structure was refused"
+        335544352 => "No permission for @1 on @2 @3"
+        335544359 => "This column cannot be changed"
+        335544361 => "This view cannot be changed"
+        335544382 | 335544842 => "@1"
+        335544395 => "Table @1 is not defined"
+        335544396 => "Column @1 is not defined in table @2"
+        335544434 | 335544569 | 335544436 => ""
+        335544452 => "The generator is not defined"
+        335544466 => "Violates foreign key @1 on table @2"
+        335544472 => "The user name or password is wrong"
+        335544510 => "Lock time-out"
+        335544558 => "Violates check @1 on @2"
+        335544573 => "The type of a value is not known"
+        335544578 => "Unknown column"
+        335544580 => "Unknown table"
+        335544581 => "Unknown procedure"
+        335544634 => "Unexpected word, line @1, column @2"
+        335544665 => "Violates primary or unique key @1 on table @2"
+        335544697 => "Ambiguous column"
+        335544794 => "Stopped"
+        335544838 => "The row it points at does not exist"
+        335544839 => "Other rows still point at this one"
+        335544851 => "Unexpected end of the statement, line @1, column @2"
+        335544856 => "The connection was shut down"
+        335544878 => "Another transaction is changing this row"
+        335544914 => "Text is too long"
+        335545033 => "It takes @1 characters and got @2"
+        335545072 => "Key: @1"
+        335545106 => "The server refused the login"
+        336003085 => "Ambiguous column @1 between @2 and @3"
+        336397205 => "Too few values for the columns"
+        336397208 => "Line @1, column @2"
+        _ => ""
+    }
+}
+
+priv fn fire_fault(parts: Vec<(u64, Vec<str>)>, state: str) -> Fault {
+    let lines: Vec<str> = []
+    let f = Fault { text: "", code: state.clone() }
+    for p in parts {
+        let words = fire_words(p.0)
+        if words.len() == 0 && !(p.0 == 335544434 || p.0 == 335544569 || p.0 == 335544436) {
+            words = if p.1.is_empty() { "Firebird error ${p.0}" } else { "${std.text.join(p.1, ", ")} (Firebird error ${p.0})" }
+        }
+        for i in 0..p.1.len() { words = words.replace("@${i + 1}", p.1[i]) }
+        if p.0 == 335544794 { return Fault { text: "Stopped" } }
+        if p.0 == 335544856 || p.0 == 335544472 { f.gone = true }
+        if words.len() > 0 { lines.push(words) }
+        // A line and a column, to be turned into a place once the statement is at hand.
+        if (p.0 == 335544634 || p.0 == 336397208 || p.0 == 335544851) && p.1.len() >= 2 { f.at = ((whole(p.1[0]) ?? 0) << 32) | (whole(p.1[1]) ?? 0) }
+    }
+    if lines.is_empty() { lines.push("The statement did not work") }
+    f.text = lines[0].clone()
+    let rest: Vec<str> = []
+    for i in 1..lines.len() { rest.push(lines[i].clone()) }
+    f.hint = std.text.join(rest, "\n")
+    // “Unknown column” says more with the name behind it.
+    if f.text.starts_with("Unknown ") && !rest.is_empty() { f.text = "${f.text} ${rest[0]}" }
+    f
+}
+
+priv fn fire_place(mut f: Fault, sql: str) {
+    if f.at < 1u64 << 32 { return }
+    let line = f.at >> 32
+    let col = f.at & 0xFFFFFFFF
+    let b: [u8] = sql
+    let i: u64 = 0
+    while line > 1 && i < b.len() { if b[i] == '\n' { line -= 1 }; i += 1 }
+    f.at = std.num.min<u64>(i + col, b.len())
+}
+
+priv fn srp_prime() -> Vec<u32> {
+    limbs_of((std.enc.hex_decode_vec("e67d2e994b2f900c3f41f08f5bb2627ed0d49ee1fe767a52efcd565cd6e768812c3e1e9ce8f0a8bea6cb13cd29ddebf7a96d4a93b55d488df099a15c89dcb0640738eb2cbdd9a8f7bab561ab1b0dc1c6cdabf303264a08d1bca932d1f1ee428b619d970f342aba9a65793b8b2f041ae5364350c16f735f56ecbca87bd57b29e7") ?? []).view_of())
+}
+
+priv fn sha1_of(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let all: Vec<u8> = []
+    for p in parts { put_all(mut all, p.view_of()) }
+    let h = std.crypto.sha1(all.view_of())
+    let out: Vec<u8> = []
+    for x in h { out.push(x) }
+    out
+}
+
+/// The client's half of SRP as Firebird does it. Gives the proof and the key both sides now share.
+pub fn fire_proof(user: str, password: str, salt: Vec<u8>, secret: Vec<u32>, mine: Vec<u32>, theirs: Vec<u32>, wide: bool) -> (Vec<u8>, Vec<u8>) {
+    let n = srp_prime()
+    let g: Vec<u32> = [2]
+    let k = limbs_of(sha1_of([limb_bytes(n), limb_bytes_wide(g, 128)]).view_of())
+    let u = limbs_of(sha1_of([limb_bytes(mine), limb_bytes(theirs)]).view_of())
+    let x = limbs_of(sha1_of([salt.clone(), sha1_of([bytes_of("${user}:${password}")])]).view_of())
+    let kgx = limb_mod(limb_mul(k, limb_pow(g, x, n)), n)
+    let base = limb_mod(limb_sub(limb_add(limb_mod(theirs, n), n), kgx), n)
+    // Firebird takes the exponent modulo the prime too, so this must as well.
+    let exp = limb_mod(limb_add(secret, limb_mod(limb_mul(u, x), n)), n)
+    let key = sha1_of([limb_bytes(limb_pow(base, exp, n))])
+    let mixed = limb_pow(limbs_of(sha1_of([limb_bytes(n)]).view_of()), limbs_of(sha1_of([limb_bytes(g)]).view_of()), n)
+    let all: Vec<u8> = []
+    for part in [limb_bytes(mixed), limb_bytes(limbs_of(sha1_of([bytes_of(user)]).view_of())), salt.clone(), limb_bytes(mine), limb_bytes(theirs), key.clone()] { put_all(mut all, part.view_of()) }
+    let proof: Vec<u8> = []
+    if wide { for b in std.crypto.sha256(all.view_of()) { proof.push(b) } } else { for b in std.crypto.sha1(all.view_of()) { proof.push(b) } }
+    (proof, key)
+}
+
+priv fn FireDb.login(mut d: FireDb, p: Profile, password: str) needs { Line } fails { Fault } {
+    let raw = try { std.sys.Random.bytes(32)? } catch { _ => fail Fault.lost("The Mac gave no random numbers") }
+    let secret = limbs_of(raw.view_of())
+    let mine = limb_pow([2], secret, srp_prime())
+    let user = fire_user(p.user)
+    let me: Vec<u8> = []
+    put_tag(mut me, 9, user)
+    put_tag(mut me, 8, "Srp256")
+    put_tag(mut me, 10, "Srp256,Srp")
+    let hex = std.enc.hex_str(limb_bytes(mine).view_of())
+    let raw_hex: [u8] = hex
+    let step: u64 = 0
+    while step * 254 < raw_hex.len() {
+        let part = raw_hex[step * 254..std.num.min<u64>(raw_hex.len(), step * 254 + 254)]
+        me.push(7)
+        me.push((part.len() + 1).to_u8())
+        me.push(step.to_u8())
+        put_all(mut me, part)
+        step += 1
+    }
+    put_tag(mut me, 11, [1u8, 0, 0, 0])
+    put_tag(mut me, 1, "snom-sql")
+    put_tag(mut me, 6, "")
+    let out: Vec<u8> = []
+    for v in [1u64, 19, 3, 1] { put_be(mut out, v, 4) }
+    put_fire(mut out, p.database)
+    put_be(mut out, 1, 4)
+    put_fire(mut out, me.view_of())
+    // Version 13, any machine, answers at once.
+    for v in [0x800Du64, 1, 2, 3, 1] { put_be(mut out, v, 4) }
+    d.send(out.view_of())?
+    let op = d.op()?
+    if op == 9 { let _ = d.rest_of_reply()?; fail Fault.odd("no answer to the login") }
+    if op == 4 { fail Fault.lost("This server is older than Firebird 3") }
+    if op == 3 { fail Fault { text: "The server wants the old login", hint: "This app needs a user made with the Srp plugin, which Firebird 3 and later have.", gone: true } }
+    if op != 94 && op != 98 { fail Fault.odd("message ${op} while logging in") }
+    for _ in 0..3u64 { let _ = d.num()? }
+    let data = d.text()?
+    let plugin = std.text.from_utf8_lossy(d.text()?.view_of())
+    let _ = d.num()?
+    let _ = d.text()?
+    if data.len() < 4 {
+        // Not the first choice of the server. It names the one it wants, and there is only one more.
+        fail Fault { text: "The user name or password is wrong", hint: if plugin.len() > 0 { "The server asked for the login “${plugin}”." } else { "" }, gone: true }
+    }
+    let b = data.view_of()
+    let at: u64 = 0
+    let n = read_le(b, mut at, 2)?
+    let salt = read_some(b, mut at, n)?.to_vec()
+    n = read_le(b, mut at, 2)?
+    let theirs = std.text.from_utf8_lossy(read_some(b, mut at, n)?)
+    if theirs.len() % 2 == 1 { theirs = "0${theirs}" }
+    let point = limbs_of((std.enc.hex_decode_vec(theirs) ?? []).view_of())
+    if limb_mod(point, srp_prime()).is_empty() { fail Fault.lost("The server's half of the login cannot be right") }
+    let (proof, key) = fire_proof(user, password, salt, secret, mine, point, plugin == "Srp256")
+    out = []
+    put_be(mut out, 92, 4)
+    put_fire(mut out, std.enc.hex_str(proof.view_of()))
+    put_fire(mut out, plugin)
+    put_fire(mut out, "Srp256,Srp")
+    put_fire(mut out, "")
+    d.send(out.view_of())?
+    op = d.op()?
+    if op == 92 { fail Fault { text: "The user name or password is wrong", gone: true } }
+    if op != 9 { fail Fault.odd("message ${op} while logging in") }
+    let _ = d.rest_of_reply()?
+    // From here on everything is encrypted, if the server will.
+    out = []
+    put_be(mut out, 96, 4)
+    put_fire(mut out, "Arc4")
+    put_fire(mut out, "Symmetric")
+    d.send(out.view_of())?
+    d.out_key = [Arc4.new(key.view_of())]
+    d.in_key = [Arc4.new(key.view_of())]
+    let _ = d.reply()?
+}
+
+priv fn FireDb.ask(mut d: FireDb, op: u64, nums: [u64]) -> FireReply needs { Line } fails { Fault } {
+    let out: Vec<u8> = []
+    put_be(mut out, op, 4)
+    for v in nums { put_be(mut out, v, 4) }
+    d.send(out.view_of())?
+    d.reply()?
+}
+
+priv fn FireDb.begin(mut d: FireDb) -> u64 needs { Line } fails { Fault } {
+    if d.deal is .Some(t) { return t }
+    let out: Vec<u8> = []
+    put_be(mut out, 29, 4)
+    put_be(mut out, d.db, 4)
+    // Read committed, may write, waits for locks.
+    put_fire(mut out, [3u8, 9, 6, 15, 17])
+    d.send(out.view_of())?
+    let t = d.reply()?.handle
+    d.deal = .Some(t)
+    t
+}
+
+/// 30 commits, 31 takes everything back.
+priv fn FireDb.finish(mut d: FireDb, how: u64) needs { Line } fails { Fault } {
+    d.own = false
+    if d.deal is .Some(t) {
+        d.deal = .None
+        let _ = d.ask(how, [t])?
+    }
+}
+
+/// Runs one statement. `limit` 0 means every row.
+pub fn FireDb.run(mut d: FireDb, sql: str, args: Vec<Option<str>>, limit: u64) -> Outcome needs { Line } fails { Fault } {
+    let first = first_word(sql)
+    let done = Outcome { sql: sql.clone(), note: "Done" }
+    if first == "commit" { d.finish(30)?; return done }
+    if first == "rollback" { d.finish(31)?; return done }
+    if first == "set" && std.text.ascii_lower_str(sql).contains("transaction") { let _ = d.begin()?; d.own = true; return done }
+    let got = try { d.go(sql, args, limit)? } catch {
+        f => {
+            // Without a transaction of the person's own, nothing half done may stay behind.
+            if !f.gone && !d.own { provide { Stop.Never } { d.finish(31)? } }
+            fire_place(mut f, sql)
+            fail f
+        }
+    }
+    if !d.own { d.finish(30)? }
+    got
+}
+
+priv fn FireDb.go(mut d: FireDb, sql: str, args: Vec<Option<str>>, limit: u64) -> Outcome needs { Line } fails { Fault } {
+    let deal = d.begin()?
+    let s = d.ask(62, [d.db])?.handle
+    let got = try { d.with_statement(s, deal, sql, args, limit)? } catch {
+        f => {
+            if f.text == "Stopped" && f.gone {
+                f = provide { Stop.Never } { d.calm() }
+            }
+            if !f.gone { provide { Stop.Never } { try { let _ = d.ask(67, [s, 2])? } catch { e => if e.gone { fail e } } } }
+            fail f
+        }
+    }
+    let _ = d.ask(67, [s, 2])?
+    got
+}
+
+/// After the person asked to stop: tells the server, then reads whatever was still to come.
+priv fn FireDb.calm(mut d: FireDb) -> Fault needs { Line } {
+    let out: Vec<u8> = []
+    put_be(mut out, 91, 4)
+    put_be(mut out, 3, 4)
+    d.w.patience_ms = 5000
+    let f = try { d.send(out.view_of())?; d.settle()?; Fault { text: "Stopped" } } catch { f => if f.gone { f } else { Fault { text: "Stopped" } } }
+    d.w.patience_ms = 0
+    f
+}
+
+/// Reads to the end of what the server is saying.
+priv fn FireDb.settle(mut d: FireDb) needs { Line } fails { Fault } {
+    // Where the last message began was kept, so this starts on a whole one.
+    d.at = d.mark
+    while true {
+        let op = d.op()?
+        if op == 9 { let _ = d.rest_of_reply()?; return }
+        if op == 66 {
+            let status = d.num()?
+            let count = d.num()?
+            if status == 100 || count == 0 { return }
+            let _ = d.row(d.cols.clone())?
+            continue
+        }
+        if op == 78 { if d.num()? > 0 { let _ = d.row(d.cols.clone())? }; continue }
+        fail Fault.odd("message ${op}")
+    }
+}
+
+/// How values travel: a small program that names the type of each.
+priv fn fire_blr(cols: Vec<FireCol>) -> Vec<u8> {
+    let out: Vec<u8> = [5u8, 2, 4, 0]
+    put_le(mut out, cols.len() * 2, 2)
+    for c in cols {
+        match c.type {
+            FT_TEXT | FT_VARY => { out.push(37); put_le(mut out, c.size, 2) }
+            496 => { out.push(8); out.push(c.scale.to_u8()) }
+            500 => { out.push(7); out.push(c.scale.to_u8()) }
+            580 => { out.push(16); out.push(c.scale.to_u8()) }
+            32752 => { out.push(26); out.push(c.scale.to_u8()) }
+            482 => out.push(10), 480 => out.push(27), 530 => out.push(11), 570 => out.push(12), 560 => out.push(13), 510 => out.push(35)
+            32764 => out.push(23)
+            _ => { out.push(9); out.push(0) }
+        }
+        out.push(7)
+        out.push(0)
+    }
+    out.push(255)
+    out.push(76)
+    out
+}
+
+/// Reads the descriptions of columns and slots.
+pub fn read_fire_cols(b: [u8], which: u8) -> Vec<FireCol> fails { Fault } {
+    let out: Vec<FireCol> = []
+    let at: u64 = 0
+    let mine = false
+    while at < b.len() {
+        let item = b[at]
+        at += 1
+        if item == 1 { break }
+        if item == 2 { fail Fault.of("The statement has more columns than this app can take") }
+        if item == 4 || item == 5 { mine = item == which; continue }
+        if item == 8 { continue }
+        let n = read_le(b, mut at, 2)?
+        let v = read_some(b, mut at, n)?
+        if !mine { continue }
+        let k: u64 = 0
+        if item == 9 { out.push(FireCol {}); continue }
+        if out.is_empty() { continue }
+        let i = out.len() - 1
+        match item {
+            // The lowest bit only says that NULL is allowed.
+            11 => out[i].type = read_le(v, mut k, n)? & 0xFFFFFFFE
+            12 => out[i].sub = signed(read_le(v, mut k, n)?, n)
+            13 => out[i].scale = signed(read_le(v, mut k, n)?, n)
+            14 => out[i].size = read_le(v, mut k, n)?
+            19 => out[i].name = std.text.from_utf8_lossy(v)
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn FireCol.word(c: FireCol) -> str {
+    let exact = c.sub == 1 || c.sub == 2 || c.scale != 0
+    match c.type {
+        FT_TEXT => "char(${c.size / 4})", FT_VARY => "varchar(${c.size / 4})"
+        500 => if exact { "numeric" } else { "smallint" }, 496 => if exact { "numeric" } else { "integer" }, 580 => if exact { "numeric" } else { "bigint" }
+        32752 => if exact { "numeric" } else { "int128" }
+        482 => "float", 480 | 530 => "double precision", 570 => "date", 560 => "time", 510 => "timestamp", 32764 => "boolean"
+        FT_BLOB => if c.sub == 1 { "blob text" } else { "blob" }
+        540 => "array", 32766 => "null"
+        _ => "type ${c.type}"
+    }
+}
+
+priv fn FireCol.kind(c: FireCol) -> u8 {
+    match c.type { 500 | 496 | 580 | 32752 | 482 | 480 | 530 => NUMBER, 570 | 560 | 510 => TIME, 32764 => BOOL, FT_BLOB => if c.sub == 1 { TEXT } else { BYTES }, 540 => BYTES, _ => TEXT }
+}
+
+priv fn FireDb.with_statement(mut d: FireDb, s: u64, deal: u64, sql: str, args: Vec<Option<str>>, limit: u64) -> Outcome needs { Line } fails { Fault } {
+    let out: Vec<u8> = []
+    d.cols = []
+    for v in [68u64, deal, s, 3] { put_be(mut out, v, 4) }
+    put_fire(mut out, sql)
+    put_fire(mut out, [21u8, 4, 7, 9, 11, 12, 13, 14, 19, 8, 5, 7, 9, 11, 12, 13, 14, 8])
+    put_be(mut out, 65000, 4)
+    d.send(out.view_of())?
+    d.mark = d.at
+    let info = d.reply()?.data
+    let what: u64 = 0
+    if info.len() >= 7 && info[0] == 21 { let at: u64 = 3; what = read_le(info.view_of(), mut at, info[1].to_u64())? }
+    let cols = read_fire_cols(info.view_of()[std.num.min<u64>(info.len(), 7)..], 4)?
+    let slots = read_fire_cols(info.view_of()[std.num.min<u64>(info.len(), 7)..], 5)?
+    if slots.len() != args.len() { fail Fault.of("The statement has ${slots.len()} slots and got ${args.len()} values") }
+    d.cols = cols.clone()
+
+    // Everything goes as text. The server reads it as the type it needs.
+    let given: Vec<FireCol> = []
+    let nulls: Vec<u8> = Vec.filled((args.len() + 7) / 8, 0u8)
+    let values: Vec<u8> = []
+    for i in 0..args.len() {
+        let size: u64 = 0
+        if args[i] is .Some(t) {
+            size = t.len()
+            if size > 32765 { fail Fault.of("Firebird takes at most 32765 bytes in one value here") }
+            put_fire(mut values, t)
+        } else { nulls[i / 8] = nulls[i / 8] | (1u8 << (i % 8).to_u8()) }
+        given.push(FireCol { type: FT_VARY, size })
+    }
+    // 8 is a procedure, or a change that gives one row back.
+    let single = what == 8 && !cols.is_empty()
+    out = []
+    for v in [if single { 76u64 } else { 63 }, s, deal] { put_be(mut out, v, 4) }
+    put_fire(mut out, if args.is_empty() { [] } else { fire_blr(given) }.view_of())
+    put_be(mut out, 0, 4)
+    put_be(mut out, if args.is_empty() { 0 } else { 1 }, 4)
+    if !args.is_empty() {
+        put_all(mut out, nulls.view_of())
+        while out.len() % 4 != 0 { out.push(0) }
+        put_all(mut out, values.view_of())
+    }
+    let shape = fire_blr(cols)
+    if single { put_fire(mut out, shape.view_of()); put_be(mut out, 0, 4) }
+    d.send(out.view_of())?
+    d.mark = d.at
+    let got = Outcome { sql: sql.clone() }
+    let heads: Vec<Column> = []
+    for c in cols { heads.push(Column { name: c.name.clone(), type_name: c.word(), kind: c.kind() }) }
+    if !cols.is_empty() { got.rows = Rows.new(move heads) }
+    let waiting: Vec<Vec<Option<Vec<u8>>>> = []
+    if single {
+        let op = d.op()?
+        if op == 78 { if d.num()? > 0 { waiting.push(d.row(cols)?) }; d.mark = d.at; let _ = d.reply()? } else if op == 9 { let _ = d.rest_of_reply()? } else { fail Fault.odd("message ${op}") }
+        d.keep(cols, waiting, deal, mut got.rows)?
+        return got
+    }
+    let _ = d.reply()?
+    if cols.is_empty() {
+        if what >= 2 && what <= 4 { got.changed = .Some(d.count(s)?) }
+        got.note = "Done"
+        return got
+    }
+    while true {
+        out = []
+        for v in [65u64, s] { put_be(mut out, v, 4) }
+        put_fire(mut out, shape.view_of())
+        let want = if limit > 0 { std.num.min<u64>(limit + 1 - got.rows.count(), 500) } else { 500 }
+        put_be(mut out, 0, 4)
+        put_be(mut out, want, 4)
+        d.send(out.view_of())?
+        waiting = []
+        let ended = false
+        while true {
+            d.mark = d.at
+            let op = d.op()?
+            if op == 9 { let _ = d.rest_of_reply()?; fail Fault.odd("no rows") }
+            if op != 66 { fail Fault.odd("message ${op} among the rows") }
+            let status = d.num()?
+            let count = d.num()?
+            if status == 100 { ended = true; break }
+            if count == 0 { break }
+            waiting.push(d.row(cols)?)
+        }
+        d.keep(cols, waiting, deal, mut got.rows)?
+        if limit > 0 && got.rows.count() > limit { got.rows.cut(limit); got.rows.more = true; break }
+        if ended { break }
+    }
+    got
+}
+
+/// How many rows a change touched.
+priv fn FireDb.count(mut d: FireDb, s: u64) -> u64 needs { Line } fails { Fault } {
+    let out: Vec<u8> = []
+    for v in [70u64, s, 0] { put_be(mut out, v, 4) }
+    put_fire(mut out, [23u8, 1])
+    put_be(mut out, 512, 4)
+    d.send(out.view_of())?
+    d.mark = d.at
+    let info = d.reply()?.data
+    let b = info.view_of()
+    let total: u64 = 0
+    let at: u64 = 3
+    while at + 3 < b.len() && b[at] != 1 {
+        let item = b[at]
+        at += 1
+        let n = read_le(b, mut at, 2)?
+        let v = read_le(b, mut at, n)?
+        if item >= 14 && item <= 16 { total += v }
+    }
+    total
+}
+
+/// The bytes of one row, with nothing where NULL is.
+priv fn FireDb.row(mut d: FireDb, cols: Vec<FireCol>) -> Vec<Option<Vec<u8>>> needs { Line } fails { Fault } {
+    let nulls = d.some((cols.len() + 7) / 8)?
+    let out: Vec<Option<Vec<u8>>> = []
+    for i in 0..cols.len() {
+        if nulls[i / 8] & (1u8 << (i % 8).to_u8()) != 0 { out.push(.None); continue }
+        out.push(.Some(match cols[i].type {
+            FT_TEXT | FT_VARY => d.text()?
+            500 | 496 | 482 | 570 | 560 => d.some(4)?
+            32752 => d.some(16)?
+            32764 => d.some(1)?
+            _ => d.some(8)?
+        }))
+    }
+    out
+}
+
+/// Writes rows into the grid, fetching the long values they only point at.
+priv fn FireDb.keep(mut d: FireDb, cols: Vec<FireCol>, waiting: Vec<Vec<Option<Vec<u8>>>>, deal: u64, mut rows: Rows) needs { Line } fails { Fault } {
+    for r in waiting {
+        for i in 0..cols.len() {
+            if r[i] is .Some(v) {
+                if cols[i].type == FT_BLOB {
+                    let b = d.blob(deal, v.view_of())?
+                    if cols[i].sub == 1 { rows.put(TEXT, b.view_of()) } else { rows.put_bytes(b.view_of()) }
+                } else { fire_put(cols[i], v.view_of(), mut rows)? }
+            } else { rows.put_null() }
+        }
+    }
+}
+
+priv fn FireDb.blob(mut d: FireDb, deal: u64, id: [u8]) -> Vec<u8> needs { Line } fails { Fault } {
+    let out: Vec<u8> = []
+    put_be(mut out, 56, 4)
+    put_fire(mut out, [])
+    put_be(mut out, deal, 4)
+    put_all(mut out, id)
+    d.send(out.view_of())?
+    d.mark = d.at
+    let h = d.reply()?.handle
+    let whole_value: Vec<u8> = []
+    while true {
+        d.mark = d.at
+        let r = d.ask(36, [h, 65000, 0])?
+        let b = r.data.view_of()
+        let at: u64 = 0
+        while at + 2 <= b.len() { let n = read_le(b, mut at, 2)?; put_all(mut whole_value, read_some(b, mut at, n)?) }
+        if r.handle == 2 || b.len() == 0 { break }
+    }
+    let _ = d.ask(39, [h])?
+    whole_value
+}
+
+/// Days from 17 November 1858 to 1970, where Firebird starts counting.
+priv const FROM_1858: i64 = 40587
+
+pub fn fire_put(c: FireCol, b: [u8], mut rows: Rows) fails { Fault } {
+    let at: u64 = 0
+    match c.type {
+        FT_TEXT | FT_VARY => rows.put(TEXT, b)
+        500 | 496 | 580 | 32752 => { let (v, minus) = signed_limbs(b); rows.put_str(NUMBER, point_text(limb_text(v), 0 - c.scale, minus)) }
+        482 => rows.put_str(NUMBER, "${f32.from_bits(read_be(b, mut at, 4)?.to_u32())}")
+        480 | 530 => rows.put_str(NUMBER, "${f64.from_bits(read_be(b, mut at, 8)?)}")
+        570 => rows.put_str(TIME, day_text(signed(read_be(b, mut at, 4)?, 4) - FROM_1858))
+        560 => rows.put_str(TIME, clock_text(read_be(b, mut at, 4)?, 4))
+        510 => { let day = signed(read_be(b, mut at, 4)?, 4) - FROM_1858; rows.put_str(TIME, "${day_text(day)} ${clock_text(read_be(b, mut at, 4)?, 4)}") }
+        32764 => rows.put_str(BOOL, if b.len() > 0 && b[0] != 0 { "true" } else { "false" })
+        _ => rows.put_bytes(b)
+    }
+}
+
+/// The type of a column, from the system tables.
+priv const FIRE_TYPE: str = "CASE f.rdb$$field_type WHEN 14 THEN 'char(' || f.rdb$$character_length || ')' WHEN 37 THEN 'varchar(' || f.rdb$$character_length || ')' WHEN 261 THEN CASE f.rdb$$field_sub_type WHEN 1 THEN 'blob text' ELSE 'blob' END WHEN 10 THEN 'float' WHEN 27 THEN 'double precision' WHEN 12 THEN 'date' WHEN 13 THEN 'time' WHEN 35 THEN 'timestamp' WHEN 23 THEN 'boolean' WHEN 24 THEN 'decfloat(16)' WHEN 25 THEN 'decfloat(34)' WHEN 28 THEN 'time with time zone' WHEN 29 THEN 'timestamp with time zone' ELSE CASE WHEN f.rdb$$field_sub_type IN (1, 2) OR f.rdb$$field_scale < 0 THEN CASE f.rdb$$field_sub_type WHEN 2 THEN 'decimal(' ELSE 'numeric(' END || coalesce(f.rdb$$field_precision, 18) || ',' || (0 - f.rdb$$field_scale) || ')' WHEN f.rdb$$field_type = 7 THEN 'smallint' WHEN f.rdb$$field_type = 8 THEN 'integer' WHEN f.rdb$$field_type = 16 THEN 'bigint' ELSE 'int128' END END"
+
+pub fn Db.fire_things(mut d: Db) -> Vec<Thing> needs { Line } fails { Fault } {
+    let r = d.run("SELECT trim(rdb$$relation_name), CASE WHEN rdb$$view_blr IS NULL THEN 0 ELSE 1 END FROM rdb$$relations WHERE coalesce(rdb$$system_flag, 0) = 0 ORDER BY 1", [], 0)?
+    let out: Vec<Thing> = []
+    for i in 0..r.rows.count() { out.push(Thing { name: r.rows.cell(i, 0), sort: if r.rows.cell(i, 1) == "1" { .View } else { .Table } }) }
+    out
+}
+
+pub fn Db.fire_shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault } {
+    let s = Shape { thing: t.clone() }
+    let me = d.engine.literal(t.name)
+    let c = d.run("SELECT trim(r.rdb$$field_name), ${FIRE_TYPE}, coalesce(r.rdb$$null_flag, f.rdb$$null_flag, 0), CAST(substring(coalesce(r.rdb$$default_source, f.rdb$$default_source) FROM 1 FOR 1000) AS varchar(1000)), coalesce(r.rdb$$identity_type, -1), CAST(substring(f.rdb$$computed_source FROM 1 FOR 1000) AS varchar(1000)), CAST(substring(r.rdb$$description FROM 1 FOR 1000) AS varchar(1000)) FROM rdb$$relation_fields r JOIN rdb$$fields f ON f.rdb$$field_name = r.rdb$$field_source WHERE r.rdb$$relation_name = ${me} ORDER BY r.rdb$$field_position", [], 0)?
+    for i in 0..c.rows.count() {
+        let ty = c.rows.cell(i, 1).trim().clone()
+        let made = c.rows.cell(i, 5)
+        let default = c.rows.cell(i, 3).trim().clone()
+        if default.len() > 8 && std.text.ascii_lower_str(default).starts_with("default ") { default = default[8..].trim().clone() }
+        s.fields.push(Field {
+            name: c.rows.cell(i, 0), kind: if ty == "blob text" { TEXT } else { kind_of_type(ty) }, type_name: ty, nullable: c.rows.cell(i, 2) == "0", default,
+            auto: c.rows.cell(i, 4) != "-1" || made.len() > 0, note: if made.len() > 0 { "computed ${made}" } else { c.rows.cell(i, 6) },
+        })
+    }
+    let ix = d.run("SELECT trim(i.rdb$$index_name), trim(coalesce(g.rdb$$field_name, '(expression)')), coalesce(i.rdb$$unique_flag, 0), coalesce(k.rdb$$constraint_type, '') FROM rdb$$indices i LEFT JOIN rdb$$index_segments g ON g.rdb$$index_name = i.rdb$$index_name LEFT JOIN rdb$$relation_constraints k ON k.rdb$$index_name = i.rdb$$index_name WHERE i.rdb$$relation_name = ${me} ORDER BY CASE WHEN k.rdb$$constraint_type = 'PRIMARY KEY' THEN 0 ELSE 1 END, i.rdb$$index_name, g.rdb$$field_position", [], 0)?
+    for i in 0..ix.rows.count() {
+        // Every foreign key has an index of its own that comes and goes with it.
+        if ix.rows.cell(i, 3).trim() == "FOREIGN KEY" { continue }
+        let primary = ix.rows.cell(i, 3).trim() == "PRIMARY KEY"
+        add_to_index(mut s.indexes, ix.rows.cell(i, 0), ix.rows.cell(i, 1), ix.rows.cell(i, 2) == "1", primary, "btree")
+    }
+    for x in s.indexes { if x.primary { for k in 0..x.cols.len() { for j in 0..s.fields.len() { if s.fields[j].name == x.cols[k] { s.fields[j].key = k + 1 } } } } }
+    let keys = "SELECT trim(c.rdb$$constraint_name), trim(a.rdb$$field_name), trim(o.rdb$$relation_name), trim(b.rdb$$field_name) FROM rdb$$ref_constraints r JOIN rdb$$relation_constraints c ON c.rdb$$constraint_name = r.rdb$$constraint_name JOIN rdb$$relation_constraints u ON u.rdb$$constraint_name = r.rdb$$const_name_uq"
+    let out = d.run("${keys} JOIN rdb$$index_segments a ON a.rdb$$index_name = c.rdb$$index_name JOIN rdb$$index_segments b ON b.rdb$$index_name = u.rdb$$index_name AND b.rdb$$field_position = a.rdb$$field_position JOIN rdb$$relation_constraints o ON o.rdb$$constraint_name = u.rdb$$constraint_name WHERE c.rdb$$relation_name = ${me} ORDER BY 1, a.rdb$$field_position", [], 0)?
+    for i in 0..out.rows.count() { add_to_bond(mut s.bonds, out.rows.cell(i, 0), out.rows.cell(i, 1), "", out.rows.cell(i, 2), out.rows.cell(i, 3)) }
+    let back = d.run("${keys} JOIN rdb$$index_segments a ON a.rdb$$index_name = u.rdb$$index_name JOIN rdb$$index_segments b ON b.rdb$$index_name = c.rdb$$index_name AND b.rdb$$field_position = a.rdb$$field_position JOIN rdb$$relation_constraints o ON o.rdb$$constraint_name = c.rdb$$constraint_name WHERE u.rdb$$relation_name = ${me} ORDER BY 3, 1, a.rdb$$field_position", [], 0)?
+    for i in 0..back.rows.count() { add_to_bond(mut s.inbound, back.rows.cell(i, 0), back.rows.cell(i, 1), "", back.rows.cell(i, 2), back.rows.cell(i, 3)) }
+    if t.sort is .View { s.ddl = "CREATE VIEW ${d.engine.ident(t.name)} AS\n${d.word("SELECT rdb$$view_source FROM rdb$$relations WHERE rdb$$relation_name = ${me}")?.trim()}" }
+    s
+}

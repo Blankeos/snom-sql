@@ -134,6 +134,7 @@ priv fn probe_sql(mut d: Db, e: Engine) needs { Line, std.sys.Stdio } fails { Fa
         .Pg => "SELECT pg_sleep(20)", .MySql => "SELECT sleep(20)", .Tds => "WAITFOR DELAY '00:00:20'"
         .Click => "SELECT sleepEachRow(1) FROM numbers(20) SETTINGS max_block_size = 1"
         .Sqlite | .Hrana | .Duck => "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3000000000) SELECT count(*) FROM c"
+        .Fire => "SELECT count(*) FROM rdb$$fields a, rdb$$fields b, rdb$$fields c, rdb$$fields d, rdb$$fields e"
         _ => ""
     }
     if slow.len() > 0 {

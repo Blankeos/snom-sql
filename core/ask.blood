@@ -26,7 +26,9 @@ priv fn like(e: Engine, name: str, slot: str, not: bool) -> str {
     if speech is .Big { return "LOWER(${as_text(e, name)}) ${n}LIKE LOWER(${slot})" }
     // TiDB compares text byte by byte unless it is told not to.
     if speech is .Pg | .Duck | .Snow || e is .TiDb { return "${as_text(e, name)} ${n}ILIKE ${slot} ESCAPE '!'" }
-    if speech is .Oracle | .Fire | .Trino { return "LOWER(${as_text(e, name)}) ${n}LIKE LOWER(${slot}) ESCAPE '!'" }
+    // Firebird must be told the type of a slot inside a function.
+    if speech is .Fire { return "LOWER(${as_text(e, name)}) ${n}LIKE LOWER(CAST(${slot} AS VARCHAR(8000))) ESCAPE '!'" }
+    if speech is .Oracle | .Trino { return "LOWER(${as_text(e, name)}) ${n}LIKE LOWER(${slot}) ESCAPE '!'" }
     "${as_text(e, name)} ${n}LIKE ${slot} ESCAPE '!'"
 }
 

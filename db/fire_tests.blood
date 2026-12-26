@@ -1,0 +1,31 @@
+namespace snom
+
+priv fn fire_one(c: FireCol, hex: str) -> str {
+    let rows = Rows.new([Column { name: "x" }])
+    let b = std.enc.hex_decode_vec(hex) ?? []
+    try { fire_put(c, b.view_of(), mut rows)? } catch { f => return f.text }
+    rows.cell(0, 0)
+}
+
+test "Arc4 against the published vector" {
+    let a = Arc4.new("Key")
+    assert std.enc.hex_str(a.turn("Plain").view_of()) == "bbf316e8d9"
+    assert std.enc.hex_str(a.turn("text").view_of()) == "40af0ad3"
+}
+
+test "Firebird values" {
+    assert fire_one(FireCol { type: 496, scale: -2 }, "fffffb2e") == "-12.34"
+    assert fire_one(FireCol { type: 32752 }, "80000000000000000000000000000000") == "-170141183460469231731687303715884105728"
+    assert fire_one(FireCol { type: 570 }, "00000000") == "1858-11-17"
+    assert fire_one(FireCol { type: 510 }, "00009e8b00000001") == "1970-01-01 00:00:00.0001"
+}
+
+test "another password gives another proof" {
+    let n = limbs_of((std.enc.hex_decode_vec("e67d2e994b2f900c3f41f08f5bb2627ed0d49ee1fe767a52efcd565cd6e768812c3e1e9ce8f0a8bea6cb13cd29ddebf7a96d4a93b55d488df099a15c89dcb0640738eb2cbdd9a8f7bab561ab1b0dc1c6cdabf303264a08d1bca932d1f1ee428b619d970f342aba9a65793b8b2f041ae5364350c16f735f56ecbca87bd57b29e7") ?? []).view_of())
+    let a: Vec<u32> = [7, 9, 11]
+    let mine = limb_pow([2], a, n)
+    let one = fire_proof("SYSDBA", "pw", [1, 2, 3], a, mine, [5, 6, 7], true)
+    let two = fire_proof("SYSDBA", "other", [1, 2, 3], a, mine, [5, 6, 7], true)
+    assert one.0.len() == 32 && one.1.len() == 20
+    assert one.0 != two.0
+}
