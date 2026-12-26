@@ -1,6 +1,10 @@
 /// A saved connection: where a database is and how to get in. Its password lives in the Keychain, never here.
 namespace snom
 
+/// `Usual` is yes, except in production.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Asks { Usual, Yes, No }
+
 /// What a database is for. Production is marked wherever it shows, and asks before it changes.
 @derive(Copy, Eq, Show, std.Json)
 pub enum Stage { None, Dev, Staging, Production }
@@ -34,6 +38,8 @@ pub struct Profile {
     read_only: bool = false
     /// What an engine needs besides, as `key=value` joined with `&`: a warehouse, a role, a token's kind.
     options: str = ""
+    /// Whether names from here may be sent to an agent.
+    asks: Asks = .Usual
 }
 
 pub fn Profile.fresh(e: Engine) -> Profile {
