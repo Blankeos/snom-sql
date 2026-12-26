@@ -133,7 +133,12 @@ priv fn Db.pg_shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault }
     let e = d.engine
     if e is .Redshift { return d.plain_shape(t)? }
     let me = "${e.literal(e.path(t.schema, t.name))}::regclass"
-    let r = d.run("SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull, coalesce(pg_catalog.pg_get_expr(ad.adbin, ad.adrelid), ''), a.attidentity::text, a.attgenerated::text, coalesce(pg_catalog.col_description(a.attrelid, a.attnum), ''), coalesce((SELECT k.ord FROM pg_catalog.pg_index i, unnest(i.indkey) WITH ORDINALITY k(n, ord) WHERE i.indrelid = a.attrelid AND i.indisprimary AND k.n = a.attnum), 0) FROM pg_catalog.pg_attribute a LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum WHERE a.attrelid = ${me} AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum", [], 0)?
+    // Greengage 6 is PostgreSQL 9.4 inside, which has no identity columns, generated columns or INCLUDE.
+    let v = d.pg[0].major()
+    let identity = if v < 10 { "''" } else { "a.attidentity::text" }
+    let made_by = if v < 12 { "''" } else { "a.attgenerated::text" }
+    let width = if v < 11 { "indnatts" } else { "indnkeyatts" }
+    let r = d.run("SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull, coalesce(pg_catalog.pg_get_expr(ad.adbin, ad.adrelid), ''), ${identity}, ${made_by}, coalesce(pg_catalog.col_description(a.attrelid, a.attnum), ''), coalesce((SELECT k.ord FROM pg_catalog.pg_index i, unnest(i.indkey) WITH ORDINALITY k(n, ord) WHERE i.indrelid = a.attrelid AND i.indisprimary AND k.n = a.attnum), 0) FROM pg_catalog.pg_attribute a LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum WHERE a.attrelid = ${me} AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum", [], 0)?
     for i in 0..r.rows.count() {
         let ty = r.rows.cell(i, 1)
         let made = r.rows.cell(i, 5)
@@ -148,7 +153,7 @@ priv fn Db.pg_shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault }
         s.ddl = "CREATE ${if t.sort is .Stored { "MATERIALIZED " } else { "" }}VIEW ${e.path(t.schema, t.name)} AS\n${d.word("SELECT pg_catalog.pg_get_viewdef(${me}, true)")?}"
         if t.sort is .View { return s }
     }
-    let ix = d.run("SELECT c.relname, pg_catalog.pg_get_indexdef(i.indexrelid, k.n, true), i.indisunique, i.indisprimary, am.amname FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam CROSS JOIN LATERAL generate_series(1, i.indnkeyatts) AS k(n) WHERE i.indrelid = ${me} ORDER BY i.indisprimary DESC, c.relname, k.n", [], 0)?
+    let ix = d.run("SELECT c.relname, pg_catalog.pg_get_indexdef(i.indexrelid, k.n, true), i.indisunique, i.indisprimary, am.amname FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam CROSS JOIN LATERAL generate_series(1, i.${width}) AS k(n) WHERE i.indrelid = ${me} ORDER BY i.indisprimary DESC, c.relname, k.n", [], 0)?
     for i in 0..ix.rows.count() { add_to_index(mut s.indexes, ix.rows.cell(i, 0), unquote(ix.rows.cell(i, 1)), ix.rows.cell(i, 2) == "true", ix.rows.cell(i, 3) == "true", ix.rows.cell(i, 4)) }
     let keys = "SELECT c.conname, a.attname, n.nspname, r.relname, b.attname FROM pg_catalog.pg_constraint c CROSS JOIN LATERAL unnest(c.conkey) WITH ORDINALITY k(n, ord)"
     let out = d.run("${keys} JOIN pg_catalog.pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.n JOIN pg_catalog.pg_class r ON r.oid = c.confrelid JOIN pg_catalog.pg_namespace n ON n.oid = r.relnamespace JOIN pg_catalog.pg_attribute b ON b.attrelid = c.confrelid AND b.attnum = c.confkey[k.ord] WHERE c.contype = 'f' AND c.conrelid = ${me} ORDER BY c.conname, k.ord", [], 0)?
@@ -169,9 +174,11 @@ priv fn Db.plain_shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Faul
     let s = Shape { thing: t.clone() }
     let e = d.engine
     let at = "table_schema = ${e.literal(t.schema)} AND table_name = ${e.literal(t.name)}"
-    let r = d.run("SELECT column_name, data_type, is_nullable, coalesce(column_default, '') FROM information_schema.columns WHERE ${at} ORDER BY ordinal_position", [], 0)?
+    let r = d.run("SELECT column_name, data_type, is_nullable, coalesce(column_default, ''), character_maximum_length, numeric_precision, numeric_scale FROM information_schema.columns WHERE ${at} ORDER BY ordinal_position", [], 0)?
     for i in 0..r.rows.count() {
         let ty = r.rows.cell(i, 1)
+        if ty.starts_with("character") && !r.rows.is_null(i, 4) { ty = "${ty}(${r.rows.cell(i, 4)})" }
+        if ty == "numeric" && !r.rows.is_null(i, 5) { ty = "numeric(${r.rows.cell(i, 5)},${r.rows.cell(i, 6)})" }
         s.fields.push(Field { name: r.rows.cell(i, 0), kind: kind_of_type(ty), type_name: ty, nullable: r.rows.cell(i, 2) != "NO", default: r.rows.cell(i, 3) })
     }
     let k = d.run("SELECT k.column_name FROM information_schema.key_column_usage k JOIN information_schema.table_constraints c ON c.constraint_name = k.constraint_name AND c.table_schema = k.table_schema AND c.table_name = k.table_name WHERE c.constraint_type = 'PRIMARY KEY' AND k.${at.replace("AND table", "AND k.table")} ORDER BY k.ordinal_position", [], 0)?

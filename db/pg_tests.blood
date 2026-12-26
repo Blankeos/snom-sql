@@ -1,0 +1,7 @@
+namespace snom
+
+test "servers made from PostgreSQL say their own name" {
+    assert pg_greeting("PostgreSQL 17.2 (Debian 17.2-1) on aarch64, compiled by gcc") == "PostgreSQL 17.2"
+    assert pg_greeting("PostgreSQL 8.0.2 on i686-pc-linux-gnu, compiled by GCC gcc (GCC) 3.4.2, Redshift 1.0.77467") == "Redshift 1.0.77467"
+    assert pg_greeting("PostgreSQL 9.4.26 (Greengage Database 6.28.1 build commit:abc) on x86_64") == "Greengage Database 6.28.1"
+}

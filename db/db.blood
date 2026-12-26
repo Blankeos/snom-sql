@@ -80,7 +80,7 @@ pub fn Db.word(mut d: Db, sql: str) -> str needs { Line } fails { Fault } { d.ru
 
 priv fn Db.hello(mut d: Db) -> str needs { Line } fails { Fault } {
     match d.engine.traits().speech {
-        .Pg => { let v = d.word("SELECT version()")?; first_words(v) }
+        .Pg => { let v = d.word("SELECT version()")?; pg_greeting(v) }
         .MySql => my_greeting(d.engine, d.word("SELECT version()")?)
         .Tds => first_words(d.word("SELECT @@VERSION")?)
         .Redis => "Redis ${d.redis[0].version}"
@@ -176,4 +176,16 @@ priv fn my_greeting(e: Engine, version: str) -> str {
     if cut_last(v, "-TiDB-") is .Some((_, own)) { v = own }
     if cut_at(v, "-MariaDB") is .Some((own, _)) { return "MariaDB ${own}" }
     "${e.name()} ${v}"
+}
+
+/// Redshift and Greengage put their own name after the PostgreSQL they come from.
+pub fn pg_greeting(v: str) -> str {
+    if cut_at(v, "Redshift ") is .Some((_, own)) { return "Redshift ${own}" }
+    if cut_at(v, "(Green") is .Some((_, own)) {
+        // `(Greengage Database 6.28.1 build …)`
+        let name = "Green${own}"
+        if cut_at(name, " build") is .Some((short, _)) { return short.clone() }
+        if cut_at(name, ")") is .Some((short, _)) { return short.clone() }
+    }
+    first_words(v)
 }

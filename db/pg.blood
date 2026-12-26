@@ -157,6 +157,15 @@ priv fn pg_builtin(oid: u32) -> str {
     }
 }
 
+/// The major version of PostgreSQL the server is, or was made from. 0 when it does not say.
+pub fn PgDb.major(d: PgDb) -> u64 {
+    let v = if d.said.get_view("server_version") is .Some(x) { "${x}" } else { "" }
+    let n: u64 = 0
+    let b: [u8] = v
+    for c in b { if c < '0' || c > '9' { break }; n = n * 10 + (c - '0').to_u64() }
+    n
+}
+
 priv fn PgDb.type_name(d: PgDb, oid: u32) -> str {
     let known = pg_builtin(oid)
     if known.len() > 0 { return known }
