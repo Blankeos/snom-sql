@@ -83,7 +83,7 @@ pub fn condition(e: Engine, filters: Vec<Filter>, fields: Vec<Field>, extra: str
 pub fn Ask.order(a: Ask, e: Engine, fields: Vec<Field>, keys: Vec<str>) -> Order {
     if e is .Mongo { return a.mongo_order(fields, keys) }
     let args: Vec<Option<str>> = []
-    let where = condition(e, a.filters, fields, a.where, mut args)
+    let where = if e is .Surreal { surreal_condition(a, fields) } else { condition(e, a.filters, fields, a.where, mut args) }
     let path = e.path(a.thing.schema, a.thing.name)
     let sorts: Vec<str> = []
     for s in a.sorts { sorts.push(if s.down { "${e.ident(s.col)} DESC" } else { e.ident(s.col) }) }
@@ -125,10 +125,12 @@ pub fn Ask.order(a: Ask, e: Engine, fields: Vec<Field>, keys: Vec<str>) -> Order
 pub fn Ask.count_order(a: Ask, e: Engine, fields: Vec<Field>) -> Order {
     if e is .Mongo { return Order { sql: "${mongo_path(a.thing.name)}.countDocuments(${mongo_condition(a, fields)})" } }
     let args: Vec<Option<str>> = []
-    let where = condition(e, a.filters, fields, a.where, mut args)
+    let where = if e is .Surreal { surreal_condition(a, fields) } else { condition(e, a.filters, fields, a.where, mut args) }
     let sql = "SELECT count(*) FROM ${e.path(a.thing.schema, a.thing.name)}"
     if e.traits().speech is .Tds { sql = sql.replace("count(*)", "count_big(*)") }
+    if e is .Surreal { sql = sql.replace("count(*)", "count()") }
     if where.len() > 0 { sql = "${sql} WHERE ${where}" }
+    if e is .Surreal { sql = "${sql} GROUP ALL" }
     Order { sql, args }
 }
 

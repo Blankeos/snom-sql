@@ -148,6 +148,7 @@ priv fn watch(mut o: Order, t: Target, rows: Rows, row: u64) {
 pub fn Draft.orders(d: Draft, t: Target, rows: Rows) -> Vec<Order> fails { Fault } {
     if t.engine is .Redis { return d.redis_orders(t, rows)? }
     if t.engine is .Mongo { return d.mongo_orders(t, rows)? }
+    if t.engine is .Surreal { return d.surreal_orders(t, rows)? }
     let out: Vec<Order> = []
     let path = t.engine.path(t.schema, t.table)
     let alter = t.engine is .ClickHouse

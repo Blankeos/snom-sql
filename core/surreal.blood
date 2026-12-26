@@ -1,0 +1,172 @@
+/// SurrealQL for the grid: its values, its filters and its changes. Everything a person typed is quoted.
+namespace snom
+
+/// `none | int`, `option<int>` and `record<person>` come down to one word. Several are `mixed`.
+pub fn surreal_type(ty: str) -> str {
+    let t = ty.trim().clone()
+    if t.starts_with("option<") && t.ends_with(">") { t = t[7..t.len() - 1].clone() }
+    // Only bars outside brackets part the types.
+    let deep: u64 = 0
+    let from: u64 = 0
+    let found = ""
+    for i in 0..t.len() + 1 {
+        let c: u8 = if i < t.len() { t.byte(i) } else { '|' }
+        if c == '<' { deep += 1 }
+        if c == '>' && deep > 0 { deep -= 1 }
+        if c != '|' || deep > 0 { continue }
+        let one = t[from..i].trim().clone()
+        from = i + 1
+        if cut_at(one, "<") is .Some((a, _)) { one = a.trim().clone() }
+        if one == "none" || one == "null" || one == found { continue }
+        if found.len() > 0 { return "mixed" }
+        found = one
+    }
+    if found == "any" { "" } else { found }
+}
+
+/// Whether a text is one value in brackets, with nothing after it that could be a statement.
+priv fn surreal_bracket(text: str) -> bool {
+    let t = text.trim().clone()
+    if !(t.starts_with("{") || t.starts_with("[") || t.starts_with("(") || t.starts_with("<set>")) { return false }
+    let deep: u64 = 0
+    let closed = false
+    for p in lex(t, .Surreal) {
+        if p.part is .Space { continue }
+        if p.part is .Note { return false }
+        if closed { return false }
+        let m = t[p.at..p.end]
+        if p.part is .Text && (m.len() < 2 || m.byte(0) != m.byte(m.len() - 1)) { return false }
+        if m == "{" || m == "[" || m == "(" { deep += 1 }
+        if m == "}" || m == "]" || m == ")" { if deep == 0 { return false }; deep -= 1; if deep == 0 { closed = true } }
+        if m == ";" { return false }
+    }
+    closed && deep == 0
+}
+
+/// A value as SurrealQL writes it. The field's type decides; without one, what the text looks like.
+pub fn surreal_literal(ty: str, kind: u8, text: str) -> str {
+    let quoted = Engine.Surreal.literal(text)
+    let one = surreal_type(ty)
+    match one {
+        "string" => return quoted
+        "record" | "uuid" | "duration" | "decimal" | "int" | "float" | "number" | "bool" => return "<${one}>${quoted}"
+        "datetime" => return "<datetime>${Engine.Surreal.literal(surreal_date(text))}"
+        "bytes" => return if is_hex(text) { "b\"${text[2..]}\"" } else { "<bytes>${quoted}" }
+        _ => {}
+    }
+    if surreal_bracket(text) { return if one == "set" && !text.trim().starts_with("<") { "<set>${text.trim()}" } else { text.trim().clone() } }
+    if kind == TIME { return "<datetime>${Engine.Surreal.literal(surreal_date(text))}" }
+    if (kind == NUMBER || one == "") && json_number(text) { return text.clone() }
+    if (kind == BOOL || one == "") && (text == "true" || text == "false") { return text.clone() }
+    quoted
+}
+
+/// `0x` and whole bytes in hex.
+priv fn is_hex(text: str) -> bool { text.starts_with("0x") && (try { let _ = std.enc.hex_decode_vec(text[2..])?; true } catch { _ => false }) }
+
+/// SurrealDB wants a `T` before the time and a zone after it.
+pub fn surreal_date(text: str) -> str {
+    let t = text.trim().clone()
+    if t.len() > 10 && t.byte(10) == ' ' { t = "${t[0..10]}T${t[11..]}" }
+    if t.len() == 16 { t = "${t}:00" }
+    if t.len() > 16 {
+        let tail = t[16..].clone()
+        if !(tail.ends_with("Z") || tail.contains("+") || tail.contains("-")) { t = "${t}Z" }
+    }
+    t
+}
+
+/// The filters as a condition.
+pub fn surreal_condition(a: Ask, fields: Vec<Field>) -> str {
+    let e: Engine = .Surreal
+    let parts: Vec<str> = []
+    for f in a.filters {
+        let name = e.ident(f.col)
+        let ty = type_in(fields, f.col)
+        let kind = kind_in(fields, f.col)
+        let there = "${name} != NONE AND ${name} != NULL"
+        let v = surreal_literal(ty, kind, f.text)
+        // Every type has a place in one great order, so a missing value is less than any number.
+        let text = "string::lowercase(<string>(${name} ?? ''))"
+        let bit = "string::lowercase(${e.literal(f.text)})"
+        parts.push(match f.op {
+            .Is => "${name} = ${v}"
+            .Not => "(${there} AND ${name} != ${v})"
+            .Less => "(${there} AND ${name} < ${v})"
+            .LessIs => "(${there} AND ${name} <= ${v})"
+            .More => "(${there} AND ${name} > ${v})"
+            .MoreIs => "(${there} AND ${name} >= ${v})"
+            .Has => "(${there} AND string::contains(${text}, ${bit}))"
+            .HasNot => "(${there} AND !string::contains(${text}, ${bit}))"
+            .Starts => "(${there} AND string::starts_with(${text}, ${bit}))"
+            .Ends => "(${there} AND string::ends_with(${text}, ${bit}))"
+            .Null => "(${name} = NONE OR ${name} = NULL)"
+            .NotNull => "(${there})"
+            .In => {
+                let all: Vec<str> = []
+                for one in f.text.split(",") { if one.trim().len() > 0 { all.push(surreal_literal(ty, kind, one.trim())) } }
+                "${name} IN [${std.text.join(all, ", ")}]"
+            }
+        })
+    }
+    if a.where.trim().len() > 0 { parts.push("(${a.where.trim()})") }
+    std.text.join(parts, " AND ")
+}
+
+/// Which record a row is.
+priv fn surreal_row(t: Target, rows: Rows, row: u64) -> str {
+    for k in t.keys { if rows.value(row, k) is .Some(v) { return surreal_literal("record", TEXT, v) } }
+    "NONE"
+}
+
+priv fn surreal_cell(t: Target, col: u64, kind: u8, text: str) -> str { surreal_literal(t.cols[col].type_name, kind, text) }
+
+/// A cell without a value. A field that may be missing goes missing; the rest hold NULL.
+priv fn surreal_none(ty: str) -> str { if (ty.contains("none") || ty.starts_with("option<")) && !ty.contains("null") { "NONE" } else { "NULL" } }
+
+pub fn Draft.surreal_orders(d: Draft, t: Target, rows: Rows) -> Vec<Order> fails { Fault } {
+    let out: Vec<Order> = []
+    let id: Option<u64> = .None
+    for i in 0..t.cols.len() { if t.cols[i].name == "id" { id = .Some(i) } }
+    if id is .None && !(d.tweaks.is_empty() && d.gone.is_empty()) { fail Fault { text: "These records came without their id", hint: "Without it, two records cannot be told apart." } }
+    let by = Target { engine: t.engine, schema: "", table: t.table.clone(), cols: t.cols.clone(), keys: [id ?? 0] }
+    for g in d.gone { out.push(Order { sql: "DELETE ${surreal_row(by, rows, g)} RETURN BEFORE", single: true }) }
+    let done: Vec<u64> = []
+    for tweak in d.tweaks {
+        let row = tweak.row
+        if done.contains(row) || d.gone.contains(row) { continue }
+        done.push(row)
+        let sets: Vec<str> = []
+        for other in d.tweaks {
+            if other.row != row { continue }
+            let c = t.cols[other.col].clone()
+            if c.name == "id" { fail Fault { text: "A record keeps its id for life", hint: "Add a new record and remove this one instead." } }
+            sets.push(match other.value {
+                .Null => "${t.engine.ident(c.name)} = ${surreal_none(c.type_name)}"
+                .Default => "${t.engine.ident(c.name)} = NONE"
+                .Text { text } => "${t.engine.ident(c.name)} = ${surreal_cell(t, other.col, if surreal_type(c.type_name) == "mixed" { rows.kind(row, other.col) } else { c.kind }, text)}"
+            })
+        }
+        out.push(Order { sql: "UPDATE ${surreal_row(by, rows, row)} SET ${std.text.join(sets, ", ")} RETURN BEFORE", single: true })
+    }
+    for row in d.fresh {
+        let what = t.engine.ident(t.table)
+        let sets: Vec<str> = []
+        for i in 0..row.len() {
+            let name = t.cols[i].name.clone()
+            match row[i] {
+                .Default => {}
+                .Null => if name != "id" { sets.push("${t.engine.ident(name)} = ${surreal_none(t.cols[i].type_name)}") }
+                .Text { text } => {
+                    if name != "id" { sets.push("${t.engine.ident(name)} = ${surreal_cell(t, i, t.cols[i].kind, text)}"); continue }
+                    // `7` and `ann` are enough; the table is known.
+                    let own = text.starts_with("${t.table}:") || text.starts_with("${t.engine.ident(t.table)}:")
+                    let key = if json_number(text) { text.clone() } else if own { "" } else { t.engine.ident(text) }
+                    what = surreal_literal("record", TEXT, if own { text.clone() } else { "${t.engine.ident(t.table)}:${key}" })
+                }
+            }
+        }
+        out.push(Order { sql: "CREATE ${what}${if sets.is_empty() { "" } else { " SET ${std.text.join(sets, ", ")}" }} RETURN NONE" })
+    }
+    out
+}

@@ -1,0 +1,375 @@
+/// SurrealDB, over HTTP. Each request stands alone, so where `USE` points is kept here, and a transaction
+/// is gathered here until its `COMMIT` sends it off in one piece.
+namespace snom
+
+pub struct SurrealDb {
+    priv web: Web
+    priv user: str
+    priv password: str
+    /// Where the user was made: "" for the whole server, or "ns" or "db".
+    priv level: str = ""
+    space: str
+    database: str
+    version: str = ""
+    /// The statements since `BEGIN`.
+    priv held: Vec<str> = []
+    priv holding: bool = false
+}
+
+pub fn SurrealDb.open(p: Profile, password: str) -> SurrealDb needs { Line } fails { Fault } {
+    let web = Web.open(p.host, p.port, p.secure)?
+    let (space, database) = if cut_at(p.database, "/") is .Some((a, b)) { (a, b) } else { (p.database.clone(), "") }
+    let d = SurrealDb { web, user: p.user.clone(), password: password.clone(), space, database }
+    errdefer d.close()
+    let h = d.web.ask("GET", "/version", [], "")?
+    let said = std.text.from_utf8_lossy(d.web.all()?.view_of())
+    if h.status != 200 || !said.starts_with("surrealdb-") { fail Fault { text: "That address is not a SurrealDB server", gone: true } }
+    d.version = said[10..].trim().clone()
+    // A user belongs to the server, a namespace or a database, and only the right one lets it in.
+    let refused: Option<Fault> = .None
+    for level in ["", "ns", "db"] {
+        d.level = level.clone()
+        try { let _ = d.run("RETURN 1", 1)?; return d } catch { f => { if f.text == "Stopped" || f.code != "401" { fail f }; if refused is .None { refused = .Some(f) } } }
+        if d.user.len() == 0 { break }
+    }
+    fail refused ?? Fault.lost("The server did not accept the login")
+}
+
+pub fn SurrealDb.close(move d: SurrealDb) needs { Line } { d.web.close() }
+
+priv fn SurrealDb.fields(d: SurrealDb) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("Accept", "application/cbor"), ("Content-Type", "text/plain")]
+    if d.user.len() > 0 { out.push(("Authorization", basic(d.user, d.password))) }
+    else if d.password.len() > 0 { out.push(("Authorization", "Bearer ${d.password}")) }
+    if d.space.len() > 0 { out.push(("Surreal-NS", d.space.clone())) }
+    if d.database.len() > 0 { out.push(("Surreal-DB", d.database.clone())) }
+    if d.level.len() > 0 { out.push(("Surreal-Auth-NS", d.space.clone())) }
+    if d.level == "db" { out.push(("Surreal-Auth-DB", d.database.clone())) }
+    out
+}
+
+/// `USE NS a DB b`. Leaves out what it does not say.
+pub fn surreal_use(sql: str) -> (Option<str>, Option<str>) {
+    let space: Option<str> = .None
+    let base: Option<str> = .None
+    let next: u64 = 0
+    for p in lex(sql, .Surreal) {
+        if p.part is .Space | .Note { continue }
+        let w = lower_part(sql, p)
+        if next == 0 {
+            if w == "ns" || w == "namespace" { next = 1 }
+            if w == "db" || w == "database" { next = 2 }
+            continue
+        }
+        let name = if p.part is .Name { sql[p.at + 1..p.end - 1].clone() } else { sql[p.at..p.end].clone() }
+        if next == 1 { space = .Some(name) } else { base = .Some(name) }
+        next = 0
+    }
+    (space, base)
+}
+
+pub fn SurrealDb.run(mut d: SurrealDb, sql: str, limit: u64) -> Outcome needs { Line } fails { Fault } {
+    let got = Outcome { sql: sql.clone() }
+    let first = first_word(sql)
+    if first.len() == 0 { return got }
+    // A block begins with a brace, whatever stands in it.
+    match if sql.trim().starts_with("{") { "" } else { first } {
+        "use" => {
+            let (space, base) = surreal_use(sql)
+            if space is .Some(s) { d.space = s; if base is .None { d.database = "" } }
+            if base is .Some(b) { d.database = b }
+            got.note = "Using ${d.space}/${d.database}"
+            return got
+        }
+        "let" => fail Fault { text: "A variable lives for one statement only here", hint: "Put it in a block: { LET $$x = 1; RETURN $$x; }" }
+        "begin" => { d.holding = true; d.held = []; got.note = "Gathering until COMMIT"; return got }
+        "cancel" => if d.holding { d.holding = false; d.held = []; got.note = "Dropped"; return got }
+        "commit" => if d.holding {
+            let all = std.mem.replace(mut d.held, [])
+            d.holding = false
+            if all.is_empty() { got.note = "Nothing to do"; return got }
+            return d.send("BEGIN;\n${std.text.join(all, ";\n")};\nCOMMIT;", got, limit, 0)?
+        }
+        _ => {}
+    }
+    if d.holding { d.held.push(sql.clone()); got.note = "Held until COMMIT"; return got }
+    d.send(sql, got, limit, sql.len())?
+}
+
+/// Runs a text as it is. `own` is how much of it the person wrote, for pointing at mistakes.
+priv fn SurrealDb.send(mut d: SurrealDb, text: str, move got: Outcome, limit: u64, own: u64) -> Outcome needs { Line } fails { Fault } {
+    let (status, raw) = try { let h = d.web.ask("POST", "/sql", d.fields(), text)?; (h.status, d.web.all()?) } catch { f => { if f.text == "Stopped" { fail Fault { text: "Stopped" } }; fail f } }
+    let b: [u8] = raw.view_of()
+    if status != 200 { fail surreal_fault(b, status, if own > 0 { text.clone() } else { "" }) }
+    let at: u64 = 0
+    let (major, _, count) = cbor_head(b, mut at)?
+    if major != 4 { fail Fault.odd("an answer that is not a list") }
+    let wrong: Option<Fault> = .None
+    let begun = false
+    for i in 0..count {
+        let from = at
+        let part = surreal_part(b, mut at)?
+        if !part.ok {
+            let why = ""
+            if part.at > 0 { let p = part.at; let _ = cbor_show(b, mut p, 0, false, mut why)? }
+            // The others only say that they were not run because of the first.
+            if wrong is .None || part.kind == "Thrown" || !(part.kind == "Query") && !(why.contains("transaction")) { wrong = .Some(Fault { text: surreal_words(why), code: part.kind.clone() }) }
+            continue
+        }
+        if at == from || part.at == 0 { continue }
+        let p = part.at
+        let rows = surreal_rows(b, mut p, if limit > 0 { limit } else { 0xFFFFFFFFFFFF })?
+        if rows.cols.is_empty() { continue }
+        if begun { got.rest.push(move rows) } else { got.rows = move rows; begun = true }
+    }
+    if wrong is .Some(f) { fail f }
+    let first = first_word(text)
+    if count == 1 && (first == "create" || first == "insert" || first == "update" || first == "upsert" || first == "delete" || first == "relate") {
+        // `DELETE` says nothing unless it is asked to, so nothing is not the same as none.
+        if first != "delete" || !got.rows.is_empty() || std.text.ascii_lower_str(text).contains("return before") { got.changed = .Some(got.rows.count()) }
+    }
+    if !begun { got.note = "Done" }
+    got
+}
+
+priv struct Answer { ok: bool = true, kind: str = "", at: u64 = 0 }
+
+/// One statement's answer: `{result, status, time, …}`. `at` in it is where the result starts.
+priv fn surreal_part(b: [u8], mut at: u64) -> Answer fails { Fault } {
+    let out = Answer {}
+    let (major, _, n) = cbor_head(b, mut at)?
+    if major != 5 { fail Fault.odd("an answer of another shape") }
+    for i in 0..n {
+        let name = ""
+        let _ = cbor_show(b, mut at, 0, false, mut name)?
+        let from = at
+        let value = ""
+        let _ = cbor_skip(b, mut at, 0)?
+        if name == "result" { out.at = from }
+        if name == "status" || name == "kind" {
+            let p = from
+            let _ = cbor_show(b, mut p, 0, false, mut value)?
+            if name == "status" { out.ok = value == "OK" } else { out.kind = value }
+        }
+    }
+    out
+}
+
+/// Steps over one value.
+pub fn cbor_skip(b: [u8], mut at: u64, deep: u64) fails { Fault } {
+    if deep > 100 { fail Fault.odd("values nested too deep") }
+    let (major, _, n) = cbor_head(b, mut at)?
+    match major {
+        2 | 3 => { if at > b.len() || n > b.len() - at { fail Fault.odd("a text that stops early") }; at += n }
+        4 => { for i in 0..cbor_count(b, at, n)? { cbor_skip(b, mut at, deep + 1)? } }
+        5 => { for i in 0..cbor_count(b, at, n)? { cbor_skip(b, mut at, deep + 1)?; cbor_skip(b, mut at, deep + 1)? } }
+        6 => cbor_skip(b, mut at, deep + 1)?
+        _ => {}
+    }
+}
+
+/// What a statement gave: objects become rows, with a column for every name that turns up.
+pub fn surreal_rows(b: [u8], mut at: u64, limit: u64) -> Rows fails { Fault } {
+    if at >= b.len() { fail Fault.odd("an answer that stops early") }
+    let list = b[at] >> 5 == 4
+    if b[at] >> 5 == 6 { let p = at; let (_, _, tag) = cbor_head(b, mut p)?; if tag == 6 { return Rows {} } }
+    if b[at] == 0xf6 { return Rows {} }
+    let n: u64 = 1
+    if list { let (_, _, count) = cbor_head(b, mut at)?; n = count }
+    if n == 0 { return Rows {} }
+    let more = n > limit
+    let start = at
+    let cols: Vec<Column> = []
+    let ends: Vec<u64> = []
+    // First the names and types, from every row that will be shown.
+    for i in 0..std.num.min<u64>(n, limit) {
+        if at >= b.len() { fail Fault.odd("an answer that stops early") }
+        if b[at] >> 5 != 5 { surreal_col(mut cols, "value", { let s = ""; cbor_show(b, mut at, 0, false, mut s)? }); continue }
+        let (_, _, fields) = cbor_head(b, mut at)?
+        for j in 0..fields {
+            let name = ""
+            let _ = cbor_show(b, mut at, 0, false, mut name)?
+            let s = ""
+            surreal_col(mut cols, name, cbor_show(b, mut at, 0, false, mut s)?)
+        }
+    }
+    // The record's own name leads.
+    let lead: Vec<Column> = []
+    for c in cols { if c.name == "id" { lead.push(c.clone()) } }
+    for c in cols { if c.name != "id" { lead.push(c.clone()) } }
+    cols = lead
+    let where = Map.new<str, u64>()
+    for i in 0..cols.len() { if cols[i].type_name == "" { cols[i].kind = TEXT }; let _ = where.insert(cols[i].name.clone(), i) }
+    let width = cols.len()
+    let rows = Rows.new(move cols)
+    let p = start
+    for i in 0..std.num.min<u64>(n, limit) {
+        let found: Vec<u64> = std.Vec.filled<u64>(width, 0)
+        if b[p] >> 5 != 5 { if where.get_view("value") is .Some(c) { found[c] = p }; cbor_skip(b, mut p, 0)? } else {
+            let (_, _, fields) = cbor_head(b, mut p)?
+            for j in 0..fields {
+                let name = ""
+                let _ = cbor_show(b, mut p, 0, false, mut name)?
+                if where.get_view(name) is .Some(c) { found[c] = p }
+                cbor_skip(b, mut p, 0)?
+            }
+        }
+        for c in 0..width {
+            if found[c] == 0 { rows.put_null(); continue }
+            let s = ""
+            let q = found[c]
+            let seen = cbor_show(b, mut q, 0, false, mut s)?
+            if seen.kind == NULL { rows.put_null() } else { rows.put_str(seen.kind, s) }
+        }
+    }
+    rows.more = more
+    rows
+}
+
+priv fn surreal_col(mut cols: Vec<Column>, name: str, seen: Seen) {
+    let empty = seen.kind == NULL
+    for i in 0..cols.len() {
+        if cols[i].name != name { continue }
+        if empty || cols[i].type_name == seen.ty { return }
+        if cols[i].type_name == "" { cols[i].type_name = seen.ty.clone(); cols[i].kind = seen.kind; return }
+        if cols[i].kind != seen.kind { cols[i].kind = TEXT }
+        cols[i].type_name = if cols[i].kind == NUMBER && seen.kind == NUMBER { "number" } else { "mixed" }
+        return
+    }
+    cols.push(Column { name: name.clone(), type_name: if empty { "" } else { seen.ty.clone() }, kind: if empty { TEXT } else { seen.kind } })
+}
+
+priv fn surreal_words(text: str) -> str {
+    if text.starts_with("An error occurred: ") { return text[19..].clone() }
+    if text.len() == 0 { "The statement failed" } else { text.clone() }
+}
+
+/// `Parse error: Unexpected token…\n --> [1:14]\n…`
+pub fn surreal_fault(b: [u8], status: u64, sql: str) -> Fault {
+    let f = Fault { text: "", code: "${status}" }
+    let said = std.text.from_utf8_lossy(b)
+    let at: u64 = 0
+    // Mistakes come as CBOR too, or as JSON from whatever stands in front of the server.
+    let told = try {
+        let (major, _, n) = cbor_head(b, mut at)?
+        if major == 5 {
+            for i in 0..n {
+                let name = ""
+                let _ = cbor_show(b, mut at, 0, false, mut name)?
+                let value = ""
+                let _ = cbor_show(b, mut at, 0, false, mut value)?
+                if name == "information" { said = value }
+            }
+        }
+        major == 5
+    } catch { Fault { .. } => false }
+    // Some mistakes come as JSON whatever was asked for.
+    if said.starts_with("{") { try { let info = skim_word(said, skim(said)?, "information")?; if info.len() > 0 { said = info; told = true } } catch { Fault { .. } => () } }
+    if status == 500 && said.trim().len() == 0 { return Fault { text: "SurrealDB could not send this result", code: "500", hint: "Patterns and closures cannot leave the server. Turn them into text first." } }
+    if !told || status == 401 { return web_fault(status, said, "") }
+    f.text = said.clone()
+    if cut_at(said, "\n -->") is .Some((text, rest)) {
+        f.text = text
+        if cut_at(rest, "[") is .Some((_, place)) {
+            if cut_at(place, "]") is .Some((spot, _)) {
+                if cut_at(spot, ":") is .Some((line, col)) { if sql.len() > 0 { f.at = place_in(sql, whole(line) ?? 1, whole(col) ?? 1) } }
+            }
+        }
+    }
+    if f.text.starts_with("Parse error: ") { f.text = f.text[13..].clone() }
+    if f.text.len() == 0 { return web_fault(status, "", "") }
+    f
+}
+
+/// Runs orders as one: `THROW` undoes everything when a change did not meet its one record.
+pub fn Db.surreal_apply(mut d: Db, orders: Vec<Order>) -> u64 needs { Line } fails { Fault } {
+    if orders.is_empty() { return 0 }
+    let gone = "A row changed or disappeared since it was loaded"
+    let text = "BEGIN;\n"
+    for o in orders { text.push(if o.single { "IF array::len((${o.sql})) != 1 { THROW ${Engine.Surreal.literal(gone)} };\n" } else { "${o.sql};\n" }) }
+    text.push("COMMIT;")
+    try { let _ = d.surreal[0].send(text, Outcome {}, 0, 0)?; () } catch { f => { if f.text == gone { f.hint = "It was not saved. Reload the table and try again." }; fail f } }
+    orders.len()
+}
+
+/// The names in the server's own description of itself.
+priv fn Db.surreal_info(mut d: Db, of: str, name: str) -> str needs { Line } fails { Fault } {
+    let r = d.run("INFO FOR ${of}", [], 1)?
+    if r.rows.column(name) is .Some(c) { if !r.rows.is_empty() { return r.rows.cell(0, c) } }
+    ""
+}
+
+pub fn Db.surreal_names(mut d: Db) -> Vec<str> needs { Line } fails { Fault } {
+    let out: Vec<str> = []
+    // A user of one namespace may not look at the server.
+    let spaces: Vec<str> = []
+    try {
+        let t = d.surreal_info("ROOT", "namespaces")?
+        if t.len() > 0 { for f in skim_fields(t, skim(t)?)? { spaces.push(f.0.clone()) } }
+    } catch { f => { if f.gone { fail f }; spaces.push(d.surreal[0].space.clone()) } }
+    let was = (d.surreal[0].space.clone(), d.surreal[0].database.clone())
+    for s in spaces {
+        d.surreal[0].space = s.clone()
+        d.surreal[0].database = ""
+        let t = try { d.surreal_info("NS", "databases")? } catch { f => { d.surreal[0].space = was.0.clone(); d.surreal[0].database = was.1.clone(); if f.gone { fail f }; "" } }
+        if t.len() > 0 { for f in skim_fields(t, skim(t)?)? { out.push("${s}/${f.0}") } }
+    }
+    d.surreal[0].space = was.0
+    d.surreal[0].database = was.1
+    out
+}
+
+pub fn Db.surreal_things(mut d: Db) -> Vec<Thing> needs { Line } fails { Fault } {
+    if d.surreal[0].database.len() == 0 { return [] }
+    let t = d.surreal_info("DB STRUCTURE", "tables")?
+    let out: Vec<Thing> = []
+    if t.len() == 0 { return out }
+    for x in skim_list(t, skim(t)?)? {
+        let view = skim_field(t, x, "view")? is .Some(v) && t.byte(v.from) == '{'
+        out.push(Thing { name: skim_word(t, x, "name")?, sort: if view { .Stored } else { .Table } })
+    }
+    out.sort_by { a, b => std.Ord.cmp(a.name, b.name) }
+    out
+}
+
+pub fn Db.surreal_shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault } {
+    let s = Shape { thing: t.clone() }
+    let me = Engine.Surreal.ident(t.name)
+    s.fields.push(Field { name: "id", type_name: "record", nullable: false, key: 1 })
+    let r = d.run("INFO FOR TABLE ${me} STRUCTURE", [], 1)?
+    let text = if r.rows.column("fields") is .Some(c) { r.rows.cell(0, c) } else { "" }
+    if text.len() > 0 {
+        for f in skim_list(text, skim(text)?)? {
+            let name = skim_word(text, f, "name")?
+            // `tags.*` and `address.city` live inside another field.
+            if name == "id" || name.contains(".") || name.contains("[") { continue }
+            let ty = skim_word(text, f, "kind")?
+            let fixed = skim_field(text, f, "value")? is .Some(v) && text.byte(v.from) == '"' || skim_word(text, f, "readonly")? == "true"
+            s.fields.push(Field { name, type_name: ty.clone(), kind: kind_of_type(surreal_type(ty)), nullable: ty.len() == 0 || ty.starts_with("none") || ty.starts_with("option") || ty.contains("null") || ty == "any", default: skim_word(text, f, "default")?, note: skim_word(text, f, "comment")?, auto: fixed })
+        }
+    }
+    let ix = if r.rows.column("indexes") is .Some(c) { r.rows.cell(0, c) } else { "" }
+    if ix.len() > 0 {
+        for x in skim_list(ix, skim(ix)?)? {
+            let cols: Vec<str> = []
+            if skim_field(ix, x, "cols")? is .Some(list) {
+                if ix.byte(list.from) == '[' { for c in skim_list(ix, list)? { cols.push(skim_text(ix, c)) } } else { for c in skim_text(ix, list).split(",") { cols.push(c.trim().clone()) } }
+            }
+            let how = skim_word(ix, x, "index")?
+            s.indexes.push(Index { name: skim_word(ix, x, "name")?, cols, unique: how.starts_with("UNIQUE"), how: std.text.ascii_lower_str(how) })
+        }
+    }
+    // Without a schema, the first records say what there is.
+    let some = d.run("SELECT * FROM ${me} LIMIT 100", [], 100)?
+    for c in some.rows.cols { if s.field(c.name) is .None { s.fields.push(Field { name: c.name.clone(), type_name: c.type_name.clone(), kind: c.kind }) } }
+    // The statements that made it, in the server's own words.
+    let lines: Vec<str> = []
+    let tables = d.surreal_info("DB", "tables")?
+    if tables.len() > 0 { lines.push(skim_word(tables, skim(tables)?, t.name)?) }
+    let whole_ = d.run("INFO FOR TABLE ${me}", [], 1)?
+    for part in ["fields", "indexes", "events"] {
+        if whole_.rows.column(part) is .Some(c) { let j = whole_.rows.cell(0, c); if j.len() > 0 { for f in skim_fields(j, skim(j)?)? { lines.push(skim_text(j, f.1)) } } }
+    }
+    if !lines.is_empty() { s.ddl = "${std.text.join(lines, ";\n")};" }
+    s
+}

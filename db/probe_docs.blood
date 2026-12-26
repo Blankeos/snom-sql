@@ -204,3 +204,76 @@ priv fn probe_read(mut d: Db, e: Engine) needs { Line, std.sys.Stdio } fails { F
     let _ = d.run("DROP TABLE snom_probe", none, 0)?
     say("  ok cleaned up")
 }
+
+priv fn probe_surreal(mut d: Db) needs { Line, std.sys.Stdio } fails { Fault } {
+    let none: Vec<Option<str>> = []
+    let run = "DEFINE NAMESPACE IF NOT EXISTS ${d.surreal[0].space}; DEFINE DATABASE IF NOT EXISTS ${d.surreal[0].database}; REMOVE TABLE IF EXISTS snom_probe"
+    for s in run.split(";") { let _ = d.run(s.trim(), none, 0)? }
+    let made = d.run("CREATE snom_probe:1 SET name = 'it\\'s \"né\" 雪 $$1', n = 9007199254740993, price = 12345678.0123456789dec, at = d'2026-02-03T04:05:06.789Z', tags = ['a', {b: 1}], who = snom_probe:2, raw = b\"00ff\", u = u'018a6680-bef9-701b-9025-e1754f296a0f', took = 1h30m", none, 0)?
+    expect(made.changed == .Some(1), "a record made")?
+    let _ = d.run("CREATE snom_probe:2 SET name = 'two', n = 2, ok = true", none, 0)?
+    let _ = d.run("CREATE snom_probe:3 SET name = 'three', n = 3.5, gone = NULL", none, 0)?
+    let _ = d.run("DEFINE INDEX by_name ON snom_probe FIELDS name UNIQUE", none, 0)?
+    let seen: Option<Thing> = .None
+    for x in d.things()? { if x.name == "snom_probe" { seen = .Some(x.clone()) } }
+    let .Some(thing) = seen else { fail Fault.of("the new table is not in the list") }
+    let shape = d.shape(thing)?
+    let kinds: Vec<str> = []
+    for f in shape.fields { kinds.push("${f.name} ${f.type_name}") }
+    say("  ok shape: ${std.text.join(kinds, ", ")}; ${shape.indexes.len()} indexes\n${shape.ddl}")
+    let page = d.page(Ask { thing: thing.clone(), sorts: [By { col: "id" }], limit: 2 }, shape)?
+    grid(page)
+    expect(page.rows.count() == 2 && page.rows.more, "a page of two, and more to come")?
+    expect(page.rows.cell(0, at_col(page, "n")) == "9007199254740993" && page.rows.cell(0, at_col(page, "price")) == "12345678.0123456789", "numbers keep their digits")?
+    let next = d.page(Ask { thing: thing.clone(), sorts: [By { col: "id" }], limit: 2, offset: 2 }, shape)?
+    expect(next.rows.count() == 1 && !next.rows.more, "the second page ends")?
+    let tries: Vec<(Filter, u64)> = [
+        (Filter { col: "name", op: .Has, text: "NÉ\" 雪 $$" }, 1), (Filter { col: "name", op: .Has, text: "'" }, 1), (Filter { col: "name", op: .Starts, text: "T" }, 2), (Filter { col: "name", op: .HasNot, text: "t" }, 0), (Filter { col: "name", op: .Ends, text: "O" }, 1)
+        (Filter { col: "n", op: .More, text: "2" }, 2), (Filter { col: "n", op: .In, text: "2, 3.5" }, 2), (Filter { col: "ok", op: .Is, text: "true" }, 1), (Filter { col: "ok", op: .Null }, 2), (Filter { col: "ok", op: .NotNull }, 1), (Filter { col: "price", op: .Less, text: "99999999" }, 1)
+        (Filter { col: "price", op: .Is, text: "12345678.0123456789" }, 1), (Filter { col: "u", op: .Is, text: "018a6680-bef9-701b-9025-e1754f296a0f" }, 1), (Filter { col: "raw", op: .Is, text: "0x00ff" }, 1), (Filter { col: "took", op: .More, text: "1h" }, 1)
+        (Filter { col: "at", op: .Less, text: "2026-03-01" }, 1), (Filter { col: "who", op: .Is, text: "snom_probe:2" }, 1), (Filter { col: "id", op: .Is, text: "snom_probe:3" }, 1)
+    ]
+    for one in tries {
+        let ask = Ask { thing: thing.clone(), filters: [Filter { col: one.0.col.clone(), op: one.0.op, text: one.0.text.clone() }] }
+        let n = d.page(ask, shape)?.rows.count()
+        let m = d.count(ask, shape)?
+        expect(n == one.1 && m == n, "${one.0.col} ${one.0.op.word()} ${one.0.text}: ${n}")?
+    }
+    let all = d.page(Ask { thing: thing.clone(), sorts: [By { col: "id" }], where: "n != NONE" }, shape)?
+    let target = target_of(.Surreal, thing, all)
+    let change = Draft {}
+    change.set(all.rows, 0, at_col(all, "tags"), .Text { text: "[\"z\", snom_probe:3, {\"at\": d'2026-01-01T00:00:00Z'}]" })
+    change.set(all.rows, 0, at_col(all, "at"), .Text { text: "2027-01-01 10:00" })
+    change.set(all.rows, 1, at_col(all, "name"), .Text { text: "}; REMOVE TABLE snom_probe; '" })
+    change.set(all.rows, 1, at_col(all, "ok"), .Null)
+    change.toggle_gone(2)
+    let fresh: Vec<Value> = []
+    for c in target.cols { fresh.push(match c.name { "id" => .Text { text: "a b" }, "name" => .Text { text: "new" }, "n" => .Text { text: "7" }, "who" => .Text { text: "snom_probe:1" }, _ => Value.Default }) }
+    change.fresh.push(move fresh)
+    let orders = change.orders(target, all.rows)?
+    for o in orders { say("    ${o.sql}") }
+    let _ = d.apply(orders)?
+    let after = d.page(Ask { thing: thing.clone(), sorts: [By { col: "n" }] }, shape)?
+    grid(after)
+    expect(after.rows.count() == 3 && after.rows.cell(0, at_col(after, "name")) == "}; REMOVE TABLE snom_probe; '" && after.rows.is_null(0, at_col(after, "ok")), "changed, removed and added")?
+    expect(after.rows.cell(2, at_col(after, "tags")) == "[\"z\", snom_probe:3, {\"at\": d'2026-01-01T00:00:00Z'}]" && after.rows.cell(2, at_col(after, "at")) == "2027-01-01T10:00:00Z", "nested values keep their types")?
+    let refused = try { let _ = d.apply([Order { sql: "UPDATE snom_probe:1 SET name = 'no' RETURN BEFORE", single: true }, Order { sql: "UPDATE snom_probe:77 SET name = 'no' RETURN BEFORE", single: true }])?; false } catch { f => { say("    ${f.text}"); true } }
+    expect(refused && d.count(Ask { thing: thing.clone(), filters: [Filter { col: "name", op: .Is, text: "no" }] }, shape)? == 0, "a half-done change is undone")?
+    let twice = try { let _ = d.run("CREATE snom_probe:9 SET name = 'new'", none, 0)?; "" } catch { f => "${f.text} [${f.code}]" }
+    say("    ${twice}")
+    expect(twice.len() > 0, "a unique index says no")?
+    let wrong = try { let _ = d.run("SELECT *\nFORM x", none, 10)?; Fault.of("") } catch { f => f }
+    say("    ${wrong.text} [${wrong.code}] at ${wrong.at}")
+    expect(wrong.at == 15 || wrong.at == 10, "a mistake is explained, with its place")?
+    let from = std.sys.Clock.now()
+    let ended = provide { Stop.After(from + 400_000_000) } { try { let _ = d.run("SLEEP 10s", none, 10)?; "finished" } catch { f => f.text } }
+    say("    ${ended} after ${(std.sys.Clock.now() - from) / 1_000_000} ms")
+    expect(ended == "Stopped", "a slow statement stops")?
+    expect(d.count(Ask { thing: thing.clone() }, shape)? == 3, "and the connection still works")?
+    for s in ["BEGIN", "CREATE snom_probe:20", "CANCEL", "BEGIN", "CREATE snom_probe:21", "COMMIT"] { let _ = d.run(s, none, 0)? }
+    expect(d.count(Ask { thing: thing.clone() }, shape)? == 4, "a transaction typed by hand")?
+    let some = d.run("SELECT * FROM snom_probe", none, 2)?
+    expect(some.rows.count() == 2 && some.rows.more, "a limit")?
+    let _ = d.run("REMOVE TABLE snom_probe", none, 0)?
+    say("  ok cleaned up; ${std.text.join(d.databases()?, ", ")}")
+}

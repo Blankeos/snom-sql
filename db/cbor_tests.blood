@@ -1,0 +1,51 @@
+namespace snom
+
+priv fn cbor_shown(hex: str, inside: bool) -> (str, str) fails { Fault } {
+    let raw = try { std.enc.hex_decode_vec(hex)? } catch { _ => fail Fault.of("bad hex in a test") }
+    let out = ""
+    let at: u64 = 0
+    let s = cbor_show(raw.view_of(), mut at, 0, inside, mut out)?
+    if at != raw.len() { fail Fault.of("bytes left over") }
+    (s.ty, out)
+}
+
+test "SurrealDB's own types keep their names" {
+    assert cbor_shown("1b0020000000000001", false)? == ("int", "9007199254740993")
+    assert cbor_shown("24", false)? == ("int", "-5")
+    assert cbor_shown("f93e00", false)? == ("float", "1.5")
+    assert cbor_shown("f94000", false)? == ("float", "2.0")
+    assert cbor_shown("fb3ff8000000000000", false)? == ("float", "1.5")
+    assert cbor_shown("ca73313233343536373 82e30313233343536373839".replace(" ", ""), false)? == ("decimal", "12345678.0123456789")
+    assert cbor_shown("cc821a698173f21a075bcd15", false)? == ("datetime", "2026-02-03T04:05:06.123456789Z")
+    assert cbor_shown("ce81191518", false)? == ("duration", "1h30m")
+    assert cbor_shown("c88266706572736f6e01", false)? == ("record", "person:1")
+    assert cbor_shown("c88266706572736f6e63782079", false)? == ("record", "person:`x y`")
+    assert cbor_shown("d82550018a6680bef9701b9025e1754f296a0f", false)? == ("uuid", "018a6680-bef9-701b-9025-e1754f296a0f")
+    assert cbor_shown("426869", false)? == ("bytes", "0x6869")
+    assert cbor_shown("c6f6", false)? == ("none", "")
+}
+
+test "what is nested can be read back" {
+    assert cbor_shown("a26161c88266706572736f6e026162c6f6", false)? == ("object", "{\"a\": person:2, \"b\": NONE}")
+    assert cbor_shown("d85882f93c00f94000", false)? == ("geometry", "{\"type\": \"Point\", \"coordinates\": [1.0, 2.0]}")
+    assert cbor_shown("d8388201 02".replace(" ", ""), true)? == ("set", "<set>[1, 2]")
+}
+
+test "small floats widen" {
+    assert small_float(0x0001, true) == 0.000000059604644775390625
+    assert small_float(0x3DCCCCCD, false) > 0.09999999 && small_float(0x3DCCCCCD, false) < 0.10000001
+    assert small_float(0xC000, true) == -2.0
+    assert small_float(0, true) == 0.0
+}
+
+test "bytes that stop early are refused" {
+    for bad in ["", "1b00", "63616", "82", "9bffffffffffffffff", "c8", "5f", "a16161"] {
+        let refused = try { let _ = cbor_shown(if bad.len() % 2 == 1 { "${bad}0" } else { bad.clone() }, false)?; false } catch { Fault { .. } => true }
+        assert refused
+    }
+}
+
+test "durations" {
+    assert span_text(0, 0) == "0ns"
+    assert span_text(90061, 1_002_003) == "1d1h1m1s1ms2µs3ns"
+}

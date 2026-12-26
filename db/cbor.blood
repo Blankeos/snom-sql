@@ -1,0 +1,239 @@
+/// SurrealDB's values, as it sends them in CBOR. JSON would lose which text is a record, a date or a decimal.
+namespace snom
+
+/// What a value was: SurrealDB's word for its type, and how the grid shows it.
+@derive(Eq, Show)
+pub struct Seen { ty: str, kind: u8 }
+
+/// The first byte's kind, and the number that comes with it.
+priv fn cbor_head(b: [u8], mut at: u64) -> (u8, u8, u64) fails { Fault } {
+    if at >= b.len() { fail Fault.odd("a value that stops early") }
+    let major = b[at] >> 5
+    let low = b[at] & 31
+    at += 1
+    if low < 24 { return (major, low, low.to_u64()) }
+    if low > 27 { fail Fault.odd("a value of unknown length") }
+    let n: u64 = 1u64 << (low - 24).to_u64()
+    if at + n > b.len() { fail Fault.odd("a value that stops early") }
+    let v: u64 = 0
+    for i in 0..n { v = (v << 8) | b[at + i].to_u64() }
+    at += n
+    (major, low, v)
+}
+
+/// How many values follow. Each takes a byte at least, so a wild count is caught here.
+priv fn cbor_count(b: [u8], at: u64, n: u64) -> u64 fails { Fault } {
+    if at > b.len() || n > b.len() - at { fail Fault.odd("a list that is too long") }
+    n
+}
+
+/// A 2- or 4-byte float, widened.
+pub fn small_float(bits: u64, half: bool) -> f64 {
+    let (width, bias): (u64, u64) = if half { (10, 15) } else { (23, 127) }
+    let man = bits & ((1u64 << width) - 1)
+    let exp = (bits >> width) & (bias * 2 + 1)
+    let sign = if half { bits >> 15 } else { bits >> 31 }
+    if exp == bias * 2 + 1 { return std.f64.from_bits((sign << 63) | (2047u64 << 52) | (man << (52 - width))) }
+    if exp == 0 {
+        if man == 0 { return std.f64.from_bits(sign << 63) }
+        // Below the smallest usual number: shift until the leading bit is where it belongs.
+        exp = 1
+        while man & (1u64 << width) == 0 { man = man << 1; bias += 1 }
+        man = man & ((1u64 << width) - 1)
+    }
+    std.f64.from_bits((sign << 63) | ((exp + 1023 - bias) << 52) | (man << (52 - width)))
+}
+
+/// A name that needs no quotes in SurrealQL.
+priv fn surreal_plain(name: str) -> bool {
+    if name.len() == 0 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let letter = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_'
+        if !(letter || i > 0 && c >= '0' && c <= '9') { return false }
+    }
+    true
+}
+
+pub fn surreal_name(name: str) -> str { if surreal_plain(name) { name.clone() } else { Engine.Surreal.ident(name) } }
+
+/// Seconds and nanoseconds as `1h30m`.
+pub fn span_text(seconds: u64, nanos: u64) -> str {
+    if seconds == 0 && nanos == 0 { return "0ns" }
+    let out = ""
+    let left = seconds
+    for u in [("y", 31536000u64), ("w", 604800), ("d", 86400), ("h", 3600), ("m", 60), ("s", 1)] { if left >= u.1 { out.push("${left / u.1}${u.0}"); left = left % u.1 } }
+    let tiny = nanos
+    for u in [("ms", 1_000_000u64), ("µs", 1000), ("ns", 1)] { if tiny >= u.1 { out.push("${tiny / u.1}${u.0}"); tiny = tiny % u.1 } }
+    out
+}
+
+/// A date with all nine digits of its second, or as few as it needs.
+pub fn nano_date(seconds: i64, nanos: u64) -> str {
+    let d = date_text(seconds * 1000)
+    if nanos == 0 { return d }
+    let digits = "${1_000_000_000 + nanos}"
+    let end = digits.len()
+    while end > 4 && digits.ends_with("0") && digits[end - 3..end] == "000" { end -= 3; digits = digits[0..end].clone() }
+    "${d[0..d.len() - 1]}.${digits[1..end]}Z"
+}
+
+/// Reads a list of whole numbers, as dates and durations come.
+priv fn cbor_pair(b: [u8], mut at: u64) -> (i64, u64) fails { Fault } {
+    let (major, _, n) = cbor_head(b, mut at)?
+    if major != 4 || n > 2 { fail Fault.odd("a date of another shape") }
+    let out: Vec<i64> = [0, 0]
+    for i in 0..n {
+        let (m, _, v) = cbor_head(b, mut at)?
+        if m > 1 || v > 0x7FFFFFFFFFFFFFFF { fail Fault.odd("a date of another shape") }
+        out[i] = if m == 1 { -1 - v.to_i64() } else { v.to_i64() }
+    }
+    (out[0], std.num.max<i64>(out[1], 0).to_u64())
+}
+
+/// The numbers of a shape on the map.
+priv fn cbor_place(b: [u8], mut at: u64, tag: u64, deep: u64, mut out: str) fails { Fault } {
+    let (major, _, n) = cbor_head(b, mut at)?
+    if major != 4 || deep > 60 { fail Fault.odd("a shape without points") }
+    out.push("[")
+    for i in 0..cbor_count(b, at, n)? {
+        if i > 0 { out.push(", ") }
+        if tag == 88 { let _ = cbor_show(b, mut at, deep + 1, true, mut out)? } else {
+            let (m, _, inner) = cbor_head(b, mut at)?
+            if m != 6 { fail Fault.odd("a shape without a name") }
+            if tag == 94 { cbor_shape(b, mut at, inner, deep + 1, mut out)? } else { cbor_place(b, mut at, inner, deep + 1, mut out)? }
+        }
+    }
+    out.push("]")
+}
+
+priv fn cbor_shape(b: [u8], mut at: u64, tag: u64, deep: u64, mut out: str) fails { Fault } {
+    let name = match tag { 88 => "Point", 89 => "LineString", 90 => "Polygon", 91 => "MultiPoint", 92 => "MultiLineString", 93 => "MultiPolygon", _ => "GeometryCollection" }
+    out.push("{\"type\": \"${name}\", \"${if tag == 94 { "geometries" } else { "coordinates" }}\": ")
+    cbor_place(b, mut at, tag, deep, mut out)?
+    out.push("}")
+}
+
+/// One end of a range, with its sign.
+priv fn cbor_bound(b: [u8], mut at: u64, deep: u64, last: bool, mut out: str) fails { Fault } {
+    if at < b.len() && b[at] == 0xf6 { at += 1; if last { out.push("..") }; return }
+    let (m, _, tag) = cbor_head(b, mut at)?
+    if m != 6 || tag != 50 && tag != 51 { fail Fault.odd("a range of another shape") }
+    if last { out.push(if tag == 50 { "..=" } else { ".." }) }
+    let _ = cbor_show(b, mut at, deep + 1, true, mut out)?
+    if !last && tag == 51 { out.push(">") }
+}
+
+/// The part of a record's name after the colon.
+priv fn cbor_key(b: [u8], mut at: u64, deep: u64, mut out: str) fails { Fault } {
+    if at < b.len() && b[at] >> 5 == 3 {
+        let raw = ""
+        let _ = cbor_show(b, mut at, deep + 1, false, mut raw)?
+        out.push(surreal_name(raw))
+        return
+    }
+    let _ = cbor_show(b, mut at, deep + 1, true, mut out)?
+}
+
+/// Adds one value to `out` and says what it was. `inside` writes it as SurrealQL would, so that a list or an
+/// object can be edited and read back with every type in place.
+pub fn cbor_show(b: [u8], mut at: u64, deep: u64, inside: bool, mut out: str) -> Seen fails { Fault } {
+    if deep > 100 { fail Fault.odd("values nested too deep") }
+    let (major, low, n) = cbor_head(b, mut at)?
+    match major {
+        0 => { out.push("${n}"); Seen { ty: "int", kind: NUMBER } }
+        1 => { if n > 0x7FFFFFFFFFFFFFFF { fail Fault.odd("a number that is too small") }; out.push("${-1 - n.to_i64()}"); Seen { ty: "int", kind: NUMBER } }
+        2 => {
+            if at > b.len() || n > b.len() - at { fail Fault.odd("bytes that stop early") }
+            let hex = std.enc.hex_str(b[at..at + n])
+            at += n
+            out.push(if inside { "b\"${hex}\"" } else { "0x${hex}" })
+            Seen { ty: "bytes", kind: BYTES }
+        }
+        3 => {
+            if at > b.len() || n > b.len() - at { fail Fault.odd("a text that stops early") }
+            let text = std.text.from_utf8_lossy(b[at..at + n])
+            at += n
+            if inside { push_json_text(mut out, text) } else { out.push(text) }
+            Seen { ty: "string", kind: TEXT }
+        }
+        4 => {
+            out.push("[")
+            for i in 0..cbor_count(b, at, n)? { if i > 0 { out.push(", ") }; let _ = cbor_show(b, mut at, deep + 1, true, mut out)? }
+            out.push("]")
+            Seen { ty: "array", kind: JSON }
+        }
+        5 => {
+            out.push("{")
+            for i in 0..cbor_count(b, at, n)? {
+                if i > 0 { out.push(", ") }
+                let name = ""
+                let _ = cbor_show(b, mut at, deep + 1, false, mut name)?
+                push_json_text(mut out, name)
+                out.push(": ")
+                let _ = cbor_show(b, mut at, deep + 1, true, mut out)?
+            }
+            out.push("}")
+            Seen { ty: "object", kind: JSON }
+        }
+        6 => cbor_tagged(b, mut at, n, deep, inside, mut out)?
+        _ => match low {
+            20 => { out.push("false"); Seen { ty: "bool", kind: BOOL } }
+            21 => { out.push("true"); Seen { ty: "bool", kind: BOOL } }
+            22 | 23 => { if inside { out.push("null") }; Seen { ty: "null", kind: NULL } }
+            25 | 26 | 27 => {
+                let x = if low == 27 { std.f64.from_bits(n) } else { small_float(n, low == 25) }
+                let t = double_text(x)
+                // A float that looks whole is still a float.
+                out.push(if t.contains(".") || t.contains("e") || t.contains("N") || t.contains("I") { t } else { "${t}.0" })
+                Seen { ty: "float", kind: NUMBER }
+            }
+            _ => fail Fault.odd("a value of unknown kind")
+        }
+    }
+}
+
+priv fn cbor_tagged(b: [u8], mut at: u64, tag: u64, deep: u64, inside: bool, mut out: str) -> Seen fails { Fault } {
+    // Texts that only their tag tells apart.
+    let mark = if inside { "'" } else { "" }
+    match tag {
+        6 => { let skipped = ""; let _ = cbor_show(b, mut at, deep + 1, false, mut skipped)?; if inside { out.push("NONE") }; Seen { ty: "none", kind: NULL } }
+        7 => { let name = ""; let _ = cbor_show(b, mut at, deep + 1, false, mut name)?; out.push(surreal_name(name)); Seen { ty: "table", kind: TEXT } }
+        8 => {
+            let (major, _, n) = cbor_head(b, mut at)?
+            if major != 4 || n != 2 { fail Fault.odd("a record without a table") }
+            let table = ""
+            let _ = cbor_show(b, mut at, deep + 1, false, mut table)?
+            out.push("${surreal_name(table)}:")
+            cbor_key(b, mut at, deep, mut out)?
+            Seen { ty: "record", kind: TEXT }
+        }
+        9 | 37 => {
+            let raw = ""
+            let seen = cbor_show(b, mut at, deep + 1, false, mut raw)?
+            if seen.kind == BYTES && raw.len() == 34 { raw = "${raw[2..10]}-${raw[10..14]}-${raw[14..18]}-${raw[18..22]}-${raw[22..34]}" }
+            out.push(if inside { "u'${raw}'" } else { raw })
+            Seen { ty: "uuid", kind: TEXT }
+        }
+        10 => { let raw = ""; let _ = cbor_show(b, mut at, deep + 1, false, mut raw)?; out.push(if inside { "${raw}dec" } else { raw }); Seen { ty: "decimal", kind: NUMBER } }
+        12 => {
+            let (s, ns) = cbor_pair(b, mut at)?
+            // Beyond any calendar we know.
+            if s > 253402300799 || s < -62135596800 { fail Fault.odd("a date out of range") }
+            out.push("${if inside { "d" } else { "" }}${mark}${nano_date(s, ns)}${mark}")
+            Seen { ty: "datetime", kind: TIME }
+        }
+        14 => { let (s, ns) = cbor_pair(b, mut at)?; out.push(span_text(std.num.max<i64>(s, 0).to_u64(), ns)); Seen { ty: "duration", kind: TEXT } }
+        49 => {
+            let (major, _, n) = cbor_head(b, mut at)?
+            if major != 4 || n != 2 { fail Fault.odd("a range of another shape") }
+            cbor_bound(b, mut at, deep, false, mut out)?
+            cbor_bound(b, mut at, deep, true, mut out)?
+            Seen { ty: "range", kind: TEXT }
+        }
+        88 | 89 | 90 | 91 | 92 | 93 | 94 => { cbor_shape(b, mut at, tag, deep, mut out)?; Seen { ty: "geometry", kind: JSON } }
+        // Sets, and whatever is still to come: shown as what they wrap.
+        56 => { if inside { out.push("<set>") }; let _ = cbor_show(b, mut at, deep + 1, true, mut out)?; Seen { ty: "set", kind: JSON } }
+        _ => cbor_show(b, mut at, deep + 1, inside, mut out)?
+    }
+}

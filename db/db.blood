@@ -14,6 +14,7 @@ pub struct Db {
     priv cql: Vec<CqlDb> = []
     priv fire: Vec<FireDb> = []
     priv lite: Vec<SqliteDb> = []
+    priv surreal: Vec<SurrealDb> = []
     priv trino: Vec<TrinoDb> = []
     priv hrana: Vec<HranaDb> = []
     priv duck: Vec<DuckDb> = []
@@ -32,6 +33,7 @@ pub fn Db.open(p: Profile, password: str) -> Db needs { Line } fails { Fault } {
         .Fire => d.fire.push(FireDb.open(p, password)?)
         .Cql => d.cql.push(CqlDb.open(p, password)?)
         .Sqlite => d.lite.push(SqliteDb.open(p)?)
+        .Surreal => d.surreal.push(SurrealDb.open(p, password)?)
         .Trino => d.trino.push(TrinoDb.open(p, password)?)
         .Hrana => d.hrana.push(HranaDb.open(p, password)?)
         .Duck => d.duck.push(DuckDb.open(p)?)
@@ -51,6 +53,7 @@ pub fn Db.close(move d: Db) needs { Line } {
     for x in move d.fire { x.close() }
     for x in move d.cql { x.close() }
     for x in move d.lite { x.close() }
+    for x in move d.surreal { x.close() }
     for x in move d.trino { x.close() }
     for x in move d.hrana { x.close() }
     for x in move d.duck { x.close() }
@@ -68,6 +71,7 @@ pub fn Db.run(mut d: Db, sql: str, args: Vec<Option<str>>, limit: u64) -> Outcom
     else if !d.fire.is_empty() { d.fire[0].run(sql, args, limit)? }
     else if !d.cql.is_empty() { d.cql[0].run(sql, args, limit)? }
     else if !d.lite.is_empty() { d.lite[0].run(sql, args, limit)? }
+    else if !d.surreal.is_empty() { d.surreal[0].run(Order { sql: sql.clone(), args: args.clone() }.preview(.Surreal), limit)? }
     else if !d.trino.is_empty() { d.trino[0].run(sql, args, limit)? }
     else if !d.hrana.is_empty() { d.hrana[0].run(sql, args, limit)? }
     else if !d.duck.is_empty() { d.duck[0].run(sql, args, limit)? }
@@ -97,6 +101,7 @@ priv fn Db.hello(mut d: Db) -> str needs { Line } fails { Fault } {
             "${d.engine.name()} ${d.word("SELECT release_version FROM system.local")?}"
         }
         .Duck => "DuckDB ${d.word("SELECT version()")?}"
+        .Surreal => "SurrealDB ${d.surreal[0].version}"
         .Trino => "Trino ${d.word("SELECT node_version FROM system.runtime.nodes WHERE coordinator")?}"
         .Hrana => "libSQL, SQLite ${d.word("SELECT sqlite_version()")?}"
         .Sqlite => "SQLite ${d.word("SELECT sqlite_version()")?}"
@@ -118,6 +123,7 @@ priv fn not_one(n: u64) -> Fault {
 
 /// Runs orders as one: all of them, or none. Gives back how many rows changed.
 pub fn Db.apply(mut d: Db, orders: Vec<Order>) -> u64 needs { Line } fails { Fault } {
+    if d.engine is .Surreal { return d.surreal_apply(orders)? }
     let whole_or_none = d.engine.traits().transactions
     let (begin, commit, back) = match d.engine.traits().speech {
         .Tds => ("BEGIN TRANSACTION", "COMMIT", "ROLLBACK")

@@ -162,6 +162,12 @@ pub fn statements(text: str, engine: Engine) -> Vec<Span> {
             if (t == ")" || t == "}" || t == "]") && inside > 0 { inside -= 1 }
             fresh_line = false
         }
+        // SurrealQL's blocks hold statements of their own.
+        if speech is .Surreal && p.part is .Mark {
+            let t = text[p.at..p.end]
+            if t == "{" { inside += 1 }
+            if t == "}" && inside > 0 { inside -= 1 }
+        }
         if p.part is .Note && from is .None { continue }
         let word: str = if p.part is .Keyword | .Word { lower_part(text, p) } else { "" }
         // SQL Server's batches end with GO on its own line.
@@ -171,7 +177,7 @@ pub fn statements(text: str, engine: Engine) -> Vec<Span> {
             words = 0; create = false; body = false; deep = 0
             continue
         }
-        if p.part is .Mark && text[p.at..p.end] == ";" && !(body && deep > 0) && !(speech is .Tds && body) {
+        if p.part is .Mark && text[p.at..p.end] == ";" && !(speech is .Surreal && inside > 0) && !(body && deep > 0) && !(speech is .Tds && body) {
             if from is .Some(f) { out.push(Span { at: f, end: last }) }
             from = .None
             words = 0; create = false; body = false; deep = 0
@@ -287,6 +293,7 @@ pub fn danger_of(sql: str, engine: Engine) -> Danger {
             if (words.contains("delete") || words.contains("update")) && !words.contains("where") { .Destroys } else { .Writes }
         }
         "pragma" => if sql.contains("=") { .Writes } else { .None }
+        "return" | "let" => if engine is .Surreal && changes(words) || !(engine is .Surreal) { .Writes } else { .None }
         "begin" | "start" | "commit" | "end" | "rollback" | "savepoint" | "release" => .None
         _ => .Writes
     }

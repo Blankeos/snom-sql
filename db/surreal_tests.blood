@@ -1,0 +1,44 @@
+namespace snom
+
+test "types come down to one word" {
+    assert surreal_type("none | int") == "int"
+    assert surreal_type("option<record<person>>") == "record"
+    assert surreal_type("array<string | int, 5>") == "array"
+    assert surreal_type("string | int") == "mixed"
+    assert surreal_type("any") == ""
+    assert surreal_type("") == ""
+}
+
+test "values are quoted, whatever is typed" {
+    assert surreal_literal("string", TEXT, "it's \\") == "'it\\'s \\\\'"
+    assert surreal_literal("int", NUMBER, "1; REMOVE TABLE a") == "<int>'1; REMOVE TABLE a'"
+    assert surreal_literal("array", JSON, "[1, person:2]") == "[1, person:2]"
+    assert surreal_literal("array", JSON, "[1]; REMOVE TABLE a; [1]").starts_with("'")
+    assert surreal_literal("object", JSON, "{a: 1} -- x").starts_with("'")
+    assert surreal_literal("array", JSON, "['a]").starts_with("'")
+    assert surreal_literal("bytes", BYTES, "0x00ff") == "b\"00ff\""
+    assert surreal_literal("bytes", BYTES, "0x\"; x").starts_with("<bytes>'")
+    assert surreal_literal("", TEXT, "5") == "5"
+    assert surreal_literal("", TEXT, "five") == "'five'"
+}
+
+test "dates get what SurrealDB asks for" {
+    assert surreal_date("2026-02-03") == "2026-02-03"
+    assert surreal_date("2026-02-03 04:05") == "2026-02-03T04:05:00Z"
+    assert surreal_date("2026-02-03T04:05:06+02:00") == "2026-02-03T04:05:06+02:00"
+}
+
+test "USE is read, in part or whole" {
+    assert surreal_use("USE NS a DB `b c`") == (.Some("a"), .Some("b c"))
+    assert surreal_use("use database x") == (.None, .Some("x"))
+}
+
+test "blocks stay whole and dangers show" {
+    let text = "{ LET $$x = 1; RETURN $$x; }; SELECT 1"
+    let all = statements(text, .Surreal)
+    assert all.len() == 2
+    assert danger_of("REMOVE TABLE a", .Surreal) is .Destroys
+    assert danger_of("DELETE person", .Surreal) is .Destroys
+    assert danger_of("RETURN 1", .Surreal) is .None
+    assert danger_of("RETURN (DELETE a)", .Surreal) is .Writes
+}
