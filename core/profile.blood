@@ -133,15 +133,15 @@ priv fn cut_last(text: str, mark: str) -> Option<(str, str)> {
 
 /// Reads a connection URL, a path to a database file, or nothing it knows.
 pub fn read_url(pasted: str) -> Option<Pasted> {
-    let text = pasted.trim()
-    if text.starts_with("jdbc:") { text = text[5..text.len()].clone() }
+    let text = pasted.trim().clone()
+    if text.starts_with("jdbc:") { text = pasted.trim()[5..].clone() }
     if cut_at(text, "://") is .None {
         let low = std.text.ascii_lower_str(text)
         let is_path = text.starts_with("/") || text.starts_with("~") || text.starts_with("./")
         if !is_path { return .None }
         let e: Engine = if low.ends_with(".duckdb") || low.ends_with(".ddb") { .DuckDb } else if low.ends_with(".db") || low.ends_with(".sqlite") || low.ends_with(".sqlite3") || low.ends_with(".db3") { .Sqlite } else { return .None }
         let p = Profile.fresh(e)
-        p.path = text
+        p.path = text.clone()
         return .Some(Pasted { profile: p, password: "" })
     }
     let .Some((scheme_raw, rest)) = cut_at(text, "://") else { return .None }
@@ -155,15 +155,15 @@ pub fn read_url(pasted: str) -> Option<Pasted> {
         p.path = percent_decode(rest)
         return .Some(Pasted { profile: p, password: "" })
     }
-    if cut_at(rest, "?") is .Some((a, q)) { rest = a; p.options = q }
-    if cut_at(rest, "#") is .Some((a, _)) { rest = a }
+    if cut_at(rest, "?") is .Some((a, q)) { rest = a.clone(); p.options = q.clone() }
+    if cut_at(rest, "#") is .Some((a, _)) { rest = a.clone() }
     // SQL Server's JDBC form: host:port;databaseName=x;user=y
-    if engine is .SqlServer && cut_at(rest, ";") is .Some((a, more)) { rest = a; p.options = more.replace(";", "&") }
-    let place = rest
-    if cut_at(rest, "/") is .Some((a, db)) { place = a; p.database = percent_decode(db) }
+    if engine is .SqlServer && cut_at(rest, ";") is .Some((a, more)) { rest = a.clone(); p.options = more.replace(";", "&") }
+    let place = rest.clone()
+    if cut_at(rest, "/") is .Some((a, db)) { place = a.clone(); p.database = percent_decode(db) }
     let password = ""
     if cut_last(place, "@") is .Some((who, where)) {
-        place = where
+        place = where.clone()
         if cut_at(who, ":") is .Some((u, pw)) { p.user = percent_decode(u); password = percent_decode(pw) } else { p.user = percent_decode(who) }
     }
     if scheme == "mongodb+srv" { p.host = place.clone(); p.set_option("srv", "1"); p.port = 27017 }
@@ -176,7 +176,7 @@ pub fn read_url(pasted: str) -> Option<Pasted> {
         }
     }
     else if cut_last(place, ":") is .Some((h, port)) {
-        p.host = h
+        p.host = h.clone()
         p.port = (std.num.parse_u64(port) ?? p.port.to_u64()).to_u16()
     } else if place.len() > 0 { p.host = place.clone() }
     p.host = percent_decode(p.host)
@@ -184,7 +184,7 @@ pub fn read_url(pasted: str) -> Option<Pasted> {
     for key in ["user", "username", "databaseName", "database", "password"] {
         let v = p.option(key)
         if v.len() == 0 { continue }
-        if key.starts_with("user") { p.user = v } else if key == "password" { password = v } else { p.database = v }
+        if key.starts_with("user") { p.user = v.clone() } else if key == "password" { password = v.clone() } else { p.database = v.clone() }
         p.set_option(key, "")
     }
     if p.option("authToken").len() > 0 { password = p.option("authToken"); p.set_option("authToken", "") }
