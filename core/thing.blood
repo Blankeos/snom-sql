@@ -107,6 +107,12 @@ pub enum Op { Is, Not, Less, LessIs, More, MoreIs, Has, HasNot, Starts, Ends, Nu
 
 pub fn ops() -> Vec<Op> { [.Is, .Not, .Has, .HasNot, .Starts, .Ends, .Less, .LessIs, .More, .MoreIs, .In, .Null, .NotNull] }
 
+/// The filters an engine can carry out.
+pub fn Engine.ops(e: Engine) -> Vec<Op> {
+    if e.traits().speech is .Cql { return [.Is, .Less, .LessIs, .More, .MoreIs, .In] }
+    ops()
+}
+
 pub fn Op.word(o: Op) -> str {
     match o { .Is => "is", .Not => "is not", .Less => "<", .LessIs => "≤", .More => ">", .MoreIs => "≥", .Has => "contains", .HasNot => "doesn't contain", .Starts => "starts with", .Ends => "ends with", .Null => "is null", .NotNull => "is not null", .In => "is one of" }
 }

@@ -109,6 +109,18 @@ pub fn Rows.append(mut r: Rows, more: Rows) {
     r.more = more.more
 }
 
+/// Takes away the first `n` rows.
+pub fn Rows.drop_first(mut r: Rows, n: u64) {
+    if n == 0 { return }
+    let width = r.cols.len()
+    let rest = Rows.new(r.cols.clone())
+    for row in n..std.num.max<u64>(n, r.count()) {
+        for c in 0..width { if r.is_null(row, c) { rest.put_null() } else { rest.put(r.kind(row, c), r.bytes(row, c)) } }
+    }
+    rest.more = r.more
+    r = rest
+}
+
 /// Keeps only the first `n` rows.
 pub fn Rows.cut(mut r: Rows, n: u64) {
     let cells = n * r.cols.len()

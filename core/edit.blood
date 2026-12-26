@@ -96,6 +96,7 @@ pub fn give(e: Engine, ty: str, kind: u8, text: str, mut args: Vec<Option<str>>)
     if ty.len() == 0 { return slot }
     match speech {
         .Pg | .Duck => "${slot}::${ty}"
+        .Cql => if kind == JSON { "fromJson(${slot})" } else { slot }
         .MySql => my_slot(slot, ty, mut args)
         .Click | .Trino | .Snow | .Big => "CAST(${slot} AS ${ty})"
         // A column without a declared type compares text with text only.
@@ -150,13 +151,16 @@ pub fn Draft.orders(d: Draft, t: Target, rows: Rows) -> Vec<Order> fails { Fault
     let out: Vec<Order> = []
     let path = t.engine.path(t.schema, t.table)
     let alter = t.engine is .ClickHouse
+    // Cassandra makes a row that is missing and replaces one that is there, unless it is told not to.
+    let cql = t.engine.traits().speech is .Cql
+    let must = if cql { " IF EXISTS" } else { "" }
     if t.keys.is_empty() && !(d.tweaks.is_empty() && d.gone.is_empty()) {
         fail Fault { text: "${t.table} has no primary key", hint: "Without one, two rows cannot be told apart. New rows still work." }
     }
     for g in d.gone {
         let args: Vec<Option<str>> = []
         let where = where_row(t, rows, g, mut args)
-        let o = Order { sql: if alter { "ALTER TABLE ${path} DELETE WHERE ${where}" } else { "DELETE FROM ${path} WHERE ${where}" }, args, single: true }
+        let o = Order { sql: if alter { "ALTER TABLE ${path} DELETE WHERE ${where}" } else { "DELETE FROM ${path} WHERE ${where}${must}" }, args, single: true }
         if alter { watch(mut o, t, rows, g) }
         out.push(o)
     }
@@ -181,7 +185,7 @@ pub fn Draft.orders(d: Draft, t: Target, rows: Rows) -> Vec<Order> fails { Fault
         }
         let where = where_row(t, rows, row, mut args)
         let set = std.text.join(sets, ", ")
-        let o = Order { sql: if alter { "ALTER TABLE ${path} UPDATE ${set} WHERE ${where}" } else { "UPDATE ${path} SET ${set} WHERE ${where}" }, args, single: true }
+        let o = Order { sql: if alter { "ALTER TABLE ${path} UPDATE ${set} WHERE ${where}" } else { "UPDATE ${path} SET ${set} WHERE ${where}${must}" }, args, single: true }
         if alter { watch(mut o, t, rows, row) }
         out.push(o)
     }
@@ -201,7 +205,7 @@ pub fn Draft.orders(d: Draft, t: Target, rows: Rows) -> Vec<Order> fails { Fault
         }
         let sql = if names.is_empty() {
             if t.engine.traits().speech is .MySql { "INSERT INTO ${path} () VALUES ()" } else { "INSERT INTO ${path} DEFAULT VALUES" }
-        } else { "INSERT INTO ${path} (${std.text.join(names, ", ")}) VALUES (${std.text.join(slots, ", ")})" }
+        } else { "INSERT INTO ${path} (${std.text.join(names, ", ")}) VALUES (${std.text.join(slots, ", ")})${if cql { " IF NOT EXISTS" } else { "" }}" }
         out.push(Order { sql, args })
     }
     out

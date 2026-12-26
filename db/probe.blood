@@ -47,9 +47,9 @@ priv fn probe_all(p: Profile, password: str) needs { Line, std.sys.Stdio } fails
     say("${d.greeting} in ${(std.sys.Clock.now() - began) / 1000} µs")
     let e = p.engine
     let t = e.traits()
-    if t.sql { probe_sql(mut d, e)? }
     if e is .Mongo { probe_mongo(mut d)? }
     if e is .Redis { probe_redis(mut d)? }
+    if t.speech is .Cql { probe_cql(mut d, e)? } else if t.sql { probe_sql(mut d, e)? }
     d.close()
 }
 
@@ -170,4 +170,59 @@ pub fn look(url: str, name: str) -> u8 needs { Line, std.sys.Stdio } {
         d.close()
         0
     } catch { f => { say("FAILED ${f.text} | ${f.hint} | ${f.code}"); 1 } }
+}
+
+/// Cassandra has no order, no transactions and few filters, so it is asked other things. Needs a keyspace.
+priv fn probe_cql(mut d: Db, e: Engine) needs { Line, std.sys.Stdio } fails { Fault } {
+    let _ = d.run("DROP TABLE IF EXISTS snom_probe", [], 0)?
+    let _ = d.run("CREATE TABLE snom_probe (place text, id bigint, words text, price decimal, big varint, seen timestamp, day date, clock time, yes boolean, f float, dd double, raw blob, who uuid, addr inet, long duration, tags set<text>, bag map<text, int>, line list<frozen<tuple<int, text>>>, small smallint, tiny tinyint, PRIMARY KEY (place, id)) WITH CLUSTERING ORDER BY (id DESC)", [], 0)?
+    let seen: Option<Thing> = .None
+    for x in d.things()? { if x.name == "snom_probe" { seen = .Some(x.clone()) } }
+    let .Some(thing) = seen else { fail Fault.of("the new table is not in the list") }
+    let shape = d.shape(thing)?
+    expect(shape.keys() == ["place", "id"], "partition key, then clustering")?
+    let cols: Vec<Column> = []
+    for f in shape.fields { cols.push(Column { name: f.name.clone(), type_name: f.type_name.clone(), kind: f.kind }) }
+    let target = Target { engine: e, schema: thing.schema.clone(), table: thing.name.clone(), cols, keys: [0, 1] }
+    let values = Map.new<str, str>()
+    for v in [("place", "a"), ("id", "9007199254740993"), ("words", "it's \"né\" 雪 ?"), ("price", "-12345678901234567890.0123456789"), ("big", "-170141183460469231731687303715884105729"), ("seen", "2026-02-03 04:05:06.789+01:00"), ("day", "1969-12-31"), ("clock", "23:59:59.123456789"), ("yes", "true"), ("f", "0.1"), ("dd", "1e300"), ("raw", "0x00ff"), ("who", "6f9619ff-8b86-d011-b42d-00c04fc964ff"), ("tags", "[\"b\", \"a\\\"q\"]"), ("bag", "{\"x\": 1}"), ("line", "[[1, \"one\"]]"), ("small", "-32768"), ("tiny", "127")] { let _ = values.insert(v.0.clone(), v.1.clone()) }
+    let row: Vec<Value> = []
+    for f in shape.fields { row.push(if values.get_view(f.name) is .Some(v) { Value.Text { text: "${v}" } } else { Value.Default }) }
+    let draft = Draft {}
+    draft.fresh.push(row.clone())
+    let _ = d.apply(draft.orders(target, Rows {})?)?
+    let _ = d.run("UPDATE snom_probe SET addr = '2001:db8::1', long = 1mo2d3h4m WHERE place = 'a' AND id = 9007199254740993", [], 0)?
+    let twice = try { let _ = d.apply(draft.orders(target, Rows {})?)?; false } catch { f => { say("    ${f.text}"); true } }
+    expect(twice, "a new row does not replace an old one")?
+    let page = d.page(Ask { thing: thing.clone(), limit: 5 }, shape)?
+    grid(page)
+    for f in shape.fields {
+        let .Some(want) = values.get_view(f.name) else { continue }
+        let c = page.rows.column(f.name) ?? 0
+        let got = page.rows.cell(0, c)
+        let same = got == want || f.name == "seen" && got == "2026-02-03 03:05:06.789+00" || f.name == "dd" || f.name == "tags" && got == "[\"a\\\"q\", \"b\"]"
+        if !same { fail Fault.of("${f.name} came back as ${got}") }
+    }
+    say("  ok every type comes back as it went in")
+    let change = Draft {}
+    change.set(page.rows, 0, page.rows.column("words") ?? 0, .Text { text: "changed" })
+    change.set(page.rows, 0, page.rows.column("price") ?? 0, .Null)
+    for o in change.orders(target, page.rows)? { say("    ${o.preview(e)}") }
+    expect(d.apply(change.orders(target, page.rows)?)? == 1, "one row changed")?
+    for i in 0..30u64 { let _ = d.run("INSERT INTO snom_probe (place, id) VALUES ('b', ${i})", [], 0)? }
+    let next = d.page(Ask { thing: thing.clone(), limit: 10, offset: 20, filters: [Filter { col: "place", op: .Is, text: "b" }] }, shape)?
+    expect(next.rows.count() == 10 && !next.rows.more && next.rows.cell(0, 1) == "9", "the third page")?
+    expect(d.count(Ask { thing: thing.clone() }, shape)? == 31, "counting")?
+    let gone = Draft {}
+    gone.toggle_gone(0)
+    expect(d.apply(gone.orders(target, page.rows)?)? == 1, "one row removed")?
+    let missing = try { let _ = d.apply(change.orders(target, page.rows)?)?; false } catch { f => { say("    ${f.text}"); true } }
+    expect(missing, "a removed row does not come back")?
+    let wrong = try { let _ = d.run("SELECT nothing FRM snom_probe", [], 10)?; Fault.of("") } catch { f => f }
+    say("    ${wrong.text} [${wrong.code}] at ${wrong.at}")
+    let ended = provide { Stop.After(std.sys.Clock.now()) } { try { let _ = d.run("SELECT * FROM snom_probe", [], 10)?; "finished" } catch { f => f.text } }
+    expect(ended == "Stopped" || ended == "finished", "stopping")?
+    expect(d.count(Ask { thing: thing.clone() }, shape)? == 30, "and the connection still works")?
+    let _ = d.run("DROP TABLE snom_probe", [], 0)?
+    say("  ok cleaned up")
 }

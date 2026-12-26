@@ -1,0 +1,582 @@
+/// Cassandra's native protocol, version 4. Also ScyllaDB.
+///
+/// The protocol cannot stop a statement. Each question carries a number, so an answer that is no longer
+/// wanted is simply dropped when it comes, and the connection goes on.
+namespace snom
+
+pub struct CqlDb {
+    priv w: Wire
+    /// The number of the question whose answer is wanted.
+    priv turn: u64 = 0
+}
+
+/// A type, with the types inside it.
+@derive(Eq, Show)
+pub struct CqlType { id: u64, parts: Vec<CqlType> = [], names: Vec<str> = [], word: str = "" }
+
+priv const CQL_VECTOR: u64 = 0x100
+
+pub fn CqlDb.open(p: Profile, password: str) -> CqlDb needs { Line } fails { Fault } {
+    let d = CqlDb { w: Wire.dial(p.host, p.port, 10000)? }
+    errdefer d.w.close()
+    d.w.patience_ms = 20000
+    // There is no way to ask whether the server encrypts: it either starts with TLS or it does not.
+    if p.secure is .On | .Check { d.w.secure_mac(p.secure is .Check)? }
+    let b: Vec<u8> = []
+    put_be(mut b, 1, 2)
+    put_cql(mut b, "CQL_VERSION")
+    put_cql(mut b, "3.0.0")
+    d.send(1, b.view_of())?
+    while true {
+        let (code, m) = d.next()?
+        match code {
+            2 | 16 => break
+            3 => {
+                let one: Vec<u8> = [0u8]
+                put_all(mut one, if p.user.len() > 0 { p.user.clone() } else { "cassandra" })
+                one.push(0)
+                put_all(mut one, password)
+                let out: Vec<u8> = []
+                put_be(mut out, one.len(), 4)
+                put_all(mut out, one.view_of())
+                d.send(15, out.view_of())?
+            }
+            0 => { let f = cql_fault(m.view_of(), "")?; f.gone = true; fail f }
+            _ => fail Fault.odd("answer ${code} while logging in")
+        }
+    }
+    if p.database.len() > 0 { let _ = d.run("USE ${p.engine.ident(p.database)}", [], 0)? }
+    d.w.patience_ms = 0
+    d
+}
+
+pub fn CqlDb.close(move d: CqlDb) needs { Line } { d.w.close() }
+
+priv fn put_cql(mut out: Vec<u8>, text: str) { put_be(mut out, text.len(), 2); put_all(mut out, text) }
+
+priv fn CqlDb.send(mut d: CqlDb, code: u64, b: [u8]) needs { Line } fails { Fault } {
+    d.turn = if d.turn >= 30000 { 1 } else { d.turn + 1 }
+    let out: Vec<u8> = [4u8, 0]
+    put_be(mut out, d.turn, 2)
+    put_be(mut out, code, 1)
+    put_be(mut out, b.len(), 4)
+    put_all(mut out, b)
+    d.w.send(out.view_of())?
+}
+
+/// The answer to the last question: what kind it is, and its body.
+priv fn CqlDb.next(mut d: CqlDb) -> (u64, Vec<u8>) needs { Line } fails { Fault } {
+    while true {
+        d.w.need(9)?
+        let h = d.w.peek(9)
+        if h[0] & 0x80 == 0 || h[0] & 0x7F > 5 { fail Fault.lost("That is not a Cassandra server") }
+        let at: u64 = 1
+        let flags = read_be(h, mut at, 1)?
+        let turn = read_be(h, mut at, 2)?
+        let code = read_be(h, mut at, 1)?
+        let n = read_be(h, mut at, 4)?
+        d.w.need(n + 9)?
+        let from: u64 = 9
+        let b = d.w.peek(n + 9)
+        // A trace number and warnings come before the answer.
+        if flags & 2 != 0 { from += 16 }
+        if flags & 8 != 0 { for _ in 0..read_be(b, mut from, 2)? { let k = read_be(b, mut from, 2)?; from += k } }
+        let out: Vec<u8> = if from <= b.len() { b[from..].to_vec() } else { [] }
+        d.w.skip(n + 9)
+        if turn == d.turn { return (code, out) }
+    }
+    (0, [])
+}
+
+priv fn cql_text(b: [u8], mut at: u64) -> str fails { Fault } {
+    let n = read_be(b, mut at, 2)?
+    std.text.from_utf8_lossy(read_some(b, mut at, n)?)
+}
+
+/// Bytes with their length in front, or nothing for NULL.
+priv fn cql_cell(b: [u8], mut at: u64) -> Option<Span> fails { Fault } {
+    let n = signed(read_be(b, mut at, 4)?, 4)
+    if n < 0 { return .None }
+    let from = at
+    let _ = read_some(b, mut at, n.to_u64())?
+    .Some(Span { at: from, end: at })
+}
+
+priv fn cql_fault(b: [u8], sql: str) -> Fault fails { Fault } {
+    let at: u64 = 0
+    let code = read_be(b, mut at, 4)?
+    let text = cql_text(b, mut at)?
+    // `line 1:7 no viable alternative…`
+    let place: u64 = 0
+    if text.starts_with("line ") {
+        if cut_at("${text[5..]}", " ") is .Some((where, _)) {
+            if cut_at(where, ":") is .Some((l, c)) {
+                let line = whole(l) ?? 1
+                let raw: [u8] = sql
+                let i: u64 = 0
+                while line > 1 && i < raw.len() { if raw[i] == '\n' { line -= 1 }; i += 1 }
+                place = std.num.min<u64>(i + (whole(c) ?? 0) + 1, raw.len())
+            }
+        }
+    }
+    let hex: Vec<u8> = []
+    put_be(mut hex, code, 2)
+    Fault { text, code: "0x${std.enc.hex_str(hex.view_of())}", at: place, gone: code == 0x0100 }
+}
+
+/// Runs one statement. `limit` 0 means every row.
+pub fn CqlDb.run(mut d: CqlDb, sql: str, args: Vec<Option<str>>, limit: u64) -> Outcome needs { Line } fails { Fault } {
+    let got = Outcome { sql: sql.clone() }
+    let id: Vec<u8> = []
+    let slots: Vec<CqlType> = []
+    if !args.is_empty() {
+        let b: Vec<u8> = []
+        put_be(mut b, sql.len(), 4)
+        put_all(mut b, sql)
+        d.send(9, b.view_of())?
+        let (code, m) = d.answer()?
+        let v = m.view_of()
+        if code == 0 { fail cql_fault(v, sql)? }
+        let at: u64 = 4
+        let n = read_be(v, mut at, 2)?
+        id = read_some(v, mut at, n)?.to_vec()
+        let flags = read_be(v, mut at, 4)?
+        let count = read_be(v, mut at, 4)?
+        let keys = read_be(v, mut at, 4)?
+        let _ = read_some(v, mut at, keys * 2)?
+        if flags & 1 != 0 { let _ = cql_text(v, mut at)?; let _ = cql_text(v, mut at)? }
+        for _ in 0..count {
+            if flags & 1 == 0 { let _ = cql_text(v, mut at)?; let _ = cql_text(v, mut at)? }
+            let _ = cql_text(v, mut at)?
+            slots.push(read_cql_type(v, mut at)?)
+        }
+        if slots.len() != args.len() { fail Fault.of("The statement has ${slots.len()} slots and got ${args.len()} values") }
+    }
+    let place: Vec<u8> = []
+    while true {
+        let b: Vec<u8> = []
+        if args.is_empty() { put_be(mut b, sql.len(), 4); put_all(mut b, sql) } else { put_be(mut b, id.len(), 2); put_all(mut b, id.view_of()) }
+        // LOCAL_ONE is enough to look at data; changes ask a majority.
+        put_be(mut b, if first_word(sql) == "select" { 0x0A } else { 0x06 }, 2)
+        let left = if limit > 0 { std.num.min<u64>(limit + 1 - got.rows.count(), 5000) } else { 5000 }
+        b.push((if args.is_empty() { 0u8 } else { 1u8 }) | 4 | (if place.is_empty() { 0u8 } else { 8u8 }))
+        if !args.is_empty() {
+            put_be(mut b, args.len(), 2)
+            for i in 0..args.len() {
+                if args[i] is .Some(t) {
+                    let v = cql_give(slots[i], t)?
+                    put_be(mut b, v.len(), 4)
+                    put_all(mut b, v.view_of())
+                } else { put_be(mut b, 0xFFFFFFFF, 4) }
+            }
+        }
+        put_be(mut b, left, 4)
+        if !place.is_empty() { put_be(mut b, place.len(), 4); put_all(mut b, place.view_of()) }
+        d.send(if args.is_empty() { 7 } else { 10 }, b.view_of())?
+        let (code, m) = d.answer()?
+        let v = m.view_of()
+        if code == 0 { fail cql_fault(v, sql)? }
+        let at: u64 = 0
+        let kind = read_be(v, mut at, 4)?
+        if kind != 2 { got.note = "Done"; return got }
+        place = cql_rows(v, mut at, mut got.rows)?
+        if limit > 0 && got.rows.count() > limit { got.rows.cut(limit); got.rows.more = true; break }
+        if place.is_empty() { break }
+    }
+    // A conditional change answers with whether it happened.
+    if got.rows.count() > 0 && got.rows.cols[0].name == "[applied]" {
+        let done = got.rows.cell(0, 0) == "true"
+        if !done && first_word(sql) == "insert" { fail Fault { text: "A row with that key already exists", hint: "Cassandra would have replaced it." } }
+        got.changed = .Some(if done { 1 } else { 0 })
+        got.rows = Rows {}
+        got.note = "Done"
+    }
+    got
+}
+
+/// The next answer, where stopping leaves the connection usable.
+priv fn CqlDb.answer(mut d: CqlDb) -> (u64, Vec<u8>) needs { Line } fails { Fault } {
+    try { d.next()? } catch { f => { if f.text == "Stopped" { f.gone = false }; fail f } }
+}
+
+/// Reads one page of rows. Gives back where the next page starts, or nothing at the end.
+priv fn cql_rows(b: [u8], mut at: u64, mut rows: Rows) -> Vec<u8> fails { Fault } {
+    let flags = read_be(b, mut at, 4)?
+    let n = read_be(b, mut at, 4)?
+    let place: Vec<u8> = []
+    if flags & 2 != 0 { if cql_cell(b, mut at)? is .Some(s) { place = b[s.at..s.end].to_vec() } }
+    if flags & 1 != 0 { let _ = cql_text(b, mut at)?; let _ = cql_text(b, mut at)? }
+    let types: Vec<CqlType> = []
+    let cols: Vec<Column> = []
+    for _ in 0..n {
+        if flags & 1 == 0 { let _ = cql_text(b, mut at)?; let _ = cql_text(b, mut at)? }
+        let name = cql_text(b, mut at)?
+        let t = read_cql_type(b, mut at)?
+        cols.push(Column { name, type_name: t.word.clone(), kind: t.kind() })
+        types.push(t)
+    }
+    if rows.cols.is_empty() { rows = Rows.new(move cols) }
+    for _ in 0..read_be(b, mut at, 4)? {
+        for t in types {
+            if cql_cell(b, mut at)? is .Some(s) {
+                let v = b[s.at..s.end]
+                if t.id == 3 { rows.put_bytes(v) } else { rows.put_str(t.kind(), cql_show(t, v, false)?) }
+            } else { rows.put_null() }
+        }
+    }
+    place
+}
+
+pub fn CqlType.kind(t: CqlType) -> u8 {
+    match t.id {
+        3 => BYTES, 4 => BOOL, 2 | 5 | 6 | 7 | 8 | 9 | 0x0E | 0x13 | 0x14 => NUMBER, 0x0B | 0x11 | 0x12 => TIME
+        0x20 | 0x21 | 0x22 | 0x30 | 0x31 | 0x100 => JSON
+        _ => TEXT
+    }
+}
+
+pub fn read_cql_type(b: [u8], mut at: u64) -> CqlType fails { Fault } {
+    let id = read_be(b, mut at, 2)?
+    let t = CqlType { id }
+    t.word = match id {
+        1 => "ascii", 2 => "bigint", 3 => "blob", 4 => "boolean", 5 => "counter", 6 => "decimal", 7 => "double", 8 => "float", 9 => "int"
+        0x0B => "timestamp", 0x0C => "uuid", 0x0D => "text", 0x0E => "varint", 0x0F => "timeuuid", 0x10 => "inet", 0x11 => "date", 0x12 => "time"
+        0x13 => "smallint", 0x14 => "tinyint", 0x15 => "duration", _ => ""
+    }
+    match id {
+        0 => {
+            let word = cql_text(b, mut at)?
+            t.word = word.clone()
+            if word.ends_with(".DurationType") { t.id = 0x15; t.word = "duration" }
+            if cut_at(word, "VectorType(") is .Some((_, inside)) {
+                let part: u64 = if inside.contains("FloatType") { 8 } else if inside.contains("DoubleType") { 7 } else if inside.contains("LongType") { 2 } else if inside.contains("Int32Type") { 9 } else { 0 }
+                if part != 0 { t.id = CQL_VECTOR; t.word = "vector"; t.parts = [CqlType { id: part }] }
+            }
+        }
+        0x20 | 0x22 => { let inner = read_cql_type(b, mut at)?; t.word = "${if id == 0x20 { "list" } else { "set" }}<${inner.word}>"; t.parts = [inner] }
+        0x21 => { let k = read_cql_type(b, mut at)?; let v = read_cql_type(b, mut at)?; t.word = "map<${k.word}, ${v.word}>"; t.parts = [k, v] }
+        0x30 => {
+            let _ = cql_text(b, mut at)?
+            t.word = cql_text(b, mut at)?
+            for _ in 0..read_be(b, mut at, 2)? { t.names.push(cql_text(b, mut at)?); t.parts.push(read_cql_type(b, mut at)?) }
+        }
+        0x31 => {
+            let words: Vec<str> = []
+            for _ in 0..read_be(b, mut at, 2)? { let x = read_cql_type(b, mut at)?; words.push(x.word.clone()); t.parts.push(x) }
+            t.word = "tuple<${std.text.join(words, ", ")}>"
+        }
+        _ => {}
+    }
+    t
+}
+
+/// Text as JSON, with its quotes.
+priv fn cql_quoted(text: str) -> str { std.json.Value.Str(text.clone()).encode() }
+
+/// A value as text. Inside a list or a map it is JSON.
+pub fn cql_show(t: CqlType, b: [u8], inside: bool) -> str fails { Fault } {
+    let at: u64 = 0
+    let n = b.len()
+    match t.id {
+        2 | 5 | 9 | 0x13 | 0x14 => return if n == 0 { "" } else { "${signed(read_be(b, mut at, n)?, n)}" }
+        4 => return if n > 0 && b[0] != 0 { "true" } else { "false" }
+        7 => return "${f64.from_bits(read_be(b, mut at, 8)?)}"
+        8 => return "${f32.from_bits(read_be(b, mut at, 4)?.to_u32())}"
+        0x0E => { let (v, minus) = signed_limbs(b); return point_text(limb_text(v), 0, minus) }
+        6 => { let scale = signed(read_be(b, mut at, 4)?, 4); let (v, minus) = signed_limbs(b[at..]); return point_text(limb_text(v), scale, minus) }
+        0x20 | 0x22 => {
+            let out: Vec<str> = []
+            for _ in 0..read_be(b, mut at, 4)? { out.push(cql_inner(t.parts[0], b, mut at)?) }
+            return "[${std.text.join(out, ", ")}]"
+        }
+        0x21 => {
+            let out: Vec<str> = []
+            for _ in 0..read_be(b, mut at, 4)? {
+                let k = cql_inner(t.parts[0], b, mut at)?
+                if !k.starts_with("\"") { k = cql_quoted(k) }
+                out.push("${k}: ${cql_inner(t.parts[1], b, mut at)?}")
+            }
+            return "{${std.text.join(out, ", ")}}"
+        }
+        0x30 | 0x31 => {
+            let out: Vec<str> = []
+            for i in 0..t.parts.len() {
+                let v = if at < n { cql_inner(t.parts[i], b, mut at)? } else { "null" }
+                out.push(if t.id == 0x30 { "${cql_quoted(t.names[i])}: ${v}" } else { v })
+            }
+            return if t.id == 0x30 { "{${std.text.join(out, ", ")}}" } else { "[${std.text.join(out, ", ")}]" }
+        }
+        0x100 => {
+            let wide: u64 = if t.parts[0].id == 2 || t.parts[0].id == 7 { 8 } else { 4 }
+            let out: Vec<str> = []
+            while at + wide <= n { out.push(cql_show(t.parts[0], b[at..at + wide], true)?); at += wide }
+            return "[${std.text.join(out, ", ")}]"
+        }
+        _ => {}
+    }
+    let text = match t.id {
+        3 | 0 => "0x${std.enc.hex_str(b)}"
+        0x0B => "${moment_text(signed(read_be(b, mut at, 8)?, 8), 3)}+00"
+        0x11 => day_text(read_be(b, mut at, 4)?.to_i64() - 0x80000000)
+        0x12 => clock_text(read_be(b, mut at, 8)?, 9)
+        0x0C | 0x0F => uuid_text(b)
+        0x10 => inet_text(b)
+        0x15 => duration_text(b)?
+        _ => std.text.from_utf8_lossy(b)
+    }
+    if inside { cql_quoted(text) } else { text }
+}
+
+priv fn cql_inner(t: CqlType, b: [u8], mut at: u64) -> str fails { Fault } {
+    if cql_cell(b, mut at)? is .Some(s) { cql_show(t, b[s.at..s.end], true)? } else { "null" }
+}
+
+/// `2026-02-03 04:05:06.789` from parts of a second since 1970, `digits` of them kept.
+pub fn moment_text(units: i64, digits: u64) -> str {
+    let per: i64 = 86400
+    for _ in 0..digits { per *= 10 }
+    let days = units / per
+    if units % per < 0 { days -= 1 }
+    "${day_text(days)} ${clock_text((units - days * per).to_u64(), digits)}"
+}
+
+/// An IPv4 or IPv6 address.
+pub fn inet_text(b: [u8]) -> str {
+    let out = ""
+    if b.len() == 4 { return "${b[0]}.${b[1]}.${b[2]}.${b[3]}" }
+    if b.len() != 16 { return std.enc.hex_str(b) }
+    // The longest run of zeros becomes `::`.
+    let best: u64 = 8
+    let size: u64 = 1
+    let i: u64 = 0
+    while i < 8 {
+        let j = i
+        while j < 8 && b[j * 2] == 0 && b[j * 2 + 1] == 0 { j += 1 }
+        if j - i > size { best = i; size = j - i }
+        i = std.num.max<u64>(j, i + 1)
+    }
+    i = 0
+    while i < 8 {
+        if i == best { out = "${out}::"; i += size; continue }
+        if out.len() > 0 && !out.ends_with(":") { out.push(":") }
+        let h = std.enc.hex_str(b[i * 2..i * 2 + 2])
+        while h.len() > 1 && h.starts_with("0") { h = "${h[1..]}" }
+        out.push(h)
+        i += 1
+    }
+    out
+}
+
+priv fn cql_vint(b: [u8], mut at: u64) -> i64 fails { Fault } {
+    let first = read_be(b, mut at, 1)?
+    let more: u64 = 0
+    while more < 8 && first & (0x80u64 >> more) != 0 { more += 1 }
+    let v: u64 = if more >= 7 { 0 } else { first & (0xFFu64 >> (more + 1)) }
+    for _ in 0..more { v = (v << 8) | read_be(b, mut at, 1)? }
+    // The sign is in the lowest bit.
+    if v & 1 == 1 { 0 - (v >> 1).to_i64() - 1 } else { (v >> 1).to_i64() }
+}
+
+priv fn apart(v: i64) -> u64 { if v < 0 { (0 - (v + 1)).to_u64() + 1 } else { v.to_u64() } }
+
+/// `1mo2d3h` and so on.
+priv fn duration_text(b: [u8]) -> str fails { Fault } {
+    let at: u64 = 0
+    let months = cql_vint(b, mut at)?
+    let days = cql_vint(b, mut at)?
+    let ns = cql_vint(b, mut at)?
+    let out = ""
+    let left = apart(ns)
+    if months != 0 { out = "${apart(months)}mo" }
+    if days != 0 { out = "${out}${apart(days)}d" }
+    for part in [("h", 3600000000000u64), ("m", 60000000000), ("s", 1000000000), ("ms", 1000000), ("us", 1000), ("ns", 1)] {
+        if left / part.1 > 0 { out = "${out}${left / part.1}${part.0}"; left = left % part.1 }
+    }
+    if out.len() == 0 { return "0s" }
+    if months < 0 || days < 0 || ns < 0 { "-${out}" } else { out }
+}
+
+priv fn cql_bad(t: CqlType, text: str) -> Fault { Fault { text: "“${text}” is not a ${t.word}" } }
+
+/// A signed whole number, or nothing.
+pub fn whole_signed(text: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(text)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+/// Text as the bytes Cassandra keeps for a type.
+pub fn cql_give(t: CqlType, text: str) -> Vec<u8> fails { Fault } {
+    let out: Vec<u8> = []
+    let s = text.trim().clone()
+    match t.id {
+        1 | 0x0D | 0 => return bytes_of(text)
+        2 | 5 | 9 | 0x13 | 0x14 => {
+            let wide: u64 = match t.id { 2 | 5 => 8, 9 => 4, 0x13 => 2, _ => 1 }
+            let .Some(v) = whole_signed(s) else { fail cql_bad(t, text) }
+            put_be(mut out, v.to_u64(), wide)
+            let at: u64 = 0
+            if signed(read_be(out.view_of(), mut at, wide)?, wide) != v { fail cql_bad(t, text) }
+        }
+        3 => {
+            let h = if s.starts_with("0x") { "${s[2..]}" } else { s.clone() }
+            out = try { std.enc.hex_decode_vec(h)? } catch { std.Malformed { .. } => fail cql_bad(t, text) }
+        }
+        4 => {
+            let low = std.text.ascii_lower_str(s).clone()
+            if low == "true" || low == "1" { out.push(1) } else if low == "false" || low == "0" { out.push(0) } else { fail cql_bad(t, text) }
+        }
+        7 | 8 => {
+            let v = try { std.num.parse_f64(s)? } catch { _ => fail cql_bad(t, text) }
+            if t.id == 7 { put_be(mut out, v.to_bits(), 8) } else { put_be(mut out, v.to_f32().to_bits().to_u64(), 4) }
+        }
+        0x0E | 6 => {
+            let minus = s.starts_with("-")
+            let digits = if minus || s.starts_with("+") { "${s[1..]}" } else { s.clone() }
+            let scale: u64 = 0
+            if cut_at(digits, ".") is .Some((a, b)) { scale = b.len(); digits = "${a}${b}" }
+            if digits.len() == 0 || t.id == 0x0E && scale > 0 { fail cql_bad(t, text) }
+            let v: Vec<u32> = []
+            let raw: [u8] = digits
+            for c in raw {
+                if c < '0' || c > '9' { fail cql_bad(t, text) }
+                v = limb_add(limb_mul(v, [10u32]), limbs_of([c - '0']))
+            }
+            if t.id == 6 { put_be(mut out, scale, 4) }
+            put_all(mut out, twos(v, minus).view_of())
+        }
+        0x0B => { let .Some(ms) = read_moment(s) else { fail cql_bad(t, text) }; put_be(mut out, ms.to_u64(), 8) }
+        0x11 => { let .Some(day) = read_day(s) else { fail cql_bad(t, text) }; put_be(mut out, (day + 0x80000000).to_u64(), 4) }
+        0x12 => { let .Some(ns) = read_clock(s) else { fail cql_bad(t, text) }; put_be(mut out, ns, 8) }
+        0x0C | 0x0F => {
+            out = try { std.enc.hex_decode_vec(s.replace("-", ""))? } catch { std.Malformed { .. } => fail cql_bad(t, text) }
+            if out.len() != 16 { fail cql_bad(t, text) }
+        }
+        _ => fail Fault { text: "A ${t.word} cannot be written from here", hint: "Write the statement in the editor instead." }
+    }
+    out
+}
+
+/// The shortest two's complement form, largest byte first.
+pub fn twos(v: Vec<u32>, minus: bool) -> Vec<u8> {
+    let b = limb_bytes(v)
+    let out: Vec<u8> = [0u8]
+    put_all(mut out, b.view_of())
+    if minus && !b.is_empty() {
+        let i = out.len()
+        let carry: u64 = 1
+        while i > 0 { i -= 1; let x = (255 - out[i]).to_u64() + carry; out[i] = (x & 255).to_u8(); carry = x >> 8 }
+    }
+    while out.len() > 1 && (out[0] == 0 && out[1] < 128 || out[0] == 255 && out[1] >= 128) { out = out.view_of()[1..].to_vec() }
+    out
+}
+
+/// Days since 1970 of `2026-02-03`.
+pub fn read_day(text: str) -> Option<i64> {
+    let parts: Vec<u64> = []
+    for x in text.split("-") { if whole("${x}") is .Some(v) { parts.push(v) } else { return .None } }
+    if parts.len() != 3 { return .None }
+    let y = parts[0]
+    let m = parts[1]
+    let d = parts[2]
+    if m < 1 || m > 12 || d < 1 || d > 31 || y > 9999 { return .None }
+    // Counted from March, so the odd length of February comes last.
+    let year = if m <= 2 { y.to_i64() - 1 } else { y.to_i64() }
+    let era = (if year < 0 { year - 399 } else { year }) / 400
+    let yoe = year - era * 400
+    let doy = (153 * (if m > 2 { m.to_i64() - 3 } else { m.to_i64() + 9 }) + 2) / 5 + d.to_i64() - 1
+    .Some(era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468)
+}
+
+/// Nanoseconds since midnight of `04:05:06.789`.
+pub fn read_clock(text: str) -> Option<u64> {
+    let main = text.clone()
+    let part: u64 = 0
+    if cut_at(text, ".") is .Some((a, b)) {
+        if b.len() == 0 || b.len() > 9 { return .None }
+        let digits = b.clone()
+        while digits.len() < 9 { digits = "${digits}0" }
+        if whole(digits) is .Some(v) { part = v } else { return .None }
+        main = a.clone()
+    }
+    let bits: Vec<u64> = []
+    for x in main.split(":") { if whole("${x}") is .Some(v) { bits.push(v) } else { return .None } }
+    if bits.len() == 2 { bits.push(0) }
+    if bits.len() != 3 || bits[0] > 23 || bits[1] > 59 || bits[2] > 59 { return .None }
+    .Some(((bits[0] * 60 + bits[1]) * 60 + bits[2]) * 1000000000 + part)
+}
+
+/// Milliseconds since 1970 of `2026-02-03 04:05:06.789+01:00`. Without a zone it is UTC.
+pub fn read_moment(text: str) -> Option<i64> {
+    let s = text.replace("T", " ")
+    if s.ends_with("Z") { s = "${s[0..s.len() - 1]}" }
+    let clock = "00:00"
+    let day = s.clone()
+    let away: i64 = 0
+    if cut_at(s, " ") is .Some((a, b)) {
+        day = a.clone()
+        clock = b.trim().clone()
+        for sign in ["+", "-"] {
+            if cut_last(clock.clone(), sign) is .Some((c, z)) {
+                clock = c.trim().clone()
+                let digits = z.replace(":", "")
+                let v = whole(digits) ?? 9999
+                if v > 1400 { return .None }
+                let minutes = (if digits.len() <= 2 { v * 60 } else { v / 100 * 60 + v % 100 }).to_i64()
+                away = if sign == "+" { minutes } else { 0 - minutes }
+            }
+        }
+    }
+    let .Some(d) = read_day(day) else { return .None }
+    let .Some(ns) = read_clock(clock) else { return .None }
+    .Some(d * 86400000 + (ns / 1000000).to_i64() - away * 60000)
+}
+
+pub fn Db.cql_things(mut d: Db) -> Vec<Thing> needs { Line } fails { Fault } {
+    let out: Vec<Thing> = []
+    for q in [("tables", "table_name"), ("views", "view_name")] {
+        let where = if d.home.len() > 0 { " WHERE keyspace_name = ${d.engine.literal(d.home)}" } else { "" }
+        let r = d.run("SELECT keyspace_name, ${q.1} FROM system_schema.${q.0}${where}", [], 0)?
+        for i in 0..r.rows.count() {
+            let home = r.rows.cell(i, 0)
+            if d.home.len() == 0 && cql_system(home) { continue }
+            out.push(Thing { schema: if d.home.len() > 0 { "" } else { home }, name: r.rows.cell(i, 1), sort: if q.0 == "views" { .Stored } else { .Table } })
+        }
+    }
+    out
+}
+
+pub fn cql_system(name: str) -> bool { name == "system" || name.starts_with("system_") || name == "audit" }
+
+pub fn Db.cql_shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault } {
+    let s = Shape { thing: t.clone() }
+    let e = d.engine
+    let home = if t.schema.len() > 0 { t.schema.clone() } else { d.home.clone() }
+    let me = "keyspace_name = ${e.literal(home)} AND table_name = ${e.literal(t.name)}"
+    let r = d.run("SELECT column_name, type, kind, position FROM system_schema.columns WHERE ${me}", [], 0)?
+    let parts: u64 = 0
+    for i in 0..r.rows.count() { if r.rows.cell(i, 2) == "partition_key" { parts += 1 } }
+    // Keys first, as `SELECT *` gives them.
+    for turn in ["partition_key", "clustering", "static", "regular"] {
+        let from = s.fields.len()
+        for i in 0..r.rows.count() {
+            if r.rows.cell(i, 2) != turn { continue }
+            let ty = r.rows.cell(i, 1)
+            let at = whole(r.rows.cell(i, 3)) ?? 0
+            let key = match turn { "partition_key" => at + 1, "clustering" => parts + at + 1, _ => 0 }
+            let bare = if ty.starts_with("frozen<") { "${ty[7..ty.len() - 1]}" } else { ty.clone() }
+            let kind = if bare.contains("<") { JSON } else if bare == "duration" || bare == "inet" { TEXT } else { kind_of_type(bare) }
+            let f = Field { name: r.rows.cell(i, 0), type_name: ty, kind, nullable: key == 0, key, note: match turn { "partition_key" => "partition key", "clustering" => "clustering", "static" => "static", _ => "" } }
+            let place = from
+            while place < s.fields.len() && (key == 0 || s.fields[place].key < key) { place += 1 }
+            s.fields.insert(place, f) ?? ()
+        }
+    }
+    let ix = d.run("SELECT index_name, options, kind FROM system_schema.indexes WHERE ${me}", [], 0)?
+    for i in 0..ix.rows.count() {
+        let target = "?"
+        if cut_at(ix.rows.cell(i, 1), "\"target\": \"") is .Some((_, rest)) { if cut_at(rest, "\"") is .Some((x, _)) { target = x.clone() } }
+        s.indexes.push(Index { name: ix.rows.cell(i, 0), cols: [target], how: std.text.ascii_lower_str(ix.rows.cell(i, 2)).clone() })
+    }
+    // Older servers cannot describe themselves.
+    s.ddl = try { let x = d.run("DESCRIBE TABLE ${e.path(home, t.name)}", [], 0)?; x.rows.cell(0, 3) } catch { f => { if f.gone { fail f }; "" } }
+    s
+}

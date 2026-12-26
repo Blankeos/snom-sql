@@ -8,7 +8,10 @@ pub struct Db {
     greeting: str = ""
     priv pg: Vec<PgDb> = []
     priv my: Vec<MyDb> = []
+    /// The database, or keyspace, that was chosen when connecting.
+    home: str = ""
     priv tds: Vec<TdsDb> = []
+    priv cql: Vec<CqlDb> = []
     priv lite: Vec<SqliteDb> = []
     priv click: Vec<ClickDb> = []
     priv mongo: Vec<MongoDb> = []
@@ -16,12 +19,13 @@ pub struct Db {
 }
 
 pub fn Db.open(p: Profile, password: str) -> Db needs { Line } fails { Fault } {
-    let d = Db { engine: p.engine }
+    let d = Db { engine: p.engine, home: p.database.clone() }
     errdefer d.close()
     match p.engine.traits().speech {
         .Pg => d.pg.push(PgDb.open(p, password)?)
         .MySql => d.my.push(MyDb.open(p, password)?)
         .Tds => d.tds.push(TdsDb.open(p, password)?)
+        .Cql => d.cql.push(CqlDb.open(p, password)?)
         .Sqlite => d.lite.push(SqliteDb.open(p)?)
         .Redis => d.redis.push(RedisDb.open(p, password)?)
         .Mongo => d.mongo.push(MongoDb.open(p, password)?)
@@ -36,6 +40,7 @@ pub fn Db.close(move d: Db) needs { Line } {
     for x in move d.pg { x.close() }
     for x in move d.my { x.close() }
     for x in move d.tds { x.close() }
+    for x in move d.cql { x.close() }
     for x in move d.lite { x.close() }
     for x in move d.click { x.close() }
     for x in move d.mongo { x.close() }
@@ -48,6 +53,7 @@ pub fn Db.run(mut d: Db, sql: str, args: Vec<Option<str>>, limit: u64) -> Outcom
     let o = if !d.pg.is_empty() { d.pg[0].run(sql, args, limit)? }
     else if !d.my.is_empty() { d.my[0].run(sql, args, limit)? }
     else if !d.tds.is_empty() { d.tds[0].run(sql, args, limit)? }
+    else if !d.cql.is_empty() { d.cql[0].run(sql, args, limit)? }
     else if !d.lite.is_empty() { d.lite[0].run(sql, args, limit)? }
     else if !d.redis.is_empty() { d.redis[0].run(sql, limit)? }
     else if !d.mongo.is_empty() { d.mongo[0].run(sql, limit)? }
@@ -68,6 +74,7 @@ priv fn Db.hello(mut d: Db) -> str needs { Line } fails { Fault } {
         .Redis => "Redis ${d.redis[0].version}"
         .Mongo => "MongoDB ${d.mongo[0].version}"
         .Click => "ClickHouse ${d.word("SELECT version()")?}"
+        .Cql => "${d.engine.name()} ${d.word("SELECT release_version FROM system.local")?}"
         .Sqlite => "SQLite ${d.word("SELECT sqlite_version()")?}"
         _ => ""
     }
@@ -125,6 +132,8 @@ pub fn Db.page(mut d: Db, a: Ask, shape: Shape) -> Outcome needs { Line } fails 
     if !d.redis.is_empty() { let began = std.sys.Clock.now(); let r = d.redis[0].page(a)?; r.took_ns = std.sys.Clock.now() - began; return r }
     let o = a.order(d.engine, shape.fields, shape.keys())
     let r = d.run(o.sql, o.args, 0)?
+    // CQL cannot skip rows, so the ones before this page come along and are dropped here.
+    if d.engine.traits().speech is .Cql { r.rows.drop_first(a.offset) }
     r.rows.more = r.rows.count() > a.limit
     if r.rows.more { r.rows.cut(a.limit) }
     // The table knows its types better than the reply does.

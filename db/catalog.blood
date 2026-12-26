@@ -7,6 +7,7 @@ pub fn Db.things(mut d: Db) -> Vec<Thing> needs { Line } fails { Fault } {
         .Pg => d.pg_things()?
         .MySql => d.my_things()?
         .Tds => d.tds_things()?
+        .Cql => d.cql_things()?
         .Sqlite => d.lite_things()?
         .Click => d.click_things()?
         .Mongo => d.mongo[0].things()?
@@ -21,6 +22,7 @@ pub fn Db.shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault } {
         .Pg => d.pg_shape(t)?
         .MySql => d.my_shape(t)?
         .Tds => d.tds_shape(t)?
+        .Cql => d.cql_shape(t)?
         .Sqlite => d.lite_shape(t)?
         .Click => d.click_shape(t)?
         .Mongo => d.mongo[0].shape(t)?
@@ -40,9 +42,12 @@ pub fn Db.databases(mut d: Db) -> Vec<str> needs { Line } fails { Fault } {
         .MySql => "SELECT schema_name FROM information_schema.schemata WHERE lower(schema_name) NOT IN ('information_schema', 'performance_schema', 'mysql', 'sys', 'metrics_schema') ORDER BY 1"
         .Tds => "SELECT name FROM sys.databases WHERE has_dbaccess(name) = 1 AND (database_id > 4 OR name = db_name()) ORDER BY name"
         .Click => "SELECT name FROM system.databases WHERE name NOT IN ('INFORMATION_SCHEMA', 'information_schema', 'system') ORDER BY 1"
+        .Cql => "SELECT keyspace_name FROM system_schema.keyspaces"
         _ => return []
     }
-    d.column(sql)?
+    let out = d.column(sql)?
+    if d.engine.traits().speech is .Cql { out.retain { x => !cql_system(x) } }
+    out
 }
 
 priv fn Db.column(mut d: Db, sql: str) -> Vec<str> needs { Line } fails { Fault } {

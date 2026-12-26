@@ -86,7 +86,7 @@ pub fn Ask.order(a: Ask, e: Engine, fields: Vec<Field>, keys: Vec<str>) -> Order
     let sorts: Vec<str> = []
     for s in a.sorts { sorts.push(if s.down { "${e.ident(s.col)} DESC" } else { e.ident(s.col) }) }
     // Pages only line up when the order is complete.
-    if !a.sorts.is_empty() || a.offset > 0 { for k in keys { if !(a.sorts.any { s => s.col == k }) { sorts.push(e.ident(k)) } } }
+    if (!a.sorts.is_empty() || a.offset > 0) && !(e.traits().speech is .Cql) { for k in keys { if !(a.sorts.any { s => s.col == k }) { sorts.push(e.ident(k)) } } }
     let take = a.limit + 1
     let speech = e.traits().speech
     let top = ""
