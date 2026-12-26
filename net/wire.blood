@@ -1,0 +1,364 @@
+/// One connection to a server: bytes out, bytes in, with TLS, time limits and a way to stop.
+///
+/// TLS 1.3 is Blood's own. Servers that only speak TLS 1.2, or whose certificate cannot be checked, go
+/// through the Mac's TLS (`mac/tls.m`).
+namespace snom
+
+/// Whether the person has asked for the running work to stop.
+pub service Stop {
+    fn asked() -> bool
+}
+
+pub layer Stop.Never: Stop {
+    fn asked() -> bool { false }
+}
+
+/// Stops once `flag` is not zero.
+pub layer Stop.On(flag: view std.sync.Atomic<u64>): Stop {
+    fn asked() -> bool { flag.load(.Acquire) != 0 }
+}
+
+/// What a driver may use.
+pub bundle Line = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, MacTls, Stop }
+
+/// The Mac's own TLS, over a socket that is already open.
+pub extern service MacTls {
+    fn open(fd: i32, host: [u8], check: u64) -> u64 = "snom_tls_open"
+    /// 0 done, 1 waits to read, 2 waits to write, 3 failed.
+    fn shake(h: u64) -> u64 = "snom_tls_shake"
+    /// Bytes read, 0 at the end, -1 when nothing is there yet, -2 failed.
+    fn read(h: u64, mut into: [u8]) -> i64 = "snom_tls_read"
+    /// Bytes taken, -1 when it must wait, -2 failed.
+    fn write(h: u64, from: [u8]) -> i64 = "snom_tls_write"
+    fn why(h: u64, mut into: [u8]) -> u64 = "snom_tls_why"
+    fn close(h: u64) = "snom_tls_close"
+}
+
+/// How much of the server's identity to check.
+@derive(Copy, Eq, Show)
+pub enum Secure {
+    /// Plain text.
+    Off
+    /// Encrypt when the server can, and carry on when it cannot.
+    Try
+    /// Encrypt, but take any certificate.
+    On
+    /// Encrypt, and check the certificate and the name.
+    Check
+}
+
+priv enum Link {
+    Plain(std.os.Fd)
+    Blood(tls.io.Stream)
+    Mac { fd: std.os.Fd, handle: u64 }
+    Shut
+}
+
+pub struct Wire {
+    priv link: Link
+    priv poll: std.sys.Poller
+    priv events: Vec<std.sys.PollEvent>
+    /// What has arrived. Everything before `at` has been read.
+    rx: std.bytes.Bytes
+    at: u64 = 0
+    host: str
+    port: u16
+    /// How long one wait may last, in milliseconds. 0 waits for ever.
+    patience_ms: u64 = 0
+    secured: bool = false
+}
+
+priv const SLICE_NS: u64 = 60_000_000
+priv const CHUNK: u64 = 262_144
+
+priv fn wire_addresses(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { Fault } {
+    let bare = host.trim()
+    let literal: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse_ip(bare, port)?) } catch { std.Malformed { .. } => .None }
+    if literal is .Some(a) { return [a] }
+    let found = try { std.sys.Dns.resolve(bare)? } catch { _ => fail Fault { text: "No server is called ${bare}", hint: "Check the host name.", gone: true } }
+    let out: Vec<std.sys.SocketAddr> = []
+    for f in found {
+        let one: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse_ip(f, port)?) } catch { std.Malformed { .. } => .None }
+        if one is .Some(a) { out.push(a) }
+    }
+    out
+}
+
+/// Connects to `host:port`, trying every address it has.
+pub fn Wire.dial(host: str, port: u16, wait_ms: u64) -> Wire needs { Line } fails { Fault } {
+    let addresses = wire_addresses(host, port)?
+    let why = Fault { text: "No server is called ${host}", gone: true }
+    for a in addresses {
+        if Stop.asked() { fail Fault.stopped() }
+        let limit = std.os.Timespec { sec: (wait_ms / 1000).to_i64(), nsec: ((wait_ms % 1000) * 1_000_000).to_i64() }
+        let got: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(a, .Some(limit))?) } catch {
+            e => {
+                why = Fault.from_io(e)
+                why.hint = "${host}:${port}"
+                .None
+            }
+        }
+        if move got is .Some(fd) { return Wire.over(move fd, host, port)? }
+    }
+    fail why
+}
+
+/// Takes over a socket that is already connected.
+pub fn Wire.over(move fd: std.os.Fd, host: str, port: u16) -> Wire needs { Line } fails { Fault } {
+    errdefer std.sys.Net.close_quiet(move fd)
+    try { std.sys.Net.set_nonblocking(fd, true)? } catch { e => fail Fault.from_io(e) }
+    let poll = try { std.sys.Poll.open()? } catch { e => fail Fault.from_io(e) }
+    try { std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? } catch { e => fail Fault.from_io(e) }
+    Wire { link: .Plain(fd), poll, events: [], rx: std.bytes.Bytes.new(), host: host.clone(), port }
+}
+
+pub fn Wire.close(move w: Wire) needs { Line } {
+    std.sys.Poll.close(mut w.poll) ?? ()
+    link_close(move w.link)
+}
+
+/// Puts a link in place, closing whatever was there.
+priv fn Wire.hold(mut w: Wire, move link: Link) needs { Line } {
+    link_close(std.mem.replace(mut w.link, move link))
+}
+
+priv fn link_close(move link: Link) needs { Line } {
+    match move link {
+        .Plain(fd) => std.sys.Net.close_quiet(move fd)
+        .Blood(stream) => stream.close()
+        .Mac { fd, handle } => {
+            MacTls.close(handle)
+            std.sys.Net.close_quiet(move fd)
+        }
+        .Shut => {}
+    }
+}
+
+pub fn Wire.is_open(w: Wire) -> bool { !(w.link is .Shut) }
+
+/// Waits until the socket is ready. Fails when time runs out or the person stops it.
+priv fn Wire.wait(mut w: Wire, write: bool) needs { Line } fails { Fault } {
+    let want = if write { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let set = match w.link {
+        .Plain(fd) => try { std.sys.Poll.modify_fd(mut w.poll, fd.borrow(), std.sys.Token { raw: 1 }, want)?; true } catch { _ => false }
+        .Blood(s) => try { std.sys.Poll.modify_fd(mut w.poll, s.borrow_fd(), std.sys.Token { raw: 1 }, want)?; true } catch { _ => false }
+        .Mac { fd, .. } => try { std.sys.Poll.modify_fd(mut w.poll, fd.borrow(), std.sys.Token { raw: 1 }, want)?; true } catch { _ => false }
+        .Shut => false
+    }
+    if !set { fail Fault.lost("The connection is closed") }
+    let began = std.sys.Clock.now()
+    while true {
+        if Stop.asked() { fail Fault.stopped() }
+        let n = try { std.sys.Poll.wait(mut w.poll, mut w.events, .Some(SLICE_NS))? } catch { e => fail Fault.from_io(e) }
+        if n > 0 { return }
+        if w.patience_ms > 0 && std.sys.Clock.now() - began > w.patience_ms * 1_000_000 { fail Fault.lost("The server did not answer in time") }
+    }
+}
+
+priv fn tls_words(e: tls.Error) -> Fault {
+    match e {
+        .Cert { fault, .. } => Fault { text: "The server's certificate cannot be trusted", hint: "${fault}", gone: true }
+        .Io { fault } => Fault.from_io(fault)
+        .Truncated { .. } => Fault.lost("The server closed the connection")
+        _ => Fault.lost("TLS failed: ${e}")
+    }
+}
+
+/// Turns the plain connection into an encrypted one.
+pub fn Wire.secure(mut w: Wire, how: Secure) needs { Line } fails { Fault } {
+    if how is .Off { return }
+    if !(how is .Check) { return w.secure_mac(false)? }
+    // Blood's TLS speaks 1.3 only. When the server does not, the caller dials again and asks for the Mac's.
+    w.secure_blood()?
+}
+
+priv fn Wire.secure_blood(mut w: Wire) needs { Line } fails { Fault } {
+    let roots = try { tls.TrustStore.system()? } catch { e => fail tls_words(e) }
+    let name = try { tls.ServerName.parse(w.host)? } catch { _ => fail Fault.lost("${w.host} is not a name a certificate can have") }
+    let raw = try { std.sys.Random.bytes(32)? } catch { _ => fail Fault.lost("The Mac gave no random numbers") }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { seed[i] = raw[i] }
+    let link = std.mem.replace(mut w.link, .Shut)
+    let fd = match move link {
+        .Plain(f) => f
+        other => { link_close(move other); fail Fault.lost("The connection is already encrypted") }
+    }
+    // The old registration goes with the poller, since the socket now belongs to the TLS stream.
+    let hs = tls.io.Handshake.client_manual(tls.ClientConfig { server_name: name, roots }, move fd, seed, std.sys.Clock.wall())
+    let began = std.sys.Clock.now()
+    let stream = loop (h: tls.io.Handshake = hs) {
+        let step = try { h.advance()? } catch { e => fail tls_words(e) }
+        match move step {
+            .Open { stream } => break stream
+            .Waiting { hs: next } => {
+                if Stop.asked() || std.sys.Clock.now() - began > 15_000_000_000 {
+                    next.close()
+                    fail Fault.lost("The server did not finish the TLS handshake")
+                }
+                let want = if next.wants_write() { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+                try {
+                    std.sys.Poll.modify_fd(mut w.poll, next.borrow_fd(), std.sys.Token { raw: 1 }, want)?
+                    let _ = std.sys.Poll.wait(mut w.poll, mut w.events, .Some(SLICE_NS))?
+                } catch { _ => () }
+                continue(next)
+            }
+        }
+    }
+    w.hold(.Blood(stream))
+    w.secured = true
+}
+
+/// Encrypts with the Mac's TLS, which also knows TLS 1.2.
+pub fn Wire.secure_mac(mut w: Wire, check: bool) needs { Line } fails { Fault } {
+    let handle: u64 = match w.link {
+        .Plain(fd) => MacTls.open(fd.borrow().raw_fd(), w.host, if check { 1 } else { 0 })
+        _ => 0
+    }
+    if handle == 0 { fail Fault.lost("The Mac could not start TLS") }
+    let link = std.mem.replace(mut w.link, .Shut)
+    match move link {
+        .Plain(fd) => w.hold(.Mac { fd, handle })
+        other => { link_close(move other); fail Fault.lost("The connection is already encrypted") }
+    }
+    while true {
+        let s = MacTls.shake(handle)
+        if s == 0 { break }
+        if s == 3 { fail Fault { text: "TLS failed", hint: mac_why(handle), gone: true } }
+        w.wait(s == 2)?
+    }
+    w.secured = true
+}
+
+priv fn mac_why(handle: u64) -> str needs { MacTls } {
+    let out: Vec<u8> = Vec.filled(256, 0u8)
+    let n = { let into: [u8] = out.slice_mut(0, 256); MacTls.why(handle, mut into) }
+    std.text.from_utf8_lossy(out.view_of()[0..n])
+}
+
+priv enum Step { Did { n: u64 }, Later, Done }
+
+/// Sends all of `bytes`.
+pub fn Wire.send(mut w: Wire, bytes: [u8]) needs { Line } fails { Fault } {
+    let at: u64 = 0
+    let empty: [u8; 0] = []
+    while true {
+        let flushing = at >= bytes.len()
+        let step: Step = match w.link {
+            .Plain(fd) => if flushing { .Done } else {
+                try { .Did { n: std.sys.Net.send_vectored2(fd, bytes[at..], empty)? } } catch {
+                    e => if would_wait(e) { .Later } else { fail Fault.from_io(e) }
+                }
+            }
+            .Mac { handle, .. } => if flushing { .Done } else {
+                let n = MacTls.write(handle, bytes[at..])
+                if n == -1 { .Later } else if n < 0 { fail Fault { text: "TLS failed", hint: mac_why(handle), gone: true } } else { .Did { n: n.to_u64() } }
+            }
+            .Blood(_) => .Done
+            .Shut => fail Fault.lost("The connection is closed")
+        }
+        if w.link is .Blood(_) { step = w.blood_write(bytes, at)? }
+        match step {
+            .Done => return
+            .Did { n } => at += n
+            .Later => w.wait(true)?
+        }
+    }
+}
+
+priv fn Wire.blood_write(mut w: Wire, bytes: [u8], at: u64) -> Step needs { Line } fails { Fault } {
+    let link = std.mem.replace(mut w.link, .Shut)
+    let s = match move link {
+        .Blood(x) => x
+        other => { link_close(move other); fail Fault.lost("The connection is closed") }
+    }
+    if at >= bytes.len() {
+        let f = s.flush()
+        w.hold(.Blood(s))
+        return match f { .Done => .Done, .Pending => .Later, .Failed { error } => fail tls_words(error) }
+    }
+    let end = std.num.min<u64>(bytes.len(), at + 16384)
+    let (next, flow) = s.write(bytes[at..end])
+    w.hold(.Blood(next))
+    match flow { .Moved { n } => .Did { n }, .Blocked => .Later, .Ended => fail Fault.lost("The server closed the connection"), .Failed { error } => fail tls_words(error) }
+}
+
+priv fn would_wait(e: std.sys.IoError) -> bool {
+    if e.kind is .WouldBlock { return true }
+    if e.kind is .Other { code } { return code == std.os.EAGAIN || code == std.os.EINTR }
+    false
+}
+
+/// Drops what has been read, so the buffer does not grow for ever.
+priv fn Wire.tidy(mut w: Wire) {
+    if w.at == 0 { return }
+    if w.at >= w.rx.len() { w.rx.clear(); w.at = 0; return }
+    if w.at < CHUNK { return }
+    let rest = w.rx.view_of()[w.at..].to_vec()
+    w.rx.clear()
+    w.rx.push_bytes(rest)
+    w.at = 0
+}
+
+/// Waits for more to arrive. Returns how much did, 0 when the server is done.
+pub fn Wire.fill(mut w: Wire) -> u64 needs { Line } fails { Fault } {
+    w.tidy()
+    while true {
+        let step: Step = match w.link {
+            .Plain(fd) => try {
+                let n = std.sys.Net.recv_upto(fd, mut w.rx, CHUNK)?
+                if n == 0 { .Done } else { .Did { n } }
+            } catch { e => if would_wait(e) { .Later } else { fail Fault.from_io(e) } }
+            .Mac { handle, .. } => {
+                let part: Vec<u8> = Vec.filled(65536, 0u8)
+                let n = { let into: [u8] = part.slice_mut(0, 65536); MacTls.read(handle, mut into) }
+                if n == -1 { .Later } else if n < 0 { fail Fault { text: "TLS failed", hint: mac_why(handle), gone: true } } else if n == 0 { .Done } else {
+                    w.rx.push_bytes(part.view_of()[0..n.to_u64()])
+                    .Did { n: n.to_u64() }
+                }
+            }
+            .Blood(_) => .Later
+            .Shut => fail Fault.lost("The connection is closed")
+        }
+        if w.link is .Blood(_) { step = w.blood_read()? }
+        match step {
+            .Did { n } => return n
+            .Done => return 0
+            .Later => w.wait(false)?
+        }
+    }
+    0
+}
+
+priv fn Wire.blood_read(mut w: Wire) -> Step needs { Line } fails { Fault } {
+    let link = std.mem.replace(mut w.link, .Shut)
+    let s = match move link {
+        .Blood(x) => x
+        other => { link_close(move other); fail Fault.lost("The connection is closed") }
+    }
+    let (next, flow) = s.read(mut w.rx)
+    w.hold(.Blood(next))
+    match flow { .Moved { n } => .Did { n }, .Blocked => .Later, .Ended => .Done, .Failed { error } => fail tls_words(error) }
+}
+
+/// How much has arrived and not been read.
+pub fn Wire.held(w: Wire) -> u64 { w.rx.len() - w.at }
+
+/// Makes sure `n` bytes are there to read.
+pub fn Wire.need(mut w: Wire, n: u64) needs { Line } fails { Fault } {
+    while w.held() < n {
+        if w.fill()? == 0 { fail Fault.lost("The server closed the connection") }
+    }
+}
+
+/// The next `n` bytes, without taking them. Call `need` first.
+pub fn Wire.peek(w: Wire, n: u64) -> [u8] from { w } { w.rx.view_of()[w.at..w.at + n] }
+
+pub fn Wire.skip(mut w: Wire, n: u64) { w.at += n }
+
+/// The next `n` bytes, taken.
+pub fn Wire.take(mut w: Wire, n: u64) -> Vec<u8> needs { Line } fails { Fault } {
+    w.need(n)?
+    let out = w.peek(n).to_vec()
+    w.skip(n)
+    out
+}
