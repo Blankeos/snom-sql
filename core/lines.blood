@@ -1,0 +1,45 @@
+/// What changed between two texts, line by line.
+namespace snom
+
+/// `Rest` was not reached yet, while the new text is still arriving.
+@derive(Copy, Eq, Show)
+pub enum LineHow { Same, Gone, New, Rest }
+
+@derive(Eq, Show)
+pub struct ChangeLine { how: LineHow, text: str }
+
+priv const LINES_MOST: u64 = 600
+
+pub fn line_changes(old: str, new: str, arriving: bool) -> Vec<ChangeLine> {
+    let a: Vec<str> = []
+    let b: Vec<str> = []
+    if old.len() > 0 { for l in old.split("\n") { a.push("${l}") } }
+    if new.len() > 0 { for l in new.split("\n") { b.push("${l}") } }
+    let out: Vec<ChangeLine> = []
+    if a.len() > LINES_MOST || b.len() > LINES_MOST {
+        for l in a { out.push(ChangeLine { how: .Gone, text: l.clone() }) }
+        for l in b { out.push(ChangeLine { how: .New, text: l.clone() }) }
+        return out
+    }
+    // The longest run of lines both have, from the end so that the walk below goes forwards.
+    let w = b.len() + 1
+    let best: Vec<u32> = []
+    for _ in 0..(a.len() + 1) * w { best.push(0) }
+    let i = a.len()
+    while i > 0 {
+        i -= 1
+        let j = b.len()
+        while j > 0 {
+            j -= 1
+            best[i * w + j] = if a[i] == b[j] { best[(i + 1) * w + j + 1] + 1 } else { std.num.max<u32>(best[(i + 1) * w + j], best[i * w + j + 1]) }
+        }
+    }
+    let (x, y): (u64, u64) = (0, 0)
+    while x < a.len() || y < b.len() {
+        if x < a.len() && y < b.len() && a[x] == b[y] { out.push(ChangeLine { how: .Same, text: a[x].clone() }); x += 1; y += 1; continue }
+        if x < a.len() && (y == b.len() || best[(x + 1) * w + y] >= best[x * w + y + 1]) { out.push(ChangeLine { how: if arriving && y == b.len() { .Rest } else { .Gone }, text: a[x].clone() }); x += 1; continue }
+        out.push(ChangeLine { how: .New, text: b[y].clone() })
+        y += 1
+    }
+    out
+}
