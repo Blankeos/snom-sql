@@ -49,7 +49,7 @@ priv fn probe_all(p: Profile, password: str) needs { Line, std.sys.Stdio } fails
     let t = e.traits()
     if e is .Mongo { probe_mongo(mut d)? }
     if e is .Redis { probe_redis(mut d)? }
-    if t.speech is .Cql { probe_cql(mut d, e)? } else if t.sql { probe_sql(mut d, e)? }
+    if t.speech is .Cql { probe_cql(mut d, e)? } else if t.speech is .Trino { probe_read(mut d, e)? } else if t.sql { probe_sql(mut d, e)? }
     d.close()
 }
 

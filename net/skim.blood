@@ -1,0 +1,103 @@
+/// Finds its way through JSON without taking it apart, so a number keeps every digit it was sent with.
+namespace snom
+
+/// Where one value stands in a text.
+@derive(Copy, Eq, Show)
+pub struct Bit { from: u64, to: u64 }
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' }
+
+/// The first place from `at` on that is not blank.
+priv fn past_blank(b: [u8], at: u64) -> u64 {
+    let i = at
+    while i < b.len() && is_blank(b[i]) { i += 1 }
+    i
+}
+
+/// Where the value that starts at `at` ends.
+pub fn skim_end(b: [u8], at: u64) -> u64 fails { Fault } {
+    let i = at
+    if i >= b.len() { fail Fault.odd("JSON that stops early") }
+    if b[i] == '"' {
+        i += 1
+        while i < b.len() && b[i] != '"' { i += if b[i] == '\\' { 2 } else { 1 } }
+        if i >= b.len() { fail Fault.odd("JSON that stops early") }
+        return i + 1
+    }
+    if b[i] != '{' && b[i] != '[' {
+        while i < b.len() && !is_blank(b[i]) && b[i] != ',' && b[i] != ']' && b[i] != '}' { i += 1 }
+        if i == at { fail Fault.odd("JSON without a value") }
+        return i
+    }
+    let deep: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '"' { i = skim_end(b, i)?; continue }
+        if c == '{' || c == '[' { deep += 1 }
+        if c == '}' || c == ']' { deep -= 1; if deep == 0 { return i + 1 } }
+        i += 1
+    }
+    fail Fault.odd("JSON that stops early")
+}
+
+/// The one value in a whole text.
+pub fn skim(b: [u8]) -> Bit fails { Fault } { let from = past_blank(b, 0); Bit { from, to: skim_end(b, from)? } }
+
+/// The values in the list at `v`. Nothing when it is not a list.
+pub fn skim_list(b: [u8], v: Bit) -> Vec<Bit> fails { Fault } {
+    let out: Vec<Bit> = []
+    if v.from >= v.to || b[v.from] != '[' { return out }
+    let i = past_blank(b, v.from + 1)
+    while i < v.to && b[i] != ']' {
+        let end = skim_end(b, i)?
+        out.push(Bit { from: i, to: end })
+        i = past_blank(b, end)
+        if i < v.to && b[i] == ',' { i = past_blank(b, i + 1) }
+    }
+    out
+}
+
+/// The names and values in the object at `v`, in the order they came.
+pub fn skim_fields(b: [u8], v: Bit) -> Vec<(str, Bit)> fails { Fault } {
+    let out: Vec<(str, Bit)> = []
+    if v.from >= v.to || b[v.from] != '{' { return out }
+    let i = past_blank(b, v.from + 1)
+    while i < v.to && b[i] != '}' {
+        let end = skim_end(b, i)?
+        let name = skim_text(b, Bit { from: i, to: end })
+        i = past_blank(b, end)
+        if i >= v.to || b[i] != ':' { fail Fault.odd("a JSON name without a value") }
+        i = past_blank(b, i + 1)
+        end = skim_end(b, i)?
+        out.push((name, Bit { from: i, to: end }))
+        i = past_blank(b, end)
+        if i < v.to && b[i] == ',' { i = past_blank(b, i + 1) }
+    }
+    out
+}
+
+/// The value called `name` in the object at `v`.
+pub fn skim_field(b: [u8], v: Bit, name: str) -> Option<Bit> fails { Fault } {
+    for f in skim_fields(b, v)? { if f.0 == name { return .Some(f.1) } }
+    .None
+}
+
+/// A text without its quotes and escapes. Anything else as it is written, and null as nothing.
+pub fn skim_text(b: [u8], v: Bit) -> str {
+    if v.from >= v.to || b[v.from] == 'n' { return "" }
+    if b[v.from] != '"' { return std.text.from_utf8_lossy(b[v.from..v.to]) }
+    let at = v.from
+    try { std.json.get_str(b, mut at)? } catch { std.json.Bad { .. } => std.text.from_utf8_lossy(b[v.from + 1..v.to - 1]) }
+}
+
+/// The text called `name`, or nothing.
+pub fn skim_word(b: [u8], v: Bit, name: str) -> str fails { Fault } { if skim_field(b, v, name)? is .Some(x) { skim_text(b, x) } else { "" } }
+
+/// One value into the next cell. What is nested stays JSON.
+pub fn skim_put(b: [u8], v: Bit, kind: u8, mut rows: Rows) {
+    if v.from >= v.to || b[v.from] == 'n' { rows.put_null(); return }
+    let c = b[v.from]
+    if c == '"' { rows.put_str(kind, skim_text(b, v)); return }
+    let own = if c == '{' || c == '[' { JSON } else if c == 't' || c == 'f' { BOOL } else { NUMBER }
+    rows.put(own, b[v.from..v.to])
+}

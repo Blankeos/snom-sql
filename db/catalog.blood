@@ -10,6 +10,7 @@ pub fn Db.things(mut d: Db) -> Vec<Thing> needs { Line } fails { Fault } {
         .Cql => d.cql_things()?
         .Fire => d.fire_things()?
         .Sqlite => d.lite_things()?
+        .Trino => d.trino_things()?
         .Hrana => d.lite_things()?
         .Duck => d.duck_things()?
         .Click => d.click_things()?
@@ -28,6 +29,7 @@ pub fn Db.shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault } {
         .Cql => d.cql_shape(t)?
         .Fire => d.fire_shape(t)?
         .Sqlite => d.lite_shape(t)?
+        .Trino => d.trino_shape(t)?
         .Hrana => d.lite_shape(t)?
         .Duck => d.duck_shape(t)?
         .Click => d.click_shape(t)?
@@ -49,6 +51,7 @@ pub fn Db.databases(mut d: Db) -> Vec<str> needs { Line } fails { Fault } {
         .Tds => "SELECT name FROM sys.databases WHERE has_dbaccess(name) = 1 AND (database_id > 4 OR name = db_name()) ORDER BY name"
         .Click => "SELECT name FROM system.databases WHERE name NOT IN ('INFORMATION_SCHEMA', 'information_schema', 'system') ORDER BY 1"
         .Cql => "SELECT keyspace_name FROM system_schema.keyspaces"
+        .Trino => "SHOW CATALOGS"
         _ => return []
     }
     let out = d.column(sql)?
@@ -171,8 +174,8 @@ priv fn unquote(text: str) -> str {
     "${text[1..text.len() - 1]}".replace("\"\"", "\"").clone()
 }
 
-/// What the SQL standard's own catalogue can say. For engines with little more than that.
-priv fn Db.plain_shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault } {
+/// The columns, as the SQL standard's own catalogue has them.
+pub fn Db.plain_columns(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault } {
     let s = Shape { thing: t.clone() }
     let e = d.engine
     let at = "table_schema = ${e.literal(t.schema)} AND table_name = ${e.literal(t.name)}"
@@ -183,6 +186,14 @@ priv fn Db.plain_shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Faul
         if ty == "numeric" && !r.rows.is_null(i, 5) { ty = "numeric(${r.rows.cell(i, 5)},${r.rows.cell(i, 6)})" }
         s.fields.push(Field { name: r.rows.cell(i, 0), kind: kind_of_type(ty), type_name: ty, nullable: r.rows.cell(i, 2) != "NO", default: r.rows.cell(i, 3) })
     }
+    s
+}
+
+/// The columns and the primary key. For engines with little more than the standard's catalogue.
+priv fn Db.plain_shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault } {
+    let s = d.plain_columns(t)?
+    let e = d.engine
+    let at = "table_schema = ${e.literal(t.schema)} AND table_name = ${e.literal(t.name)}"
     let k = d.run("SELECT k.column_name FROM information_schema.key_column_usage k JOIN information_schema.table_constraints c ON c.constraint_name = k.constraint_name AND c.table_schema = k.table_schema AND c.table_name = k.table_name WHERE c.constraint_type = 'PRIMARY KEY' AND k.${at.replace("AND table", "AND k.table")} ORDER BY k.ordinal_position", [], 0)?
     for i in 0..k.rows.count() { for j in 0..s.fields.len() { if s.fields[j].name == k.rows.cell(i, 0) { s.fields[j].key = i + 1 } } }
     s

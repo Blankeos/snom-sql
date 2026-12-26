@@ -90,6 +90,9 @@ pub fn Web.open(host: str, port: u16, secure: Secure) -> Web needs { Line } fail
 
 pub fn Web.close(move web: Web) needs { Line } { web.w.close() }
 
+/// Whether TLS hides what is said.
+pub fn Web.is_secret(web: Web) -> bool { web.w.secured }
+
 /// Gives up on the answer that is still arriving. Closing the connection tells the server.
 pub fn Web.abandon(mut web: Web) { web.spent = true; web.body = .None }
 

@@ -1,0 +1,202 @@
+/// Trino, over its HTTP protocol: a statement is posted, then its results are fetched page by page.
+///
+/// The server keeps no session. What `USE` and `SET SESSION` change comes back in headers and is sent along next time.
+namespace snom
+
+pub struct TrinoDb {
+    priv web: Web
+    priv user: str
+    priv password: str
+    catalog: str
+    priv schema: str
+    priv settings: Vec<(str, str)> = []
+    priv prepared: Vec<(str, str)> = []
+    priv roles: Vec<(str, str)> = []
+    priv transaction: str = ""
+}
+
+pub fn TrinoDb.open(p: Profile, password: str) -> TrinoDb needs { Line } fails { Fault } {
+    let web = Web.open(p.host, p.port, p.secure)?
+    // `catalog/schema`, as in Trino's own URLs.
+    let (catalog, schema) = if cut_at(p.database, "/") is .Some((a, b)) { (a, b) } else { (p.database.clone(), "") }
+    let d = TrinoDb { web, user: if p.user.len() > 0 { p.user.clone() } else { "trino" }, password: password.clone(), catalog, schema }
+    errdefer d.close()
+    let _ = d.run("SELECT 1", [], 1)?
+    d
+}
+
+pub fn TrinoDb.close(move d: TrinoDb) needs { Line } { d.web.close() }
+
+priv fn pairs_text(list: Vec<(str, str)>) -> str {
+    let out: Vec<str> = []
+    for x in list { out.push("${x.0}=${x.1}") }
+    std.text.join(out, ",")
+}
+
+priv fn TrinoDb.fields(d: TrinoDb) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("X-Trino-User", d.user.clone()), ("X-Trino-Source", "snom-sql"), ("X-Trino-Client-Capabilities", "PARAMETRIC_DATETIME")]
+    if d.password.len() > 0 { out.push(("Authorization", basic(d.user, d.password))) }
+    if d.catalog.len() > 0 { out.push(("X-Trino-Catalog", d.catalog.clone())) }
+    if d.schema.len() > 0 { out.push(("X-Trino-Schema", d.schema.clone())) }
+    if !d.settings.is_empty() { out.push(("X-Trino-Session", pairs_text(d.settings))) }
+    if !d.prepared.is_empty() { out.push(("X-Trino-Prepared-Statement", pairs_text(d.prepared))) }
+    if !d.roles.is_empty() { out.push(("X-Trino-Role", pairs_text(d.roles))) }
+    // `NONE` says that this client understands transactions.
+    out.push(("X-Trino-Transaction-Id", if d.transaction.len() > 0 { d.transaction.clone() } else { "NONE" }))
+    out
+}
+
+priv fn keep_pair(mut list: Vec<(str, str)>, text: str) {
+    if cut_at(text, "=") is .Some((name, value)) { list.retain { x => x.0 != name }; list.push((name, value)) }
+}
+
+/// Takes over what the server says the next request must carry.
+priv fn TrinoDb.learn(mut d: TrinoDb, h: Head) {
+    for f in h.fields {
+        let v = f.1.clone()
+        match std.text.ascii_lower_str(f.0) {
+            "x-trino-set-catalog" => d.catalog = percent_decode(v)
+            "x-trino-set-schema" => d.schema = percent_decode(v)
+            "x-trino-set-session" => keep_pair(mut d.settings, v)
+            "x-trino-clear-session" => d.settings.retain { x => x.0 != v }
+            "x-trino-set-role" => keep_pair(mut d.roles, v)
+            "x-trino-added-prepare" => keep_pair(mut d.prepared, v)
+            "x-trino-deallocated-prepare" => d.prepared.retain { x => x.0 != v }
+            "x-trino-started-transaction-id" => d.transaction = v
+            "x-trino-clear-transaction-id" => d.transaction = ""
+            _ => {}
+        }
+    }
+}
+
+/// The path of an address. The server is already known, and may be reached through a tunnel.
+pub fn path_of(address: str) -> str {
+    let .Some((_, rest)) = cut_at(address, "://") else { return address.clone() }
+    if cut_at(rest, "/") is .Some((_, path)) { "/${path}" } else { "/" }
+}
+
+pub fn TrinoDb.run(mut d: TrinoDb, sql: str, args: Vec<Option<str>>, limit: u64) -> Outcome needs { Line } fails { Fault } {
+    let got = Outcome { sql: sql.clone() }
+    if first_word(sql).len() == 0 { return got }
+    let text = Order { sql: sql.clone(), args: args.clone() }.preview(.Trino)
+    let next = ""
+    let body = text.clone()
+    let tries: u64 = 0
+    let ready = false
+    while true {
+        let answer = try {
+            let h = if next.len() == 0 { d.web.ask("POST", "/v1/statement", d.fields(), body)? } else { d.web.ask("GET", next, d.fields(), "")? }
+            (h, d.web.all()?)
+        } catch { f => { if f.text == "Stopped" { d.give_up(next); fail Fault { text: "Stopped" } }; fail f } }
+        let (h, raw) = answer
+        if h.status == 429 || h.status == 502 || h.status == 503 || h.status == 504 {
+            // The server asks for patience, not for a new query.
+            tries += 1
+            if tries > 100 { fail web_fault(h.status, "", "The server stayed too busy to answer.") }
+            std.sys.Clock.sleep(std.time.millis(100))
+            continue
+        }
+        if h.status != 200 { fail web_fault(h.status, std.text.from_utf8_lossy(raw.view_of()), if h.status == 401 && !d.web.is_secret() { "Trino takes passwords only over TLS." } else { "" }) }
+        tries = 0
+        d.learn(h)
+        let b: [u8] = raw.view_of()
+        let all = skim(b)?
+        let onward = ""
+        let update = ""
+        let data: Option<Bit> = .None
+        for f in skim_fields(b, all)? {
+            match f.0 {
+                "error" => fail trino_fault(b, f.1, if args.is_empty() { sql.clone() } else { "" })?
+                "columns" => if !ready { got.rows = Rows.new(trino_columns(b, f.1)?); ready = true }
+                "nextUri" => onward = path_of(skim_text(b, f.1))
+                "updateType" => update = skim_text(b, f.1)
+                "updateCount" => got.changed = whole(skim_text(b, f.1))
+                "data" => data = .Some(f.1)
+                _ => {}
+            }
+        }
+        if update.len() > 0 { got.note = std.text.ascii_lower_str(update) }
+        next = onward
+        if data is .Some(list) {
+            for row in skim_list(b, list)? {
+                if limit > 0 && got.rows.count() >= limit { got.rows.more = true; break }
+                trino_row(b, row, mut got.rows)?
+            }
+        }
+        if got.rows.more { d.give_up(next); break }
+        if next.len() == 0 { break }
+    }
+    // A change answers with a table that only repeats the count.
+    if got.note.len() > 0 { got.rows = Rows {} }
+    got
+}
+
+/// Tells the server that nobody waits for the rest.
+priv fn TrinoDb.give_up(mut d: TrinoDb, next: str) needs { Line } {
+    if next.len() == 0 { return }
+    provide { Stop.Never } { try { let _ = d.web.ask("DELETE", next, d.fields(), "")?; let _ = d.web.all()?; () } catch { Fault { .. } => () } }
+}
+
+priv fn trino_columns(b: [u8], v: Bit) -> Vec<Column> fails { Fault } {
+    let cols: Vec<Column> = []
+    for c in skim_list(b, v)? {
+        let ty = skim_word(b, c, "type")?
+        cols.push(Column { name: skim_word(b, c, "name")?, kind: if ty.starts_with("row(") { JSON } else { kind_of_type(ty) }, type_name: ty })
+    }
+    cols
+}
+
+pub fn trino_row(b: [u8], v: Bit, mut rows: Rows) fails { Fault } {
+    let cells = skim_list(b, v)?
+    for i in 0..rows.cols.len() {
+        if i >= cells.len() { rows.put_null(); continue }
+        let kind = rows.cols[i].kind
+        if kind == BYTES && b[cells[i].from] == '"' { rows.put_bytes(base64_bytes(skim_text(b, cells[i])).view_of()) }
+        else { skim_put(b, cells[i], kind, mut rows) }
+    }
+}
+
+/// Where line `line`, letter `col`, both from 1, is in `text`. In bytes, from 1.
+pub fn place_in(text: str, line: u64, col: u64) -> u64 {
+    let b: [u8] = text
+    let i: u64 = 0
+    let row: u64 = 1
+    while i < b.len() && row < line { if b[i] == '\n' { row += 1 }; i += 1 }
+    let left = std.num.max<u64>(col, 1) - 1
+    while i < b.len() && left > 0 {
+        i += 1
+        while i < b.len() && b[i] & 0xC0 == 0x80 { i += 1 }
+        left -= 1
+    }
+    std.num.min<u64>(i + 1, b.len())
+}
+
+/// `line 1:8: Column 'nope' cannot be resolved`. Without `sql` there is no place to point at.
+pub fn trino_fault(b: [u8], v: Bit, sql: str) -> Fault fails { Fault } {
+    let f = Fault { text: skim_word(b, v, "message")?, code: skim_word(b, v, "errorName")? }
+    if skim_field(b, v, "errorLocation")? is .Some(at) {
+        let line = whole(skim_word(b, at, "lineNumber")?) ?? 1
+        let col = whole(skim_word(b, at, "columnNumber")?) ?? 1
+        let start = "line ${line}:${col}: "
+        if f.text.starts_with(start) { f.text = f.text[start.len()..].clone() }
+        if sql.len() > 0 { f.at = place_in(sql, line, col) }
+    }
+    if f.text.len() == 0 { f.text = "The query failed" }
+    f
+}
+
+pub fn Db.trino_things(mut d: Db) -> Vec<Thing> needs { Line } fails { Fault } {
+    // Without a catalog there is nothing to list; one is chosen from `databases`.
+    if d.trino[0].catalog.len() == 0 { return [] }
+    let r = d.run("SELECT table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema <> 'information_schema' ORDER BY 1, 2", [], 0)?
+    let out: Vec<Thing> = []
+    for i in 0..r.rows.count() { out.push(Thing { schema: r.rows.cell(i, 0), name: r.rows.cell(i, 1), sort: if r.rows.cell(i, 2) == "VIEW" { .View } else { .Table } }) }
+    out
+}
+
+pub fn Db.trino_shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault } {
+    let s = d.plain_columns(t)?
+    // Not every connector can say how a table was made.
+    s.ddl = try { d.word("SHOW CREATE ${if t.sort is .View { "VIEW" } else { "TABLE" }} ${d.engine.path(t.schema, t.name)}")? } catch { f => { if f.gone { fail f }; "" } }
+    s
+}

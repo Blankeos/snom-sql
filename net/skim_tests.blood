@@ -1,0 +1,35 @@
+namespace snom
+
+test "numbers keep every digit and nested values stay as written" {
+    let b = " {\"a\": 9007199254740993, \"b\" : [1.50, \"x\\\"]\", null, {\"c\": [1, 2]}, true], \"d\": \"n\\u00e9\\n\"} "
+    let all = skim(b)?
+    assert skim_word(b, all, "a")? == "9007199254740993"
+    assert skim_word(b, all, "d")? == "né\n"
+    assert skim_word(b, all, "nothing")? == ""
+    let .Some(list) = skim_field(b, all, "b")? else { fail Fault.of("no list") }
+    let items = skim_list(b, list)?
+    assert items.len() == 5
+    let names: Vec<Column> = []
+    for i in 0..5 { names.push(Column { name: "${i}" }) }
+    let rows = Rows.new(move names)
+    for i in items { skim_put(b, i, TEXT, mut rows) }
+    assert rows.cell(0, 0) == "1.50"
+    assert rows.cell(0, 1) == "x\"]"
+    assert rows.is_null(0, 2)
+    assert rows.cell(0, 3) == "{\"c\": [1, 2]}"
+    assert rows.kind(0, 3) == JSON
+    assert rows.kind(0, 4) == BOOL
+}
+
+test "empty lists and objects hold nothing" {
+    assert skim_list("[ ]", skim("[ ]")?)?.is_empty()
+    assert skim_fields("{}", skim("{}")?)?.is_empty()
+    assert skim_list("{}", skim("{}")?)?.is_empty()
+}
+
+test "JSON that was cut off is refused" {
+    for bad in ["", "{\"a\": 1", "\"abc", "[1, ", "{\"a\" 1}", "{\"a\":}"] {
+        let refused = try { let v = skim(bad)?; let _ = skim_fields(bad, v)?; false } catch { Fault { .. } => true }
+        assert refused
+    }
+}

@@ -1,0 +1,32 @@
+namespace snom
+
+test "a Trino row becomes cells" {
+    let b = "[[\"1.50\", [1, 2], \"AP8=\", null, 9007199254740993]]"
+    let rows = Rows.new([Column { name: "a", kind: NUMBER }, Column { name: "b", kind: JSON }, Column { name: "c", kind: BYTES }, Column { name: "d" }, Column { name: "e", kind: NUMBER }])
+    for r in skim_list(b, skim(b)?)? { trino_row(b, r, mut rows)? }
+    assert rows.count() == 1
+    assert rows.cell(0, 0) == "1.50"
+    assert rows.cell(0, 1) == "[1, 2]"
+    assert rows.cell(0, 2) == "0x00ff"
+    assert rows.is_null(0, 3)
+    assert rows.cell(0, 4) == "9007199254740993"
+}
+
+test "a Trino error points into the statement" {
+    let b = "{\"message\": \"line 2:3: Column 'nope' cannot be resolved\", \"errorName\": \"COLUMN_NOT_FOUND\", \"errorLocation\": {\"lineNumber\": 2, \"columnNumber\": 3}}"
+    let f = trino_fault(b, skim(b)?, "select\n  nope")?
+    assert f.text == "Column 'nope' cannot be resolved"
+    assert f.code == "COLUMN_NOT_FOUND"
+    assert f.at == 10
+    assert trino_fault(b, skim(b)?, "")?.at == 0
+}
+
+test "places count letters, not bytes" {
+    assert place_in("é雪 x", 1, 4) == 7
+    assert place_in("a", 9, 9) == 1
+}
+
+test "the next page is asked of the server we know" {
+    assert path_of("https://trino.internal:8443/v1/statement/x/1?a=b") == "/v1/statement/x/1?a=b"
+    assert path_of("/v1") == "/v1"
+}

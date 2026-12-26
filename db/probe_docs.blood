@@ -162,3 +162,45 @@ priv fn probe_redis(mut d: Db) needs { Line, std.sys.Stdio } fails { Fault } {
     let _ = d.run("DEL snom:s snom:h snom:l snom:z snom:m snom:x snom:new snom:t2", none, 0)?
     say("  ok cleaned up; databases: ${std.text.join(d.databases()?, ", ")}")
 }
+
+/// For engines whose rows can be read here, but not changed in the grid.
+priv fn probe_read(mut d: Db, e: Engine) needs { Line, std.sys.Stdio } fails { Fault } {
+    let none: Vec<Option<str>> = []
+    try { let _ = d.run("DROP TABLE snom_probe", none, 0)? } catch { f => if f.gone { fail f } }
+    let _ = d.run("CREATE TABLE snom_probe (id bigint, words varchar, price decimal(30, 10), seen timestamp(6), raw varbinary)", none, 0)?
+    let odd = "it's \"né\" 雪\\ $$1 ? \n--;"
+    let put = d.run("INSERT INTO snom_probe VALUES (9007199254740993, ${e.literal(odd)}, DECIMAL '12345678.0123456789', TIMESTAMP '2026-02-03 04:05:06.789', x'00ff'), (2, 'two', NULL, NULL, NULL), (3, '', DECIMAL '-1', NULL, NULL)", none, 0)?
+    expect(put.changed == .Some(3), "three rows added")?
+    let seen: Option<Thing> = .None
+    for x in d.things()? { if x.name == "snom_probe" { seen = .Some(x.clone()) } }
+    let .Some(thing) = seen else { fail Fault.of("the new table is not in the list") }
+    let shape = d.shape(thing)?
+    say("  ok shape: ${shape.fields.len()} columns\n${shape.ddl}")
+    let page = d.page(Ask { thing: thing.clone(), sorts: [By { col: "id", down: true }], limit: 2 }, shape)?
+    grid(page)
+    expect(page.rows.count() == 2 && page.rows.more && page.rows.cell(0, 0) == "9007199254740993" && page.rows.cell(0, 1) == odd, "a page of two, whole")?
+    expect(page.rows.cell(0, 2) == "12345678.0123456789" && page.rows.cell(0, 4) == "0x00ff", "decimals and bytes survive")?
+    let next = d.page(Ask { thing: thing.clone(), sorts: [By { col: "id", down: true }], limit: 2, offset: 2 }, shape)?
+    expect(next.rows.count() == 1 && !next.rows.more && next.rows.is_null(0, 2), "the second page ends, with a NULL")?
+    let tries: Vec<(Filter, u64)> = [
+        (Filter { col: "words", op: .Has, text: "NÉ" }, 1), (Filter { col: "words", op: .Has, text: "\\ $$1" }, 1), (Filter { col: "words", op: .HasNot, text: "t" }, 1), (Filter { col: "words", op: .Has, text: "%" }, 0)
+        (Filter { col: "id", op: .In, text: "2, 3" }, 2), (Filter { col: "id", op: .Is, text: "9007199254740993" }, 1), (Filter { col: "price", op: .More, text: "-2" }, 2), (Filter { col: "price", op: .Null }, 1)
+        (Filter { col: "seen", op: .Less, text: "2026-03-01" }, 1), (Filter { col: "raw", op: .Is, text: "0x00ff" }, 1), (Filter { col: "id", op: .Starts, text: "9" }, 1)
+    ]
+    for one in tries {
+        let ask = Ask { thing: thing.clone(), filters: [Filter { col: one.0.col.clone(), op: one.0.op, text: one.0.text.clone() }] }
+        let n = d.page(ask, shape)?.rows.count()
+        let m = d.count(ask, shape)?
+        expect(n == one.1 && m == n, "${one.0.col} ${one.0.op.word()} ${one.0.text}: ${n}")?
+    }
+    let wrong = try { let _ = d.run("SELECT\n  nothing_here FROM snom_probe", none, 10)?; Fault.of("") } catch { f => f }
+    say("    ${wrong.text} [${wrong.code}] at ${wrong.at}")
+    expect(wrong.at == 10 && !wrong.gone, "a mistake is explained, with its place")?
+    let from = std.sys.Clock.now()
+    let ended = provide { Stop.After(from + 700_000_000) } { try { let _ = d.run("SELECT count(*) FROM tpch.sf1000.lineitem a, tpch.sf1000.orders b WHERE a.comment < b.comment", none, 10)?; "finished" } catch { f => f.text } }
+    say("    ${ended} after ${(std.sys.Clock.now() - from) / 1_000_000} ms")
+    expect(ended == "Stopped", "a slow query stops")?
+    expect(d.count(Ask { thing: thing.clone() }, shape)? == 3, "and the connection still works")?
+    let _ = d.run("DROP TABLE snom_probe", none, 0)?
+    say("  ok cleaned up")
+}
