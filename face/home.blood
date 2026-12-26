@@ -155,6 +155,8 @@ pub fn draw_form(mut v: ui.View<Msg>, a: App, f: Form) {
                     }
                 }
             }
+            let untried = p.engine.untried()
+            if untried.len() > 0 && !(a.menu is .Engine) { labelled(mut v, l, "untried", "") { mut v => words_fill(mut v, "text", untried, 12.0, ui.FACE_REGULAR, l.dim) } }
             if a.menu is .Engine { engine_grid(mut v, l, 3, |e| -> Msg { .FormEngine(e) }); return }
             labelled(mut v, l, "name", "Name") { mut v => input(mut v, l, "text", p.label(), p.name, |move s| -> Msg { .Fill(.Name, s) }) }
             if t.file {
