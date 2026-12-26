@@ -1,8 +1,6 @@
-# Plan
+# Design
 
-A database app for the Mac, written in Blood: window, controls and wire protocols. Small, quick, and usable without a mouse.
-
-## What the first spikes showed
+## Why it is built this way
 
 | Question | Answer |
 | --- | --- |
@@ -19,14 +17,28 @@ A database app for the Mac, written in Blood: window, controls and wire protocol
 - `db/` is one file for each protocol, behind `Db`: `open`, `run`, `things`, `shape`, `page`, `count`, `apply`. `Traits` says what an engine can do, and the window only offers that.
 - `work/` runs each connection on its own thread and talks to the window through channels.
 - `face/` is the window.
-- `mac/` is the thin part of macOS that Blood has no door for.
+- `mac/` is the thin part of macOS that Blood has no door for. Linux or Windows would need their own copy of it. Neither has been built yet.
 
 Each connection has two lanes, so a slow query never blocks browsing.
 
-## Order
+## Trying things
 
-1. PostgreSQL and SQLite, then the window, then the other engines in the order of the brief.
-2. An engine counts as done when `snom-sql --probe URL` passes on a real server. What could not be tried on a real server is marked so.
+- `--probe URL` runs one driver through everything it claims. An engine counts as done when that passes on a real server. What was not tried on one is marked in the connection form and in [databases.md](databases.md).
+- `scripts/play STEPS SHOTS [URL or file]` plays keys and clicks off screen and saves pictures. It uses a settings folder of its own and never touches the Keychain.
+- `scripts/e2e` does that for the things that must not go wrong, then looks at the data.
+
+## Speed
+
+A release build on an Apple M6, December 2026:
+
+| | |
+| --- | --- |
+| Launch to a window with a database open | about 0.1 s |
+| Memory with a table open | about 110 MB |
+| Idle | about 0.1 % of one core |
+| Scrolling a result of 1,000,000 rows | 1.6 ms a picture, 3.7 ms at the 99th percentile |
+| Memory with those rows held | 320 MB |
+| The app on disk | 7.4 MB |
 
 ## Safety
 
@@ -34,3 +46,5 @@ Each connection has two lanes, so a slow query never blocks browsing.
 - Changes in the grid wait until they are reviewed, then run in one transaction. Each must touch exactly one row.
 - `DROP`, `TRUNCATE`, and `DELETE` or `UPDATE` without `WHERE` ask first. In production, every write does.
 - Tables open one page at a time.
+- Passwords for SSH go to `ssh` through this same program, which reads them from the Keychain. A host key that is not known is never accepted for you.
+- Quitting with unsaved rows asks first.
