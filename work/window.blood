@@ -225,6 +225,14 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
                     "key" => { let (k, m) = key_of(s.with); scene.input(mut a, .Key { key: k, mods: m }) }
                     "type" => scene.input(mut a, .Commit { text: s.with.clone() })
                     "click" => { let (x, y) = point_of(s.with); scene.input(mut a, .Move { x, y }); scene.input(mut a, .Down { x, y }); scene.input(mut a, .Up { x, y }) }
+                    "right" => {
+                        let (x, y) = point_of(s.with)
+                        let e = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 1u32 << ui.engine.BUTTON_SHIFT, a: (x * 16.0).to_i32(), b: (y * 16.0).to_i32(), t_ns: std.sys.Clock.now() }
+                        scene.input(mut a, .Move { x, y })
+                        let _ = sh.route_event(e, mut scene, mut a)
+                        e.kind = ui.engine.EV_UP
+                        let _ = sh.route_event(e, mut scene, mut a)
+                    }
                     "move" => { let (x, y) = point_of(s.with); scene.input(mut a, .Move { x, y }) }
                     "drag" => if cut_at(s.with, " ") is .Some((p, q)) { let (x, y) = point_of(p); let (x2, y2) = point_of(q); scene.input(mut a, .Down { x, y }); scene.input(mut a, .Move { x: x2, y: y2 }); scene.input(mut a, .Up { x: x2, y: y2 }) }
                     "wheel" => { let (x, y) = point_of(s.with); scene.input(mut a, .Wheel { x: a.w * 0.6, y: a.h * 0.7, dy: y, dx: x, precise: true }) }
