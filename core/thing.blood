@@ -1,0 +1,132 @@
+/// The things a database holds, and what each one is made of.
+namespace snom
+
+@derive(Copy, Eq, Show)
+pub enum Sort { Table, View, Stored, Collection, Key, Foreign }
+
+/// One table, view, collection or key.
+@derive(Eq, Show)
+pub struct Thing {
+    schema: str = ""
+    name: str
+    sort: Sort = .Table
+    /// Roughly how many rows, when the database knows without counting.
+    about: Option<u64> = .None
+}
+
+pub fn Sort.word(s: Sort) -> str {
+    match s { .Table => "table", .View => "view", .Stored => "materialized view", .Collection => "collection", .Key => "key", .Foreign => "foreign table" }
+}
+
+/// One column of a table, as the database describes it.
+@derive(Eq, Show)
+pub struct Field {
+    name: str
+    type_name: str = ""
+    kind: u8 = TEXT
+    nullable: bool = true
+    /// Its place in the primary key, from 1. 0 when it is not part of it.
+    key: u64 = 0
+    default: str = ""
+    /// The database fills it in.
+    auto: bool = false
+    note: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Index { name: str, cols: Vec<str>, unique: bool = false, primary: bool = false, how: str = "" }
+
+/// A foreign key: `cols` here point at `to_cols` there.
+@derive(Eq, Show)
+pub struct Bond { name: str = "", cols: Vec<str>, schema: str = "", table: str, to_cols: Vec<str> }
+
+/// Everything about one table.
+@derive(Eq, Show)
+pub struct Shape {
+    thing: Thing
+    fields: Vec<Field> = []
+    indexes: Vec<Index> = []
+    /// Where this table points.
+    bonds: Vec<Bond> = []
+    /// What points at this table. `table` is the other one, `cols` are here.
+    inbound: Vec<Bond> = []
+    /// The statement that makes it, when the database can say.
+    ddl: str = ""
+    note: str = ""
+}
+
+/// The columns that name one row: the primary key, or else a unique index without NULLs.
+pub fn Shape.keys(s: Shape) -> Vec<str> {
+    let out: Vec<str> = []
+    let n: u64 = 1
+    while n <= s.fields.len() {
+        let found = false
+        for f in s.fields { if f.key == n { out.push(f.name.clone()); found = true } }
+        if !found { break }
+        n += 1
+    }
+    if !out.is_empty() { return out }
+    for i in s.indexes {
+        if !i.unique || i.cols.is_empty() { continue }
+        let solid = true
+        for c in i.cols { if s.field(c) is .Some(f) { if f.nullable { solid = false } } else { solid = false } }
+        if solid { return i.cols.clone() }
+    }
+    out
+}
+
+pub fn Shape.field(s: Shape, name: str) -> Option<Field> {
+    for f in s.fields { if f.name == name { return .Some(f.clone()) } }
+    .None
+}
+
+/// The foreign key that starts at one column.
+pub fn Shape.bond_at(s: Shape, col: str) -> Option<Bond> {
+    for b in s.bonds { if b.cols.len() == 1 && b.cols[0] == col { return .Some(b.clone()) } }
+    for b in s.bonds { if b.cols.contains(col.clone()) { return .Some(b.clone()) } }
+    .None
+}
+
+/// What a column of this type usually holds.
+pub fn kind_of_type(name: str) -> u8 {
+    let t = std.text.ascii_lower_str(name).clone()
+    for w in ["nullable(", "lowcardinality("] { if t.starts_with(w) { return kind_of_type(t[w.len()..].clone()) } }
+    if t.ends_with("[]") || t.starts_with("array") || t.starts_with("map") || t.starts_with("struct") || t.starts_with("tuple") || t.starts_with("json") || t.starts_with("super") || t == "variant" || t == "object" { return JSON }
+    if t.starts_with("bool") || t == "bit" || t == "tinyint(1)" { return BOOL }
+    if t.starts_with("interval") { return TEXT }
+    for w in ["int", "uint", "bigint", "smallint", "tinyint", "mediumint", "serial", "bigserial", "smallserial", "numeric", "number", "decimal", "dec", "float", "double", "real", "money", "smallmoney", "oid", "hugeint", "ubigint", "uinteger", "usmallint", "utinyint", "uhugeint", "varint", "counter", "year", "binary_float", "binary_double"] {
+        if t.starts_with(w) && (t.len() == w.len() || !(t.byte(w.len()) >= 'a' && t.byte(w.len()) <= 'z') || w == "int" && t.starts_with("integer") || w == "decimal") { return NUMBER }
+    }
+    if t.starts_with("date") || t.starts_with("time") || t.starts_with("smalldatetime") { return TIME }
+    if t.starts_with("bytea") || t.contains("blob") || t.starts_with("binary") || t.starts_with("varbinary") || t.starts_with("bytes") || t == "image" || t == "rowversion" || t == "raw" { return BYTES }
+    TEXT
+}
+
+@derive(Copy, Eq, Show)
+pub enum Op { Is, Not, Less, LessIs, More, MoreIs, Has, HasNot, Starts, Ends, Null, NotNull, In }
+
+pub fn ops() -> Vec<Op> { [.Is, .Not, .Has, .HasNot, .Starts, .Ends, .Less, .LessIs, .More, .MoreIs, .In, .Null, .NotNull] }
+
+pub fn Op.word(o: Op) -> str {
+    match o { .Is => "is", .Not => "is not", .Less => "<", .LessIs => "≤", .More => ">", .MoreIs => "≥", .Has => "contains", .HasNot => "doesn't contain", .Starts => "starts with", .Ends => "ends with", .Null => "is null", .NotNull => "is not null", .In => "is one of" }
+}
+
+pub fn Op.wants_text(o: Op) -> bool { !(o is .Null | .NotNull) }
+
+@derive(Eq, Show)
+pub struct Filter { col: str, op: Op, text: str = "" }
+
+@derive(Eq, Show)
+pub struct By { col: str, down: bool = false }
+
+/// One page of one table: which rows, in what order, from where.
+@derive(Eq, Show)
+pub struct Ask {
+    thing: Thing
+    filters: Vec<Filter> = []
+    /// A condition the person wrote, in the database's own language.
+    where: str = ""
+    sorts: Vec<By> = []
+    limit: u64 = 1000
+    offset: u64 = 0
+}

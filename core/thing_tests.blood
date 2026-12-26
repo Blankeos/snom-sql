@@ -1,0 +1,38 @@
+namespace snom
+
+test "types are sorted into kinds" {
+    assert kind_of_type("int4") == NUMBER
+    assert kind_of_type("integer") == NUMBER
+    assert kind_of_type("interval") == TEXT
+    assert kind_of_type("Nullable(UInt64)") == NUMBER
+    assert kind_of_type("numeric(10,2)") == NUMBER
+    assert kind_of_type("timestamp with time zone") == TIME
+    assert kind_of_type("LowCardinality(String)") == TEXT
+    assert kind_of_type("DateTime64(3)") == TIME
+    assert kind_of_type("text[]") == JSON
+    assert kind_of_type("varbinary(16)") == BYTES
+    assert kind_of_type("tinyint(1)") == BOOL
+    assert kind_of_type("point") == TEXT
+}
+
+test "a page asks for one row more and keeps values out of the text" {
+    let fields: Vec<Field> = [Field { name: "id", type_name: "int8" }, Field { name: "na\"me", type_name: "text" }]
+    let a = Ask { thing: Thing { schema: "public", name: "people" }, filters: [Filter { col: "id", op: .More, text: "5; DROP" }, Filter { col: "na\"me", op: .Has, text: "50%" }], sorts: [By { col: "na\"me", down: true }], limit: 100, offset: 200 }
+    let o = a.order(.Postgres, fields, ["id"])
+    assert o.sql == "SELECT * FROM \"public\".\"people\" WHERE \"id\" > $$1::int8 AND \"na\"\"me\"::text ILIKE $$2 ESCAPE '!' ORDER BY \"na\"\"me\" DESC, \"id\" LIMIT 101 OFFSET 200"
+    assert o.args == [.Some("5; DROP"), .Some("%50!%%")]
+}
+
+test "SQL Server pages with TOP, then with OFFSET" {
+    let a = Ask { thing: Thing { schema: "dbo", name: "t" }, limit: 10 }
+    assert a.order(.SqlServer, [], []).sql == "SELECT TOP (11) * FROM [dbo].[t]"
+    a.offset = 10
+    assert a.order(.SqlServer, [], []).sql == "SELECT * FROM [dbo].[t] ORDER BY (SELECT NULL) OFFSET 10 ROWS FETCH NEXT 11 ROWS ONLY"
+}
+
+test "a unique index stands in for a missing primary key only when it has no NULLs" {
+    let s = Shape { thing: Thing { name: "t" }, fields: [Field { name: "a", nullable: true }, Field { name: "b", nullable: false }], indexes: [Index { name: "x", cols: ["a"], unique: true }] }
+    assert s.keys().is_empty()
+    s.indexes.push(Index { name: "y", cols: ["b"], unique: true })
+    assert s.keys() == ["b"]
+}

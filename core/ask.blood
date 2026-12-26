@@ -1,0 +1,133 @@
+/// Turns "this page of this table" into a statement each SQL engine understands.
+namespace snom
+
+/// A LIKE pattern with the person's own `%` and `_` taken literally.
+priv fn like_text(text: str) -> str { text.replace("!", "!!").replace("%", "!%").replace("_", "!_") }
+
+priv fn as_text(e: Engine, name: str) -> str {
+    match e.traits().speech {
+        .Pg | .Duck => "${name}::text"
+        .MySql => "CAST(${name} AS CHAR)"
+        .Click => "toString(${name})"
+        .Tds => "CAST(${name} AS nvarchar(max))"
+        .Oracle => "TO_CHAR(${name})"
+        .Fire => "CAST(${name} AS VARCHAR(8000))"
+        .Big => "CAST(${name} AS STRING)"
+        .Trino | .Snow => "CAST(${name} AS VARCHAR)"
+        _ => "CAST(${name} AS TEXT)"
+    }
+}
+
+priv fn like(e: Engine, name: str, slot: str, not: bool) -> str {
+    let n = if not { "NOT " } else { "" }
+    let speech = e.traits().speech
+    // ClickHouse has no ESCAPE. Its backslash is the escape already.
+    if speech is .Click { return "${as_text(e, name)} ${n}ILIKE ${slot}" }
+    if speech is .Big { return "LOWER(${as_text(e, name)}) ${n}LIKE LOWER(${slot})" }
+    if speech is .Pg | .Duck | .Snow { return "${as_text(e, name)} ${n}ILIKE ${slot} ESCAPE '!'" }
+    if speech is .Oracle | .Fire | .Trino { return "LOWER(${as_text(e, name)}) ${n}LIKE LOWER(${slot}) ESCAPE '!'" }
+    "${as_text(e, name)} ${n}LIKE ${slot} ESCAPE '!'"
+}
+
+priv fn like_arg(e: Engine, before: str, text: str, after: str) -> str {
+    if e.traits().speech is .Click | .Big { return "${before}${text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")}${after}" }
+    "${before}${like_text(text)}${after}"
+}
+
+/// The slot for a value that is compared with a column of `ty`.
+priv fn typed_slot(e: Engine, ty: str, n: u64) -> str {
+    let slot = e.slot(n)
+    if ty.len() == 0 { return slot }
+    match e.traits().speech {
+        .Pg | .Duck => "${slot}::${ty}"
+        .Trino | .Snow | .Big => "CAST(${slot} AS ${ty})"
+        _ => slot
+    }
+}
+
+priv fn type_in(fields: Vec<Field>, name: str) -> str {
+    for f in fields { if f.name == name { return f.type_name.clone() } }
+    ""
+}
+
+/// The condition for a set of filters. Values go into `args`.
+pub fn condition(e: Engine, filters: Vec<Filter>, fields: Vec<Field>, extra: str, mut args: Vec<Option<str>>) -> str {
+    let parts: Vec<str> = []
+    for f in filters {
+        let name = e.ident(f.col)
+        let ty = type_in(fields, f.col)
+        let math = match f.op { .Is => "=", .Not => "<>", .Less => "<", .LessIs => "<=", .More => ">", .MoreIs => ">=", _ => "" }
+        if math.len() > 0 {
+            args.push(.Some(f.text.clone()))
+            parts.push("${name} ${math} ${typed_slot(e, ty, args.len())}")
+            continue
+        }
+        match f.op {
+            .Null => parts.push("${name} IS NULL")
+            .NotNull => parts.push("${name} IS NOT NULL")
+            .Has | .HasNot => {
+                args.push(.Some(like_arg(e, "%", f.text, "%")))
+                parts.push(like(e, name, e.slot(args.len()), f.op is .HasNot))
+            }
+            .Starts => { args.push(.Some(like_arg(e, "", f.text, "%"))); parts.push(like(e, name, e.slot(args.len()), false)) }
+            .Ends => { args.push(.Some(like_arg(e, "%", f.text, ""))); parts.push(like(e, name, e.slot(args.len()), false)) }
+            .In => {
+                let slots: Vec<str> = []
+                for one in f.text.split(",") {
+                    let v = one.trim()
+                    if v.len() == 0 { continue }
+                    args.push(.Some(v.clone()))
+                    slots.push(typed_slot(e, ty, args.len()))
+                }
+                if slots.is_empty() { parts.push("1 = 0") } else { parts.push("${name} IN (${std.text.join(slots, ", ")})") }
+            }
+            _ => {}
+        }
+    }
+    if extra.trim().len() > 0 { parts.push("(${extra.trim()})") }
+    std.text.join(parts, " AND ")
+}
+
+/// The statement for one page. One row more than asked is fetched, to know whether there is a next page.
+pub fn Ask.order(a: Ask, e: Engine, fields: Vec<Field>, keys: Vec<str>) -> Order {
+    let args: Vec<Option<str>> = []
+    let where = condition(e, a.filters, fields, a.where, mut args)
+    let path = e.path(a.thing.schema, a.thing.name)
+    let sorts: Vec<str> = []
+    for s in a.sorts { sorts.push(if s.down { "${e.ident(s.col)} DESC" } else { e.ident(s.col) }) }
+    // Pages only line up when the order is complete.
+    if !a.sorts.is_empty() || a.offset > 0 { for k in keys { if !(a.sorts.any { s => s.col == k }) { sorts.push(e.ident(k)) } } }
+    let take = a.limit + 1
+    let speech = e.traits().speech
+    let top = ""
+    let tail = ""
+    match speech {
+        .Tds => {
+            if a.offset == 0 { top = "TOP (${take}) " } else {
+                if sorts.is_empty() { sorts.push("(SELECT NULL)") }
+                tail = " OFFSET ${a.offset} ROWS FETCH NEXT ${take} ROWS ONLY"
+            }
+        }
+        .Oracle | .Fire => tail = " OFFSET ${a.offset} ROWS FETCH NEXT ${take} ROWS ONLY"
+        .Trino => tail = " OFFSET ${a.offset} LIMIT ${take}"
+        // CQL has no OFFSET; the driver pages instead.
+        .Cql => tail = " LIMIT ${a.offset + take}"
+        .Surreal => tail = " LIMIT ${take} START ${a.offset}"
+        _ => tail = if a.offset > 0 { " LIMIT ${take} OFFSET ${a.offset}" } else { " LIMIT ${take}" }
+    }
+    let sql = "SELECT ${top}* FROM ${path}"
+    if where.len() > 0 { sql = "${sql} WHERE ${where}" }
+    if !sorts.is_empty() { sql = "${sql} ORDER BY ${std.text.join(sorts, ", ")}" }
+    if speech is .Cql && where.len() > 0 { tail = "${tail} ALLOW FILTERING" }
+    Order { sql: "${sql}${tail}", args }
+}
+
+/// The statement that counts the rows a page is part of.
+pub fn Ask.count_order(a: Ask, e: Engine, fields: Vec<Field>) -> Order {
+    let args: Vec<Option<str>> = []
+    let where = condition(e, a.filters, fields, a.where, mut args)
+    let sql = "SELECT count(*) FROM ${e.path(a.thing.schema, a.thing.name)}"
+    if e.traits().speech is .Tds { sql = sql.replace("count(*)", "count_big(*)") }
+    if where.len() > 0 { sql = "${sql} WHERE ${where}" }
+    Order { sql, args }
+}
