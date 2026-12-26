@@ -1,0 +1,19 @@
+namespace snom
+
+test "a statement for libSQL is JSON with its values apart" {
+    assert hrana_body("", "SELECT ?, ?", [.Some("a\"b"), .None]) == "{\"baton\":null,\"batch\":{\"steps\":[{\"stmt\":{\"sql\":\"SELECT ?, ?\",\"want_rows\":true,\"args\":[{\"type\":\"text\",\"value\":\"a\\\"b\"},{\"type\":\"null\"}]}}]}}"
+}
+
+test "libSQL's errors say where" {
+    let f = hrana_fault("SQL input error: no such column: nope (at offset 7)", "SQL_INPUT_ERROR")
+    assert f.text == "no such column: nope" && f.at == 8 && f.code == ""
+    assert hrana_fault("SQLite error: UNIQUE constraint failed: t.a", "SQLITE_CONSTRAINT").text == "UNIQUE constraint failed: t.a"
+}
+
+test "a refusal's message is found" {
+    assert web_fault(500, "{\"error\":{\"message\":\"no\"}}", "").text == "no"
+    assert web_fault(502, "<html>", "").text == "The server answered with status 502"
+    assert web_fault(401, "", "").gone
+}
+
+test "base64 may come without its filling" { assert base64_bytes("AP8") == [0u8, 255] }

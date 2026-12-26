@@ -1,0 +1,158 @@
+/// libSQL and Turso, over Hrana 3: SQLite's language, sent as JSON. Rows arrive one line at a time.
+namespace snom
+
+pub struct HranaDb {
+    priv web: Web
+    priv token: str
+    /// Names the server's side of an open transaction. Empty outside of one.
+    priv baton: str = ""
+}
+
+pub fn HranaDb.open(p: Profile, token: str) -> HranaDb needs { Line } fails { Fault } {
+    let web = Web.open(p.host, if p.port == 0 { 443 } else { p.port }, p.secure)?
+    let d = HranaDb { web, token: token.clone() }
+    errdefer d.close()
+    let _ = d.run("SELECT 1", [], 1)?
+    d
+}
+
+pub fn HranaDb.close(move d: HranaDb) needs { Line } { d.web.close() }
+
+/// A field of a JSON object as text. Empty when it is missing or something else.
+pub fn json_word(v: std.json.Value, name: str) -> str { if v.get_view(name) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+/// Base64, with or without the signs that fill it up.
+pub fn base64_bytes(text: str) -> Vec<u8> {
+    let t = text.clone()
+    while t.len() % 4 != 0 { t.push("=") }
+    try { std.enc.base64_decode_vec(t, .Standard)? } catch { std.Malformed { .. } => [] }
+}
+
+/// What a statement leaves behind on the connection.
+priv fn hrana_after(first: str, held: bool) -> bool {
+    if first == "begin" || first == "savepoint" { return true }
+    if first == "commit" || first == "end" || first == "rollback" { return false }
+    held
+}
+
+pub fn hrana_body(baton: str, sql: str, args: Vec<Option<str>>) -> str {
+    let s = "{\"baton\":"
+    if baton.len() == 0 { s.push("null") } else { push_json_text(mut s, baton) }
+    s.push(",\"batch\":{\"steps\":[{\"stmt\":{\"sql\":")
+    push_json_text(mut s, sql)
+    s.push(",\"want_rows\":true,\"args\":[")
+    for i in 0..args.len() {
+        if i > 0 { s.push(",") }
+        match args[i] { .None => s.push("{\"type\":\"null\"}"), .Some(t) => { s.push("{\"type\":\"text\",\"value\":"); push_json_text(mut s, t); s.push("}") } }
+    }
+    s.push("]}}]}}")
+    s
+}
+
+pub fn HranaDb.run(mut d: HranaDb, sql: str, args: Vec<Option<str>>, limit: u64) -> Outcome needs { Line } fails { Fault } {
+    let got = Outcome { sql: sql.clone() }
+    let first = first_word(sql)
+    if first.len() == 0 { return got }
+    let fields: Vec<(str, str)> = [("Content-Type", "application/json")]
+    if d.token.len() > 0 { fields.push(("Authorization", "Bearer ${d.token}")) }
+    let held = d.baton.len() > 0
+    let h = try { d.web.ask("POST", "/v3/cursor", fields, hrana_body(d.baton, sql, args))? } catch { f => { d.baton = ""; if f.text == "Stopped" { fail Fault { text: "Stopped" } }; fail f } }
+    if h.status != 200 {
+        d.baton = ""
+        let why = std.text.from_utf8_lossy(d.web.all()?.view_of())
+        fail web_fault(h.status, why, if held { "The open transaction was lost." } else { "" })
+    }
+    d.baton = ""
+    let part = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let wrong: Option<Fault> = .None
+    let full = false
+    while !full {
+        let go_on = try { d.web.more(mut part)? } catch { f => { if f.text == "Stopped" { fail Fault { text: "Stopped" } }; fail f } }
+        let b: [u8] = part.view_of()
+        while true {
+            let end = at
+            while end < b.len() && b[end] != '\n' { end += 1 }
+            if end >= b.len() && (go_on || end == at) { break }
+            if end > at {
+                let v = try { std.json.Value.parse_bytes(b[at..end])? } catch { _ => fail Fault.odd("a line that is not JSON") }
+                if v.get_view("baton") is .Some(x) { if hrana_after(first, held) { d.baton = x.as_str() ?? "" } }
+                match json_word(v, "type") {
+                    "step_begin" => got.rows = Rows.new(hrana_columns(v))
+                    "row" => if limit > 0 && got.rows.count() >= limit { got.rows.more = true; full = true; break } else { hrana_row(v, mut got.rows) }
+                    "step_end" => if got.rows.cols.is_empty() {
+                        got.note = "Done"
+                        if first == "insert" || first == "update" || first == "delete" || first == "replace" || first == "with" { if v.get_view("affected_row_count") is .Some(n) { got.changed = n.as_u64() } }
+                    }
+                    "step_error" | "error" => if v.get_view("error") is .Some(e) { wrong = .Some(hrana_fault(json_word(e, "message"), json_word(e, "code"))) }
+                    _ => {}
+                }
+            }
+            at = std.num.min<u64>(end + 1, b.len())
+        }
+        if !go_on { break }
+        if at > 1_000_000 { let rest = part.view_of()[at..].to_vec(); part.clear(); part.push_bytes(rest); at = 0 }
+    }
+    if full { d.web.abandon() }
+    if wrong is .Some(f) { fail f }
+    got
+}
+
+priv fn hrana_columns(v: std.json.Value) -> Vec<Column> {
+    let cols: Vec<Column> = []
+    if v.get_view("cols") is .Some(list) {
+        for i in 0..list.len() { if list.at_view(i) is .Some(c) { let ty = json_word(c, "decltype"); cols.push(Column { name: json_word(c, "name"), kind: kind_of_type(ty), type_name: ty }) } }
+    }
+    cols
+}
+
+priv fn hrana_row(v: std.json.Value, mut rows: Rows) {
+    let .Some(list) = v.get_view("row") else { return }
+    for i in 0..rows.cols.len() {
+        let own = rows.cols[i].kind
+        if list.at_view(i) is .Some(c) {
+            match json_word(c, "type") {
+                "integer" => rows.put_str(NUMBER, json_word(c, "value"))
+                "float" => { let x: f64 = if c.get_view("value") is .Some(n) { n.as_f64() ?? 0.0 } else { 0.0 }; let t = double_text(x); rows.put_str(NUMBER, if t.contains(".") || t.contains("e") || t.contains("N") || t.contains("I") { t } else { "${t}.0" }) }
+                "text" => rows.put_str(if own == NUMBER || own == BYTES { TEXT } else { own }, json_word(c, "value"))
+                "blob" => rows.put_bytes(base64_bytes(json_word(c, "base64")).view_of())
+                _ => rows.put_null()
+            }
+        } else { rows.put_null() }
+    }
+}
+
+/// `SQL input error: no such column: nope (at offset 7)`
+pub fn hrana_fault(text: str, code: str) -> Fault {
+    let f = Fault { text: text.clone(), code: if code.starts_with("SQL_") || code == "SQLITE_UNKNOWN" { "" } else { code.clone() } }
+    let from: u64 = 0
+    for start in ["SQLite input error: ", "SQL input error: ", "SQLite error: "] { if text.starts_with(start) { from = start.len() } }
+    let end = text.len()
+    let at = try { text.find(" (at offset ")? } catch { NotFound { .. } => text.len() }
+    if at < text.len() && text.ends_with(")") {
+        if whole("${text[at + 12..text.len() - 1]}") is .Some(n) { f.at = n + 1; end = at }
+    }
+    f.text = text[from..end].clone()
+    f
+}
+
+/// What a web server's refusal means.
+pub fn web_fault(status: u64, body: str, hint: str) -> Fault {
+    let said = body.trim().clone()
+    let v: Option<std.json.Value> = try { .Some(std.json.Value.parse(said)?) } catch { _ => .None }
+    if v is .Some(j) {
+        for name in ["message", "error", "description", "detail"] {
+            if json_word(j, name).len() > 0 { said = json_word(j, name); break }
+            if j.get_view(name) is .Some(inner) { if json_word(inner, "message").len() > 0 { said = json_word(inner, "message"); break } }
+        }
+    }
+    if said.len() > 2000 { said = std.text.from_utf8_lossy(bytes_of(said).view_of()[0..2000]) }
+    if said.starts_with("<") { said = "" }
+    let text = match status {
+        401 => if said.len() > 0 { said } else { "The server did not accept the login" }
+        403 => if said.len() > 0 { said } else { "This login may not do that" }
+        404 => if said.len() > 0 { said } else { "Nothing answers at that address" }
+        _ => if said.len() > 0 { said } else { "The server answered with status ${status}" }
+    }
+    Fault { text, hint: hint.clone(), code: "${status}", gone: status == 401 }
+}
