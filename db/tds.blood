@@ -1,0 +1,609 @@
+/// SQL Server's Tabular Data Stream, version 7.4.
+///
+/// Statements without parameters go as a batch; statements with parameters go through `sp_executesql`.
+namespace snom
+
+pub struct TdsDb {
+    priv w: Wire
+    /// The message being read: packets with their heads taken off.
+    priv body: std.bytes.Bytes
+    priv at: u64 = 0
+    /// The last packet of the message is in `body`.
+    priv ended: bool = true
+    /// The open transaction's number, which every request repeats.
+    priv deal: u64 = 0
+    priv size: u64 = 4096
+    database: str = ""
+}
+
+/// How a column's values are written.
+@derive(Copy, Eq, Show)
+pub struct TdsCol { type: u8, size: u64 = 0, scale: u64 = 0, page: u64 = 1252 }
+
+pub fn TdsDb.open(p: Profile, password: str) -> TdsDb needs { Line } fails { Fault } {
+    let d = TdsDb { w: Wire.dial(p.host, p.port, 10000)?, body: std.bytes.Bytes.new() }
+    errdefer d.w.close()
+    d.w.patience_ms = 20000
+    let server = d.greet(p.secure)?
+    // 0 encrypts the login only, 1 and 3 everything, 2 nothing.
+    if p.secure is .On | .Check && server == 2 {
+        fail Fault { text: "The server does not offer an encrypted connection", hint: "Turn SSL off for this connection, or ask whoever runs the server.", gone: true }
+    }
+    if server != 2 { d.w.secure_tds(p.secure is .Check)? }
+    let hello = tds_login(p, password)
+    if server == 0 {
+        // The login goes out encrypted, and its answer already comes in plain text.
+        d.packets(0x10, hello.view_of())?
+        d.w.unsecure()
+    } else { d.packets(0x10, hello.view_of())? }
+    let _ = d.reply("", 0)?
+    d.w.patience_ms = 0
+    d
+}
+
+pub fn TdsDb.close(move d: TdsDb) needs { Line } { d.w.close() }
+
+/// Sends a message in packets.
+priv fn TdsDb.packets(mut d: TdsDb, kind: u8, b: [u8]) needs { Line } fails { Fault } {
+    let at: u64 = 0
+    let number: u64 = 1
+    while true {
+        let n = std.num.min<u64>(b.len() - at, d.size - 8)
+        let last = at + n == b.len()
+        let out: Vec<u8> = [kind, if last { 1 } else { 0 }]
+        put_be(mut out, n + 8, 2)
+        put_be(mut out, 0, 2)
+        out.push((number & 255).to_u8())
+        out.push(0)
+        put_all(mut out, b[at..at + n])
+        d.w.send(out.view_of())?
+        at += n
+        number += 1
+        if last { break }
+    }
+    d.body.clear()
+    d.at = 0
+    d.ended = false
+}
+
+/// Takes in one more packet of the message.
+priv fn TdsDb.more(mut d: TdsDb) needs { Line } fails { Fault } {
+    d.w.need(8)?
+    let h = d.w.peek(8)
+    let n = (h[2].to_u64() << 8) | h[3].to_u64()
+    let last = h[1] & 1 != 0
+    if n < 8 { fail Fault.odd("a packet of ${n} bytes. Is this SQL Server?") }
+    // Nothing is taken before all of it has come, so stopping here leaves the stream in step.
+    d.w.need(n)?
+    if d.at > 262144 {
+        let rest = d.body.view_of()[d.at..].to_vec()
+        d.body.clear()
+        d.body.push_bytes(rest.view_of())
+        d.at = 0
+    }
+    d.body.push_bytes(d.w.peek(n)[8..])
+    d.w.skip(n)
+    d.ended = last
+}
+
+priv fn TdsDb.need(mut d: TdsDb, n: u64) needs { Line } fails { Fault } {
+    while d.body.len() - d.at < n {
+        if d.ended { fail Fault.odd("a message that is too short") }
+        d.more()?
+    }
+}
+
+priv fn TdsDb.le(mut d: TdsDb, n: u64) -> u64 needs { Line } fails { Fault } {
+    d.need(n)?
+    read_le(d.body.view_of(), mut d.at, n)?
+}
+
+priv fn TdsDb.some(mut d: TdsDb, n: u64) -> Vec<u8> needs { Line } fails { Fault } {
+    d.need(n)?
+    read_some(d.body.view_of(), mut d.at, n)?.to_vec()
+}
+
+/// Text with its length in front, counted in letters: one byte of length, or two.
+priv fn TdsDb.words(mut d: TdsDb, size: u64) -> str needs { Line } fails { Fault } {
+    let n = d.le(size)?
+    utf16_text(d.some(n * 2)?.view_of())
+}
+
+/// Asks how the connection will be encrypted.
+priv fn TdsDb.greet(mut d: TdsDb, how: Secure) -> u64 needs { Line } fails { Fault } {
+    let want: u8 = if how is .Off { 0 } else { 1 }
+    let out: Vec<u8> = []
+    let at: u64 = 26
+    for part in [(0u64, 6u64), (1, 1), (2, 1), (3, 4), (4, 1)] {
+        put_be(mut out, part.0, 1)
+        put_be(mut out, at, 2)
+        put_be(mut out, part.1, 2)
+        at += part.1
+    }
+    out.push(255)
+    put_all(mut out, [16u8, 0, 0, 0, 0, 0, want, 0, 0, 0, 0, 0, 0])
+    d.packets(0x12, out.view_of())?
+    while !d.ended { d.more()? }
+    let b = d.body.view_of()
+    let i: u64 = 0
+    while i + 5 <= b.len() && b[i] != 255 {
+        if b[i] == 1 {
+            let from = (b[i + 1].to_u64() << 8) | b[i + 2].to_u64()
+            if from < b.len() { return b[from].to_u64() }
+        }
+        i += 5
+    }
+    2
+}
+
+priv fn tds_login(p: Profile, password: str) -> Vec<u8> {
+    let user = if p.user.len() > 0 { p.user.clone() } else { "sa" }
+    let texts: Vec<str> = ["snom-sql", user, password.clone(), "snom-sql", p.host.clone(), "", "snom-sql", "", p.database.clone()]
+    let head: Vec<u8> = []
+    put_le(mut head, 0x74000004, 4)
+    put_le(mut head, 8000, 4)
+    put_le(mut head, 1, 4)
+    put_le(mut head, 1, 4)
+    put_le(mut head, 0, 4)
+    // The database must exist, language messages are wanted, and NULL and quotes behave as the standard says.
+    put_all(mut head, [0xE0u8, 0x03, 0, 0])
+    put_le(mut head, 0, 4)
+    put_le(mut head, 0x0409, 4)
+    let data: Vec<u8> = []
+    for i in 0..texts.len() {
+        let one: Vec<u8> = []
+        put_utf16(mut one, texts[i])
+        if i == 2 { for k in 0..one.len() { one[k] = ((one[k] << 4) | (one[k] >> 4)) ^ 0xA5 } }
+        put_le(mut head, 94 + data.len(), 2)
+        put_le(mut head, one.len() / 2, 2)
+        put_all(mut data, one.view_of())
+    }
+    for _ in 0..6u64 { head.push(0) }
+    for _ in 0..3u64 { put_le(mut head, 94 + data.len(), 2); put_le(mut head, 0, 2) }
+    put_le(mut head, 0, 4)
+    let out: Vec<u8> = []
+    put_le(mut out, 4 + head.len() + data.len(), 4)
+    put_all(mut out, head.view_of())
+    put_all(mut out, data.view_of())
+    out
+}
+
+/// Runs one batch. `limit` 0 means every row.
+pub fn TdsDb.run(mut d: TdsDb, sql: str, args: Vec<Option<str>>, limit: u64) -> Outcome needs { Line } fails { Fault } {
+    let out: Vec<u8> = []
+    put_le(mut out, 22, 4)
+    put_le(mut out, 18, 4)
+    put_le(mut out, 2, 2)
+    put_le(mut out, d.deal, 8)
+    put_le(mut out, 1, 4)
+    let kind: u8 = 1
+    if args.is_empty() { put_utf16(mut out, sql) } else {
+        kind = 3
+        // sp_executesql, by its number.
+        put_le(mut out, 0xFFFF, 2)
+        put_le(mut out, 10, 2)
+        put_le(mut out, 0, 2)
+        let names: Vec<str> = []
+        for i in 0..args.len() { names.push("@p${i + 1} ${tds_text_type(args[i])}") }
+        put_tds_text(mut out, "", .Some(sql.clone()))
+        put_tds_text(mut out, "", .Some(std.text.join(names, ", ")))
+        for i in 0..args.len() { put_tds_text(mut out, "@p${i + 1}", args[i].clone()) }
+    }
+    try {
+        d.packets(kind, out.view_of())?
+        d.reply(sql, limit)?
+    } catch {
+        f => {
+            if f.text != "Stopped" { fail f }
+            provide { Stop.Never } { d.w.patience_ms = 5000; d.attention()? }
+            d.w.patience_ms = 0
+            fail Fault { text: "Stopped" }
+        }
+    }
+}
+
+/// Short text can use an index; `max` cannot always.
+priv fn tds_text_type(v: Option<str>) -> str { if v is .Some(t) { if t.len() > 4000 { return "nvarchar(max)" } }; "nvarchar(4000)" }
+
+priv fn put_tds_text(mut out: Vec<u8>, name: str, v: Option<str>) {
+    out.push(name.len().to_u8())
+    put_utf16(mut out, name)
+    out.push(0)
+    out.push(0xE7)
+    let long = if v is .Some(t) { t.len() > 4000 } else { false }
+    put_le(mut out, if long { 0xFFFF } else { 8000 }, 2)
+    put_all(mut out, [0x09u8, 0x04, 0xD0, 0x00, 0x34])
+    let raw: Vec<u8> = []
+    if v is .Some(t) { put_utf16(mut raw, t) } else { put_le(mut out, 0xFFFF, 2); return }
+    if long {
+        put_le(mut out, raw.len(), 8)
+        put_le(mut out, raw.len(), 4)
+        put_all(mut out, raw.view_of())
+        put_le(mut out, 0, 4)
+    } else {
+        put_le(mut out, raw.len(), 2)
+        put_all(mut out, raw.view_of())
+    }
+}
+
+/// Asks the server to stop, and reads on until it says it has.
+priv fn TdsDb.attention(mut d: TdsDb) needs { Line } fails { Fault } {
+    let out: Vec<u8> = [6u8, 1, 0, 8, 0, 0, 1, 0]
+    d.w.send(out.view_of())?
+    while true {
+        while !d.ended { d.more()? }
+        // The answer is the last thing in a message: DONE with the attention bit.
+        let b = d.body.view_of()
+        let n = b.len()
+        let heard = n >= 13 && b[n - 13] == 0xFD && b[n - 12] & 0x20 != 0
+        d.body.clear()
+        d.at = 0
+        if heard { return }
+        d.ended = false
+    }
+}
+
+/// Reads everything a request gives back.
+priv fn TdsDb.reply(mut d: TdsDb, sql: str, limit: u64) -> Outcome needs { Line } fails { Fault } {
+    let got = Outcome { sql: sql.clone() }
+    let fault: Option<Fault> = .None
+    let cols: Vec<TdsCol> = []
+    let rows = Rows {}
+    let given: u64 = 0
+    let notes: Vec<str> = []
+    while true {
+        if d.at == d.body.len() && d.ended { break }
+        let token = d.le(1)?.to_u8()
+        match token {
+            0x81 => {
+                tds_keep(mut got, mut rows)
+                cols = []
+                given = 0
+                let n = d.le(2)?
+                if n != 0xFFFF {
+                    let heads: Vec<Column> = []
+                    for _ in 0..n {
+                        let _ = d.le(4)?
+                        let _ = d.le(2)?
+                        let (c, word) = d.type_info()?
+                        if c.type == 0x22 || c.type == 0x23 || c.type == 0x63 { for _ in 0..d.le(1)? { let _ = d.words(2)? } }
+                        let name = d.words(1)?
+                        heads.push(Column { name, kind: kind_of_type(word), type_name: word })
+                        cols.push(c)
+                    }
+                    rows = Rows.new(move heads)
+                }
+            }
+            0xD1 | 0xD2 => {
+                if limit > 0 && given == limit {
+                    rows.more = true
+                    d.attention()?
+                    break
+                }
+                given += 1
+                let nulls: Vec<u8> = if token == 0xD2 { d.some((cols.len() + 7) / 8)? } else { [] }
+                for i in 0..cols.len() {
+                    if token == 0xD2 && nulls[i / 8] & (1u8 << (i % 8).to_u8()) != 0 { rows.put_null() } else { d.value(cols[i], mut rows)? }
+                }
+            }
+            0xAA | 0xAB => {
+                let _ = d.le(2)?
+                let number = d.le(4)?
+                let _ = d.le(1)?
+                let class = d.le(1)?
+                let text = d.words(2)?
+                let _ = d.words(1)?
+                let from = d.words(1)?
+                let line = d.le(4)?
+                if token == 0xAA {
+                    if fault is .None { fault = .Some(Fault { text, code: "${number}", at: if from.len() > 0 { 0 } else { tds_place(sql, text, line) }, gone: class >= 20 || number == 18456 || number == 4060 }) }
+                } else if number != 5701 && number != 5703 && text.len() > 0 { notes.push(text) }
+            }
+            0xE3 => {
+                let n = d.le(2)?
+                let b = d.some(n)?
+                d.changed(b.view_of())?
+            }
+            0xFD | 0xFE | 0xFF => {
+                let status = d.le(2)?
+                let what = d.le(2)?
+                let n = d.le(8)?
+                // 0xC1 is SELECT, whose rows can be counted here.
+                if status & 0x10 != 0 && what != 0xC1 { got.changed = .Some(n) }
+            }
+            0x79 => { let _ = d.le(4)? }
+            0xAC => {
+                let _ = d.le(2)?
+                let _ = d.words(1)?
+                let _ = d.some(7)?
+                let (c, _) = d.type_info()?
+                let drop = Rows.new([Column { name: "" }])
+                d.value(c, mut drop)?
+            }
+            0xA9 | 0xAD | 0xA4 | 0xA5 | 0xED => { let n = d.le(2)?; let _ = d.some(n)? }
+            0xAE => while true {
+                if d.le(1)? == 255 { break }
+                let n = d.le(4)?
+                let _ = d.some(n)?
+            }
+            _ => fail Fault.odd("token ${token}")
+        }
+    }
+    tds_keep(mut got, mut rows)
+    if fault is .Some(f) { fail f }
+    if !got.rows.cols.is_empty() { got.changed = .None }
+    got.note = if notes.is_empty() { if got.rows.cols.is_empty() { "Done" } else { "" } } else { std.text.join(notes, "\n") }
+    got
+}
+
+priv fn tds_keep(mut got: Outcome, mut rows: Rows) {
+    if rows.cols.is_empty() { return }
+    let done = std.mem.replace(mut rows, Rows {})
+    if got.rows.cols.is_empty() { got.rows = done } else { got.rest.push(done) }
+}
+
+/// What the server changed about the connection.
+priv fn TdsDb.changed(mut d: TdsDb, b: [u8]) fails { Fault } {
+    let at: u64 = 0
+    let what = read_le(b, mut at, 1)?
+    let n = if b.len() > 1 { read_le(b, mut at, 1)? } else { 0 }
+    match what {
+        1 => d.database = utf16_text(read_some(b, mut at, n * 2)?)
+        4 => {
+            let size = whole(utf16_text(read_some(b, mut at, n * 2)?)) ?? 4096
+            if size >= 512 && size <= 32767 { d.size = size }
+        }
+        8 | 11 => d.deal = read_le(b, mut at, std.num.min<u64>(n, 8))?
+        9 | 10 | 12 | 17 => d.deal = 0
+        _ => {}
+    }
+}
+
+/// The server names a line, and often a word in quotes. This finds the word on that line.
+priv fn tds_place(sql: str, text: str, line: u64) -> u64 {
+    let from: u64 = 0
+    let n: u64 = 1
+    let b: [u8] = sql
+    while n < line && from < b.len() { if b[from] == '\n' { n += 1 }; from += 1 }
+    if cut_at(text, "'") is .Some((_, rest)) {
+        if cut_at(rest, "'") is .Some((word, _)) {
+            if word.len() > 0 { if cut_at("${sql[from..]}", word) is .Some((before, _)) { return from + before.len() + 1 } }
+        }
+    }
+    if line > 1 && from < b.len() { from + 1 } else { 0 }
+}
+
+/// Reads a type and how to write it out.
+priv fn TdsDb.type_info(mut d: TdsDb) -> (TdsCol, str) needs { Line } fails { Fault } {
+    let type = d.le(1)?.to_u8()
+    let c = TdsCol { type }
+    let word = ""
+    match type {
+        0x1F => word = "null", 0x30 => { c.size = 1; word = "tinyint" }, 0x32 => { c.size = 1; word = "bit" }, 0x34 => { c.size = 2; word = "smallint" }, 0x38 => { c.size = 4; word = "int" }
+        0x7F => { c.size = 8; word = "bigint" }, 0x3B => { c.size = 4; word = "real" }, 0x3E => { c.size = 8; word = "float" }, 0x7A => { c.size = 4; word = "smallmoney" }, 0x3C => { c.size = 8; word = "money" }
+        0x3A => { c.size = 4; word = "smalldatetime" }, 0x3D => { c.size = 8; word = "datetime" }
+        0x24 => { c.size = d.le(1)?; word = "uniqueidentifier" }
+        0x26 => { c.size = d.le(1)?; word = match c.size { 1 => "tinyint", 2 => "smallint", 4 => "int", _ => "bigint" } }
+        0x68 => { c.size = d.le(1)?; word = "bit" }
+        0x6D => { c.size = d.le(1)?; word = if c.size == 4 { "real" } else { "float" } }
+        0x6E => { c.size = d.le(1)?; word = if c.size == 4 { "smallmoney" } else { "money" } }
+        0x6F => { c.size = d.le(1)?; word = if c.size == 4 { "smalldatetime" } else { "datetime" } }
+        0x37 | 0x3F | 0x6A | 0x6C => { c.size = d.le(1)?; let digits = d.le(1)?; c.scale = d.le(1)?; word = "${if type == 0x3F || type == 0x6C { "numeric" } else { "decimal" }}(${digits},${c.scale})" }
+        0x28 => word = "date"
+        0x29 | 0x2A | 0x2B => { c.scale = d.le(1)?; word = match type { 0x29 => "time", 0x2A => "datetime2", _ => "datetimeoffset" }; if c.scale != 7 { word = "${word}(${c.scale})" } }
+        0xA5 | 0xAD => { c.size = d.le(2)?; word = "${if type == 0xA5 { "varbinary" } else { "binary" }}(${if c.size == 0xFFFF { "max" } else { "${c.size}" }})" }
+        0xA7 | 0xAF | 0xE7 | 0xEF => {
+            c.size = d.le(2)?
+            c.page = d.collation()?
+            let wide = type >= 0xE0
+            let name = match type { 0xA7 => "varchar", 0xAF => "char", 0xE7 => "nvarchar", _ => "nchar" }
+            word = "${name}(${if c.size == 0xFFFF { "max" } else { "${if wide { c.size / 2 } else { c.size }}" }})"
+        }
+        0x22 => { c.size = d.le(4)?; word = "image" }
+        0x23 | 0x63 => { c.size = d.le(4)?; c.page = d.collation()?; word = if type == 0x23 { "text" } else { "ntext" } }
+        0x62 => { c.size = d.le(4)?; word = "sql_variant" }
+        0xF1 => {
+            c.size = 0xFFFF
+            word = "xml"
+            if d.le(1)? != 0 { let _ = d.words(1)?; let _ = d.words(1)?; let _ = d.words(2)? }
+        }
+        0xF0 => {
+            let _ = d.le(2)?
+            c.size = 0xFFFF
+            let _ = d.words(1)?
+            let _ = d.words(1)?
+            word = d.words(1)?
+            let _ = d.words(2)?
+        }
+        _ => fail Fault.odd("type ${type}")
+    }
+    (c, word)
+}
+
+/// The alphabet of a collation: a language, or UTF-8.
+priv fn TdsDb.collation(mut d: TdsDb) -> u64 needs { Line } fails { Fault } {
+    let info = d.le(4)?
+    let _ = d.le(1)?
+    if info & 0x4000000 != 0 { 65001 } else { page_of_language(info & 0xFFFFF) }
+}
+
+/// Reads one value into the grid.
+priv fn TdsDb.value(mut d: TdsDb, c: TdsCol, mut rows: Rows) needs { Line } fails { Fault } {
+    match c.type {
+        0x1F => { rows.put_null(); return }
+        0x30 | 0x32 | 0x34 | 0x38 | 0x7F | 0x3B | 0x3E | 0x7A | 0x3C | 0x3A | 0x3D => { let b = d.some(c.size)?; return tds_put(c, b.view_of(), mut rows)? }
+        0xA5 | 0xAD | 0xA7 | 0xAF | 0xE7 | 0xEF | 0xF1 | 0xF0 => {
+            if c.size != 0xFFFF {
+                let n = d.le(2)?
+                if n == 0xFFFF { rows.put_null(); return }
+                let b = d.some(n)?
+                return tds_put(c, b.view_of(), mut rows)?
+            }
+            // Long values come in pieces.
+            if d.le(8)? == 0xFFFFFFFFFFFFFFFF { rows.put_null(); return }
+            let b: Vec<u8> = []
+            while true {
+                let n = d.le(4)?
+                if n == 0 { break }
+                put_all(mut b, d.some(n)?.view_of())
+            }
+            tds_put(c, b.view_of(), mut rows)?
+        }
+        0x22 | 0x23 | 0x63 => {
+            let n = d.le(1)?
+            if n == 0 { rows.put_null(); return }
+            let _ = d.some(n + 8)?
+            let size = d.le(4)?
+            let b = d.some(size)?
+            tds_put(c, b.view_of(), mut rows)?
+        }
+        0x62 => {
+            let n = d.le(4)?
+            if n == 0 { rows.put_null(); return }
+            let b = d.some(n)?
+            tds_variant(b.view_of(), mut rows)?
+        }
+        _ => {
+            let n = d.le(1)?
+            if n == 0 { rows.put_null(); return }
+            let b = d.some(n)?
+            tds_put(c, b.view_of(), mut rows)?
+        }
+    }
+}
+
+/// A `sql_variant` brings its own type along.
+priv fn tds_variant(b: [u8], mut rows: Rows) fails { Fault } {
+    let at: u64 = 0
+    let c = TdsCol { type: read_le(b, mut at, 1)?.to_u8() }
+    let n = read_le(b, mut at, 1)?
+    let extra = read_some(b, mut at, n)?
+    match c.type {
+        0x29 | 0x2A | 0x2B => if n > 0 { c.scale = extra[0].to_u64() }
+        0x6A | 0x6C => if n > 1 { c.scale = extra[1].to_u64() }
+        0xA7 | 0xAF => if n > 4 { let k: u64 = 0; let info = read_le(extra, mut k, 4)?; c.page = if info & 0x4000000 != 0 { 65001 } else { page_of_language(info & 0xFFFFF) } }
+        _ => {}
+    }
+    tds_put(c, b[at..], mut rows)?
+}
+
+/// Days from year 1 to 1970, and from 1900.
+priv const FROM_ONE: i64 = 719162
+priv const FROM_1900: i64 = 25567
+
+/// Writes the bytes of a value, which is not NULL, as text.
+pub fn tds_put(c: TdsCol, b: [u8], mut rows: Rows) fails { Fault } {
+    let at: u64 = 0
+    let n = b.len()
+    match c.type {
+        0x30 | 0x34 | 0x38 | 0x7F | 0x26 => { let v = read_le(b, mut at, n)?; rows.put_str(NUMBER, if n == 1 { "${v}" } else { "${signed(v, n)}" }) }
+        0x32 | 0x68 => rows.put_str(BOOL, if n > 0 && b[0] != 0 { "true" } else { "false" })
+        0x3B | 0x3E | 0x6D => {
+            let v = read_le(b, mut at, n)?
+            rows.put_str(NUMBER, if n == 4 { "${f32.from_bits(v.to_u32())}" } else { "${f64.from_bits(v)}" })
+        }
+        0x37 | 0x3F | 0x6A | 0x6C => {
+            let plus = read_le(b, mut at, 1)? != 0
+            let big: Vec<u8> = []
+            let i = n
+            while i > 1 { i -= 1; big.push(b[i]) }
+            rows.put_str(NUMBER, point_text(limb_text(limbs_of(big.view_of())), c.scale.to_i64(), !plus))
+        }
+        0x3C | 0x7A | 0x6E => {
+            let v = if n == 4 { signed(read_le(b, mut at, 4)?, 4) } else { let high = read_le(b, mut at, 4)?; signed((high << 32) | read_le(b, mut at, 4)?, 8) }
+            let size = if v < 0 { (0 - (v + 1)).to_u64() + 1 } else { v.to_u64() }
+            rows.put_str(NUMBER, point_text("${size}", 4, v < 0))
+        }
+        0x3A | 0x3D | 0x6F => {
+            if n == 4 {
+                let days = read_le(b, mut at, 2)?.to_i64()
+                let minutes = read_le(b, mut at, 2)?
+                rows.put_str(TIME, "${day_text(days - FROM_1900)} ${clock_text(minutes * 60, 0)}")
+            } else {
+                let days = signed(read_le(b, mut at, 4)?, 4)
+                let ticks = read_le(b, mut at, 4)?
+                rows.put_str(TIME, "${day_text(days - FROM_1900)} ${clock_text((ticks * 10 + 1) / 3, 3)}")
+            }
+        }
+        0x28 => rows.put_str(TIME, day_text(read_le(b, mut at, 3)?.to_i64() - FROM_ONE))
+        0x29 => rows.put_str(TIME, clock_text(read_le(b, mut at, n)?, c.scale))
+        0x2A | 0x2B => {
+            let tail: u64 = if c.type == 0x2B { 5 } else { 3 }
+            if n < tail { fail Fault.odd("a short time") }
+            let units = read_le(b, mut at, n - tail)?.to_i64()
+            let days = read_le(b, mut at, 3)?.to_i64() - FROM_ONE
+            if c.type == 0x2A { rows.put_str(TIME, "${day_text(days)} ${clock_text(units.to_u64(), c.scale)}"); return }
+            // Kept in UTC, shown at its own offset.
+            let away = signed(read_le(b, mut at, 2)?, 2)
+            let per: i64 = 1
+            for _ in 0..c.scale { per *= 10 }
+            units += away * 60 * per
+            let day = 86400 * per
+            if units < 0 { units += day; days -= 1 }
+            if units >= day { units -= day; days += 1 }
+            let far = (if away < 0 { 0 - away } else { away }).to_u64()
+            rows.put_str(TIME, "${day_text(days)} ${clock_text(units.to_u64(), c.scale)} ${if away < 0 { "-" } else { "+" }}${two(far / 60)}:${two(far % 60)}")
+        }
+        0x24 => rows.put_str(TEXT, guid_text(b))
+        0xA5 | 0xAD | 0x22 | 0xF0 => rows.put_bytes(b)
+        0xE7 | 0xEF | 0x63 | 0xF1 => {
+            push_utf16(mut rows.text, b)
+            rows.ends.push(rows.text.len())
+            rows.kinds.push(TEXT)
+        }
+        _ => rows.put_str(TEXT, from_code_page(b, c.page))
+    }
+}
+
+/// A GUID as SQL Server writes it: the first three parts are stored backwards.
+pub fn guid_text(b: [u8]) -> str {
+    if b.len() != 16 { return std.enc.hex_str(b) }
+    let out = ""
+    for i in [3u64, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15] {
+        out.push(std.enc.hex_str_in(b[i..i + 1], .Upper))
+        if i == 0 || i == 4 || i == 6 || i == 9 { out.push("-") }
+    }
+    out
+}
+
+pub fn Db.tds_things(mut d: Db) -> Vec<Thing> needs { Line } fails { Fault } {
+    let r = d.run("SELECT s.name, o.name, o.type, (SELECT sum(p.rows) FROM sys.partitions p WHERE p.object_id = o.object_id AND p.index_id IN (0, 1)) FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id WHERE o.type IN ('U', 'V') AND o.is_ms_shipped = 0 ORDER BY s.name, o.name", [], 0)?
+    let out: Vec<Thing> = []
+    for i in 0..r.rows.count() { out.push(Thing { schema: r.rows.cell(i, 0), name: r.rows.cell(i, 1), sort: if r.rows.cell(i, 2).trim() == "V" { .View } else { .Table }, about: whole(r.rows.cell(i, 3)) }) }
+    out
+}
+
+pub fn Db.tds_shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault } {
+    let s = Shape { thing: t.clone() }
+    let e = d.engine
+    let me = "object_id(${e.literal(e.path(t.schema, t.name))})"
+    let r = d.run("SELECT c.name, ty.name, c.max_length, c.precision, c.scale, c.is_nullable, c.is_identity, c.is_computed, dc.definition, cc.definition, CAST(x.value AS nvarchar(max)), ic.key_ordinal, ty.is_user_defined FROM sys.columns c JOIN sys.types ty ON ty.user_type_id = c.user_type_id LEFT JOIN sys.default_constraints dc ON dc.object_id = c.default_object_id LEFT JOIN sys.computed_columns cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id LEFT JOIN sys.extended_properties x ON x.major_id = c.object_id AND x.minor_id = c.column_id AND x.class = 1 AND x.name = 'MS_Description' LEFT JOIN sys.indexes i ON i.object_id = c.object_id AND i.is_primary_key = 1 LEFT JOIN sys.index_columns ic ON ic.object_id = c.object_id AND ic.index_id = i.index_id AND ic.column_id = c.column_id WHERE c.object_id = ${me} ORDER BY c.column_id", [], 0)?
+    for i in 0..r.rows.count() {
+        let ty = r.rows.cell(i, 1)
+        let size = r.rows.cell(i, 2)
+        if r.rows.cell(i, 12) != "true" {
+            match ty {
+                "varchar" | "char" | "varbinary" | "binary" => ty = "${ty}(${if size == "-1" { "max" } else { size }})"
+                "nvarchar" | "nchar" => ty = "${ty}(${if size == "-1" { "max" } else { "${(whole(size) ?? 0) / 2}" }})"
+                "decimal" | "numeric" => ty = "${ty}(${r.rows.cell(i, 3)},${r.rows.cell(i, 4)})"
+                "time" | "datetime2" | "datetimeoffset" => if r.rows.cell(i, 4) != "7" { ty = "${ty}(${r.rows.cell(i, 4)})" }
+                _ => {}
+            }
+        }
+        let made = r.rows.cell(i, 9)
+        s.fields.push(Field {
+            name: r.rows.cell(i, 0), kind: kind_of_type(ty), type_name: ty, nullable: r.rows.cell(i, 5) == "true",
+            auto: r.rows.cell(i, 6) == "true" || made.len() > 0 || r.rows.cell(i, 1) == "timestamp" || r.rows.cell(i, 1) == "rowversion",
+            default: r.rows.cell(i, 8), note: if made.len() > 0 { "computed ${made}" } else { r.rows.cell(i, 10) }, key: whole(r.rows.cell(i, 11)) ?? 0,
+        })
+    }
+    if t.sort is .View { s.ddl = d.word("SELECT object_definition(${me})")? }
+    let ix = d.run("SELECT i.name, c.name, i.is_unique, i.is_primary_key, lower(i.type_desc) FROM sys.indexes i JOIN sys.index_columns k ON k.object_id = i.object_id AND k.index_id = i.index_id JOIN sys.columns c ON c.object_id = k.object_id AND c.column_id = k.column_id WHERE i.object_id = ${me} AND i.name IS NOT NULL AND k.is_included_column = 0 ORDER BY i.is_primary_key DESC, i.name, k.key_ordinal", [], 0)?
+    for i in 0..ix.rows.count() { add_to_index(mut s.indexes, ix.rows.cell(i, 0), ix.rows.cell(i, 1), ix.rows.cell(i, 2) == "true", ix.rows.cell(i, 3) == "true", ix.rows.cell(i, 4)) }
+    let keys = "SELECT object_name(k.constraint_object_id), here.name, object_schema_name(there.object_id), object_name(there.object_id), there.name FROM sys.foreign_key_columns k"
+    let out = d.run("${keys} JOIN sys.columns here ON here.object_id = k.parent_object_id AND here.column_id = k.parent_column_id JOIN sys.columns there ON there.object_id = k.referenced_object_id AND there.column_id = k.referenced_column_id WHERE k.parent_object_id = ${me} ORDER BY 1, k.constraint_column_id", [], 0)?
+    for i in 0..out.rows.count() { add_to_bond(mut s.bonds, out.rows.cell(i, 0), out.rows.cell(i, 1), out.rows.cell(i, 2), out.rows.cell(i, 3), out.rows.cell(i, 4)) }
+    let back = d.run("${keys} JOIN sys.columns here ON here.object_id = k.referenced_object_id AND here.column_id = k.referenced_column_id JOIN sys.columns there ON there.object_id = k.parent_object_id AND there.column_id = k.parent_column_id WHERE k.referenced_object_id = ${me} ORDER BY 3, 4, 1, k.constraint_column_id", [], 0)?
+    for i in 0..back.rows.count() { add_to_bond(mut s.inbound, back.rows.cell(i, 0), back.rows.cell(i, 1), back.rows.cell(i, 2), back.rows.cell(i, 3), back.rows.cell(i, 4)) }
+    s
+}

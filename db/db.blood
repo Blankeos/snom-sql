@@ -8,6 +8,7 @@ pub struct Db {
     greeting: str = ""
     priv pg: Vec<PgDb> = []
     priv my: Vec<MyDb> = []
+    priv tds: Vec<TdsDb> = []
     priv lite: Vec<SqliteDb> = []
 }
 
@@ -17,6 +18,7 @@ pub fn Db.open(p: Profile, password: str) -> Db needs { Line } fails { Fault } {
     match p.engine.traits().speech {
         .Pg => d.pg.push(PgDb.open(p, password)?)
         .MySql => d.my.push(MyDb.open(p, password)?)
+        .Tds => d.tds.push(TdsDb.open(p, password)?)
         .Sqlite => d.lite.push(SqliteDb.open(p)?)
         _ => fail Fault { text: "${p.engine.name()} is not ready yet", gone: true }
     }
@@ -27,6 +29,7 @@ pub fn Db.open(p: Profile, password: str) -> Db needs { Line } fails { Fault } {
 pub fn Db.close(move d: Db) needs { Line } {
     for x in move d.pg { x.close() }
     for x in move d.my { x.close() }
+    for x in move d.tds { x.close() }
     for x in move d.lite { x.close() }
 }
 
@@ -35,6 +38,7 @@ pub fn Db.run(mut d: Db, sql: str, args: Vec<Option<str>>, limit: u64) -> Outcom
     let began = std.sys.Clock.now()
     let o = if !d.pg.is_empty() { d.pg[0].run(sql, args, limit)? }
     else if !d.my.is_empty() { d.my[0].run(sql, args, limit)? }
+    else if !d.tds.is_empty() { d.tds[0].run(sql, args, limit)? }
     else if !d.lite.is_empty() { d.lite[0].run(sql, args, limit)? }
     else { fail Fault.lost("The connection is closed") }
     o.took_ns = std.sys.Clock.now() - began
@@ -48,6 +52,7 @@ priv fn Db.hello(mut d: Db) -> str needs { Line } fails { Fault } {
     match d.engine.traits().speech {
         .Pg => { let v = d.word("SELECT version()")?; first_words(v) }
         .MySql => my_greeting(d.engine, d.word("SELECT version()")?)
+        .Tds => first_words(d.word("SELECT @@VERSION")?)
         .Sqlite => "SQLite ${d.word("SELECT sqlite_version()")?}"
         _ => ""
     }
