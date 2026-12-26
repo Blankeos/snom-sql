@@ -1,0 +1,11 @@
+#!/bin/sh
+# Put up to four pictures on one: scripts/sheet OUT.png A.png B.png [C.png D.png]
+out=$1; shift
+n=$#; [ "$n" -eq 3 ] && set -- "$@" "$3" && n=4
+in=""; for f in "$@"; do in="$in -i $f"; done
+case $n in
+  2) f="[0]scale=1180:-1[a];[1]scale=1180:-1[b];[a][b]hstack" ;;
+  4) f="[0]scale=1180:-1[a];[1]scale=1180:-1[b];[2]scale=1180:-1[c];[3]scale=1180:-1[d];[a][b]hstack[x];[c][d]hstack[y];[x][y]vstack" ;;
+  *) echo "two to four pictures"; exit 1 ;;
+esac
+exec ffmpeg -nostdin -loglevel error -y $in -filter_complex "$f" -frames:v 1 "$out"

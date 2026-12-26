@@ -1,0 +1,8 @@
+#!/bin/sh
+# Play a script against the app off screen, in a settings folder of its own: scripts/play FILE SHOTS [URL or file…]
+cd "$(dirname "$0")/.."
+f=$1; d=$2; shift 2
+home=$(mktemp -d /tmp/snom-play.XXXXXX)
+mkdir -p "$d"
+SNOM_BIN=${SNOM_BIN:-build/dev}
+exec perl -e 'alarm shift; exec @ARGV' "${SNOM_TIME:-20}" "$SNOM_BIN" --home "$home" --watch "$d" --press "$f" "$@"

@@ -179,12 +179,13 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
     let cue: u64 = 0
     let pause: u64 = 0
     let shot = ""
+    let settling: u64 = 0
     let first = true
     let drawn: u64 = 0
     let looked: u64 = 0
     let last_clock: u64 = 0
     loop {
-        let wait: u64 = if first || watching && cue < start.script.len() { 0 } else if scene.wants_frame() { 4 } else if a.awaits() { 12 } else { 250 }
+        let wait: u64 = if shot.len() > 0 { 4 } else if first || watching && cue < start.script.len() { 0 } else if scene.wants_frame() { 4 } else if a.awaits() { 12 } else { 250 }
         let n = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 64)
             sh.poll_window(wait, mut into, mut scene, text)
@@ -197,9 +198,12 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
         for i in 0..n { let e = events.get(i); if !sh.route_event(e, mut scene, mut a) { open = false } }
         if !open || scene.quit || Shell.quitting() != 0 { break }
 
+        // Off screen there is no display to keep time by.
+        if watching { let _ = sh.route_event(ui.engine.HostEvent { kind: 1, mods: 0, a: 0, b: 0, t_ns: std.sys.Clock.now() }, mut scene, mut a) }
+
         // A script plays the part of the person.
-        if watching && !(a.awaits() && now < pause + 20 * SECOND) && now >= pause {
-            if cue >= start.script.len() { if shot.len() == 0 { break } }
+        if watching && shot.len() == 0 && !(a.awaits() && now < pause + 20 * SECOND) && now >= pause {
+            if cue >= start.script.len() { break }
             else {
                 let s: view Cue = start.script[cue]
                 cue += 1
@@ -266,7 +270,7 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
             if first && start.watch == "-" { std.sys.Stdio.write_out("first picture after ${(std.sys.Clock.now() - began) / 1_000_000} ms\n") ?? () }
         }
         // What was asked to have the keyboard may only exist now that it has been drawn.
-        if shot.len() > 0 && !a.awaits() { if scene.wants_frame() { continue }; let _ = sh.screenshot(shot); shot = "" }
+        if shot.len() > 0 && !a.awaits() { if settling == 0 { settling = now }; if scene.wants_frame() && now < settling + SECOND / 3 { continue }; let _ = sh.screenshot(shot); shot = ""; settling = 0 }
         first = false
     }
     for i in 0..a.sessions.len() { a.note_desk(i) }
@@ -279,7 +283,7 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
 pub fn App.report(a: App) -> str {
     if !a.working() { return "home connections=${a.store.profiles.len()} toast=${a.toast}" }
     let s: view Session = a.sessions[a.here]
-    let head = "${s.profile.engine.name()} up=${s.link is .Up} things=${s.things.len()} tabs=${s.tabs.len()}"
+    let head = "${if a.pal is .Some(p) { "palette=${p.text}@${p.at} " } else { "" }}${s.profile.engine.name()} up=${s.link is .Up} things=${s.things.len()} tabs=${s.tabs.len()}"
     if s.fault is .Some(f) { head.push(" fault=${f.text}") }
     if a.has_tab() {
         let t: view Tab = s.tabs[s.tab]
