@@ -18,7 +18,7 @@ pub fn draw_side(mut v: ui.View<Msg>, a: App, w: f32) {
             }
         }
         v.row("find", ui.Box { h: .Fixed { pt: 38.0 }, align: .Center }) { mut v =>
-            input(mut v, l, "text", "Search ${if s.listed { "${grouped(s.things.len())} " } else { "" }}${things_word(s.profile.engine)}", s.find, |move t| -> Msg { .SideText(t) })
+            input(mut v, l, "text", "Search ${if s.listed { "${grouped(s.things.len())} " } else { "" }}${things_word(s.profile.engine, if s.listed { s.things.len() } else { 0 })}", s.find, |move t| -> Msg { .SideText(t) })
             v.on_key(.Down, ui.Mods {}, .SideMove(1))
             v.on_key(.Up, ui.Mods {}, .SideMove(-1))
             v.on_key(.Enter, ui.Mods {}, .SideGo)
@@ -51,7 +51,10 @@ pub fn draw_side(mut v: ui.View<Msg>, a: App, w: f32) {
     }
 }
 
-pub fn things_word(e: Engine) -> str { match e { .Mongo => "collections", .Redis => "keys", _ => "tables" } }
+pub fn things_word(e: Engine, n: u64) -> str {
+    let one = match e { .Mongo => "collection", .Redis => "key", _ => "table" }
+    if n == 1 { one } else { "${one}s" }
+}
 
 priv fn side_list(mut v: ui.View<Msg>, a: App, s: Session, w: f32) {
     let l: view Look = a.look
