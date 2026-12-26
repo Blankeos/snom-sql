@@ -1,0 +1,35 @@
+namespace snom
+
+priv fn hex_limbs(text: str) -> Vec<u32> {
+    let t = if text.len() % 2 == 1 { "0${text}" } else { text.clone() }
+    limbs_of((std.enc.hex_decode_vec(t) ?? []).view_of())
+}
+
+test "powers modulo a long odd number" {
+    let r = limb_pow(hex_limbs("de383726d0b944a2863a7f3b5f3d86268ecc45dc6bf1e1a399f82a65aa9c8279f248b08cb4a0d7d62256758a7d43b578633074b7970386fee29476311624273bfd1d338d0038ec42650644"), hex_limbs("c6abe19f5803e0a813bdc2ae9963d2e49085ef3430ed038db4"), hex_limbs("f81f9c58d6645fa9e8a8529f035efa259b08923d10c67fd994b2b8fda02f34a6795b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd"))
+    assert std.enc.hex_str(limb_bytes(r).view_of()) == "068c11d0545d761456276d47853033ddabebc1c9fe538786068160b634ce5f605533ff1af8be1422d62c2c3720fec51ea94261d0c8f8a769a94d475ddf82b011"
+    assert limb_text(limb_pow([4], [13], [497])) == "445"
+}
+
+test "long numbers read as decimals" {
+    assert limb_text(limbs_of([0x01, 0, 0, 0, 0, 0, 0, 0, 0])) == "18446744073709551616"
+    assert limb_text([]) == "0"
+    assert limb_text([1000000000]) == "1000000000"
+    let (n, minus) = signed_limbs([0xFF, 0x00])
+    assert limb_text(n) == "256" && minus
+    assert point_text("12345", 2, true) == "-123.45"
+    assert point_text("5", 3, false) == "0.005"
+    assert point_text("5", -2, false) == "500"
+}
+
+test "small numbers in packets" {
+    let at: u64 = 0
+    assert read_le([1, 2, 3], mut at, 2)? == 513
+    assert at == 2
+    assert signed(0xFE, 1) == -2
+    assert signed(0xFFFFFFFFFFFFFFFF, 8) == -1
+    assert clock_text(14706789, 3) == "04:05:06.789"
+    assert clock_text(3600, 0) == "01:00:00"
+    let short = try { let _ = read_be([1], mut at, 4)?; false } catch { Fault { .. } => true }
+    assert short
+}
