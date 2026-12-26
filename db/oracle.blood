@@ -19,7 +19,7 @@ pub struct OraDb {
     priv longest: u64 = 4000
     /// The second character set, for NCHAR and friends.
     priv national: u64 = 2000
-    /// An urgent byte gets through to the server, which is the only way to interrupt it.
+    /// The server listens for an urgent byte, the quick way to interrupt it.
     priv loud: bool = false
     /// The server is done breaking off, and an answer comes next.
     priv ready: bool = false
@@ -174,11 +174,9 @@ priv fn OraDb.introduce(mut d: OraDb, place: str, sent_on: bool, secure: Secure)
                 if d.sdu < 512 || d.sdu > 2_097_152 { fail Fault.odd("packets of ${d.sdu} bytes") }
                 d.wide = true
                 at = 33
-                if version >= 318 && b.len() >= 37 && options & 0x400 != 0 && read_be(b.view_of(), mut at, 4)? & 1 != 0 && d.w.shout() {
-                    // The server says so when the urgent byte got lost on the way.
-                    d.loud = true
-                    d.packet(12, 0, [1u8, 0, 2])?
-                }
+                d.loud = options & 0x400 != 0
+                // Newer servers try it out at once, and say so when the urgent byte got lost on the way.
+                if d.loud && version >= 318 && b.len() >= 37 && read_be(b.view_of(), mut at, 4)? & 1 != 0 && d.w.shout() { d.packet(12, 0, [1u8, 0, 2])? }
                 return .None
             }
             4 => {
@@ -369,7 +367,10 @@ priv fn OraDb.ask(mut d: OraDb, b: Vec<u8>, what: OraCall, mut rows: Rows) needs
     try { d.hear(what, mut rows)? } catch {
         f => {
             if f.text == MARKER { provide { Stop.Never } { d.calm()?; d.hear(what, mut rows)? } }
-            else if f.text == "Stopped" { d.halt(what)?; fail Fault { text: "Stopped" } }
+            else if f.text == "Stopped" {
+                try { d.halt(what)? } catch { Fault { .. } => fail Fault { text: "Stopped", hint: "The server did not react, so the connection was closed. The statement may still be running there.", gone: true } }
+                fail Fault { text: "Stopped" }
+            }
             else { fail f }
         }
     }
@@ -395,16 +396,27 @@ priv fn OraDb.calm(mut d: OraDb) needs { Line } fails { Fault } {
 /// Asks the server to stop, and reads until the line is quiet again.
 priv fn OraDb.halt(mut d: OraDb, what: OraCall) needs { Line } fails { Fault } {
     let patience = d.w.patience_ms
-    d.w.patience_ms = 10000
+    d.w.patience_ms = 6000
     provide { Stop.Never } {
-        if !d.loud || !d.w.shout() { d.packet(12, 0, [1u8, 0, 3])? }
-        while true { let (kind, _, b) = d.next()?; if kind == 12 { d.ready = b.len() > 2 && b[2] == 2; break } }
+        let heard = false
+        if d.loud && d.w.shout() {
+            d.w.patience_ms = 3000
+            heard = try { d.marker()?; true } catch { Fault { .. } => false }
+            d.w.patience_ms = 6000
+        }
+        // A plain message is only seen by servers that look for one now and then.
+        if !heard { d.packet(12, 0, [1u8, 0, 3])?; d.marker()? }
         d.calm()?
         let left = Rows {}
         d.got = OraGot {}
         d.hear(what, mut left)?
     }
     d.w.patience_ms = patience
+}
+
+/// Reads on until the server says that it broke off.
+priv fn OraDb.marker(mut d: OraDb) needs { Line } fails { Fault } {
+    while true { let (kind, _, b) = d.next()?; if kind == 12 { d.ready = b.len() > 2 && b[2] == 2; return } }
 }
 
 priv fn OraDb.hear(mut d: OraDb, what: OraCall, mut rows: Rows) needs { Line } fails { Fault } {
