@@ -261,7 +261,10 @@ pub fn App.hear_msg(mut a: App, msg: Msg) {
             a.top_of_table()
             a.load(true)
         }
-        .Alter2(w, field) => a.sheet = .Alter { what: w, name: if w is .AddColumn | .AddIndex | .DropColumn { "" } else { if w is .RenameTable && has { a.sessions[s].tabs[i].thing.name.clone() } else { field.clone() } }, type_name: if w is .AddColumn { a.engine().first_type() } else { "" }, default: "", nullable: true, field: field.clone() }
+        .Alter2(w, field) => {
+            a.sheet = .Alter { what: w, name: if w is .AddColumn | .AddIndex | .DropColumn { "" } else { if w is .RenameTable && has { a.sessions[s].tabs[i].thing.name.clone() } else { field.clone() } }, type_name: if w is .AddColumn { a.engine().first_type() } else { "" }, default: "", nullable: true, field: field.clone() }
+            if !(w is .DropColumn) { a.focus = .Some(ui.key("root").child("alter").child("frame").child("panel").child("body").child("name").child("text")) }
+        }
         .AlterName(t) => a.alter_with { x => x.0 = t.clone() }
         .AlterType(t) => a.alter_with { x => x.1 = t.clone() }
         .AlterDefault(t) => a.alter_with { x => x.2 = t.clone() }
