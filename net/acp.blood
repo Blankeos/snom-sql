@@ -1,0 +1,316 @@
+/// The Agent Client Protocol, seen from the side that asks. https://agentclientprotocol.com
+///
+/// A `Talk` turns each line an agent says into the lines to say back, and keeps what matters. It offers no
+/// files, no terminal and no servers, and answers every request for permission with no.
+namespace snom
+
+@derive(Copy, Eq, Show)
+priv enum TalkStage { Hello, Session, Setup, Prompt, Done }
+
+pub struct Talk {
+    rules: str
+    text: str
+    room: str
+    /// Part of a model's name, when the person wants another than the agent's own choice.
+    model: str = ""
+    version: u64 = 1
+    /// Speaks only the second version: start it again and ask for that.
+    newer: bool = false
+    /// Who answers, by its own name.
+    name: str = ""
+    /// What it is doing, for the person who waits.
+    doing: str = "Starting"
+    /// Everything it said, in order.
+    priv said: Vec<(str, str)> = []
+    priv size: u64 = 0
+    /// How often it reached for a tool, and how often that needed a permission it did not get.
+    tools: Vec<str> = []
+    refused: u64 = 0
+    fault: Option<Fault> = .None
+    priv stage: TalkStage = .Hello
+    priv session: str = ""
+    priv waits: u64 = 0
+    priv ask_id: u64 = 0
+    priv next: u64 = 1
+}
+
+/// An answer to a question about a query is never this long.
+pub const ANSWER_MOST: u64 = 200_000
+
+
+pub fn Talk.done(t: Talk) -> bool { t.stage is .Done || t.fault is .Some(_) }
+
+/// Whether it answers now, and is no longer getting ready.
+pub fn Talk.prompted(t: Talk) -> bool { t.stage is .Prompt | .Done }
+
+pub fn Talk.answer(t: Talk) -> str {
+    let out = ""
+    for m in t.said { if m.1.trim().len() == 0 { continue }; if out.len() > 0 { out.push("\n\n") }; out.push(m.1) }
+    out
+}
+
+priv fn Talk.call(mut t: Talk, method: str, params: str) -> str {
+    let id = t.next
+    t.next += 1
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"${method}\",\"params\":${params}}"
+}
+
+/// The first line to say.
+pub fn Talk.hello(mut t: Talk) -> str {
+    // Each version reads its own names and passes over the other's.
+    let me = "{\"name\":\"snom-sql\",\"title\":\"snom-sql\",\"version\":\"${APP_VERSION}\"}"
+    t.waits = t.next
+    t.call("initialize", "{\"protocolVersion\":${t.version},\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":${me},\"capabilities\":{},\"info\":${me}}")
+}
+
+/// What to say when the person has had enough.
+pub fn Talk.enough(t: Talk) -> Option<str> {
+    if !(t.stage is .Prompt) { return .None }
+    .Some("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":${json_text(t.session)}}}")
+}
+
+/// Takes one line from the agent and gives the lines to send back. What is not understood is passed over.
+pub fn Talk.hear(mut t: Talk, line: str) -> Vec<str> {
+    let back: Vec<str> = []
+    if line.trim().len() == 0 || t.done() { return back }
+    // Some programs greet on the same line that carries the protocol.
+    let v = try { std.json.Value.parse(line)? } catch { _ => return back }
+    let method = json_word(v, "method")
+    let id = if v.get_view("id") is .Some(x) { if x.is_null() { "" } else { x.encode() } } else { "" }
+    if method.len() > 0 {
+        let none = std.json.Value.Null
+        let p = v.get_view("params") ?? none
+        if id.len() == 0 { if method == "session/update" { t.update(p) }; return back }
+        if method == "session/request_permission" {
+            t.refused += 1
+            back.push("{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"outcome\":${refusal(p)}}}")
+        } else {
+            back.push("{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":-32601,\"message\":\"snom-sql offers no ${method.replace("\"", "").replace("\\", "")}\"}}")
+        }
+        return back
+    }
+    let n = whole(id) ?? 0
+    if n == 0 { return back }
+    if v.get_view("error") is .Some(e) {
+        let code = if e.get_view("code") is .Some(c) { c.as_i64() ?? 0 } else { 0 }
+        if t.stage is .Hello && n == t.waits && code == -32022 && t.version == 1 { t.newer = true; t.stage = .Done; return back }
+        // A mode or a model it will not take is no reason to give up.
+        if t.stage is .Setup && n == t.waits { back.push(t.prompt()); return back }
+        if n == t.waits || t.stage is .Prompt && n == t.ask_id { t.fault = .Some(acp_fault(code, json_word(e, "message"), t.name)) }
+        return back
+    }
+    let none = std.json.Value.Null
+    let r = v.get_view("result") ?? none
+    match t.stage {
+        .Hello => if n == t.waits {
+            if r.get_view("protocolVersion") is .Some(p) { t.version = p.as_u64() ?? t.version }
+            if t.version != 1 && t.version != 2 { t.fault = .Some(Fault { text: "This agent speaks a version of ACP that snom-sql does not know" }); return back }
+            for k in ["agentInfo", "info"] { if r.get_view(k) is .Some(i) { t.name = short_name(if json_word(i, "title").len() > 0 { json_word(i, "title") } else { json_word(i, "name") }) } }
+            t.stage = .Session
+            t.doing = "Signing in"
+            t.waits = t.next
+            back.push(t.call("session/new", t.new_session(r)))
+        }
+        .Session => if n == t.waits {
+            t.session = json_word(r, "sessionId")
+            if t.session.len() == 0 { t.fault = .Some(Fault { text: "The agent did not start a session" }); return back }
+            back.push(t.settle(r))
+        }
+        .Setup => if n == t.waits { back.push(if t.model.len() > 0 { t.settle(r) } else { t.prompt() }) }
+        .Prompt => if n == t.ask_id && r.get_view("stopReason") is .Some(_) { t.finish(json_word(r, "stopReason"), "") }
+        .Done => {}
+    }
+    back
+}
+
+/// A session in an empty folder without servers. The rules go where the agent keeps its own, when it can.
+priv fn Talk.new_session(mut t: Talk, r: std.json.Value) -> str {
+    let can: Option<bool> = .None
+    for path in [["agentCapabilities", "sessionCapabilities"], ["capabilities", "session"]] {
+        if r.get_view(path[0]) is .Some(a) { if a.get_view(path[1]) is .Some(s) { if s.get_view("systemPrompt") is .Some(p) { if !p.is_null() && !(p.as_bool() == .Some(false)) { can = .Some(true) } } } }
+    }
+    // The last part is only read by agents that know it: no tools at all, and none of the person's hooks.
+    let extra = ",\"_meta\":{\"disableBuiltInTools\":true,\"claudeCode\":{\"options\":{\"tools\":[],\"settingSources\":[],\"persistSession\":false}}}"
+    let system = if can is .Some(_) { ",\"systemPrompt\":{\"mode\":\"append\",\"content\":[{\"type\":\"text\",\"text\":${json_text(t.rules)}}]}" } else { "" }
+    if can is .Some(_) { t.rules = "" }
+    "{\"cwd\":${json_text(t.room)},\"mcpServers\":[]${system}${extra}}"
+}
+
+/// Picks the mode that can do least, then the model, then asks.
+priv fn Talk.settle(mut t: Talk, r: std.json.Value) -> str {
+    t.stage = .Setup
+    let none = std.json.Value.Null
+    let options = r.get_view("configOptions") ?? none
+    if t.refused == 0 && t.doing != "Thinking" {
+        t.doing = "Thinking"
+        let best: Option<str> = .None
+        let by = ""
+        for i in 0..options.len() {
+            let o = options.at_view(i) ?? none
+            if json_word(o, "category") != "mode" { continue }
+            by = config_id(o)
+            best = calmest(choices_of(o))
+            if best is .Some(b) { if b == json_word(o, "currentValue") { best = .None } }
+        }
+        if by.len() == 0 && r.get_view("modes") is .Some(m) {
+            let names: Vec<(str, str)> = []
+            if m.get_view("availableModes") is .Some(list) { for i in 0..list.len() { let one = list.at_view(i) ?? none; names.push((json_word(one, "id"), json_word(one, "name"))) } }
+            best = calmest(names)
+            if best is .Some(b) { if b == json_word(m, "currentModeId") { best = .None } }
+        }
+        if best is .Some(b) {
+            t.waits = t.next
+            if by.len() == 0 { return t.call("session/set_mode", "{\"sessionId\":${json_text(t.session)},\"modeId\":${json_text(b)}}") }
+            return t.call("session/set_config_option", t.config(by, b))
+        }
+    }
+    if t.model.len() > 0 {
+        let want = std.text.ascii_lower_str(t.model).clone()
+        for i in 0..options.len() {
+            let o = options.at_view(i) ?? none
+            if json_word(o, "category") != "model" { continue }
+            for c in choices_of(o) {
+                if !std.text.ascii_lower_str(c.0).contains(want) && !std.text.ascii_lower_str(c.1).contains(want) { continue }
+                t.model = ""
+                if c.0 == json_word(o, "currentValue") { return t.prompt() }
+                t.waits = t.next
+                return t.call("session/set_config_option", t.config(config_id(o), c.0))
+            }
+            t.fault = .Some(Fault { text: "${if t.name.len() > 0 { t.name } else { "The agent" }} has no model like “${t.model}”", hint: "Leave the model empty to use its own choice." })
+            return ""
+        }
+    }
+    t.prompt()
+}
+
+priv fn config_id(o: std.json.Value) -> str { let a = json_word(o, "configId"); if a.len() > 0 { a } else { json_word(o, "id") } }
+
+priv fn Talk.config(t: Talk, id: str, value: str) -> str { "{\"sessionId\":${json_text(t.session)},\"configId\":${json_text(id)},\"type\":\"id\",\"value\":${json_text(value)}}" }
+
+/// The values of an option and their names, also when they come in groups.
+priv fn choices_of(o: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let none = std.json.Value.Null
+    let list = o.get_view("options") ?? none
+    for i in 0..list.len() {
+        let one = list.at_view(i) ?? none
+        if one.get_view("options") is .Some(inner) { for k in 0..inner.len() { let c = inner.at_view(k) ?? none; out.push((json_word(c, "value"), json_word(c, "name"))) } }
+        else { out.push((json_word(one, "value"), json_word(one, "name"))) }
+    }
+    out
+}
+
+/// The mode that can do least. None when all of them may act.
+pub fn calmest(modes: Vec<(str, str)>) -> Option<str> {
+    for want in ["readonly", "dontask", "plan", "ask"] {
+        for m in modes {
+            let id = std.text.ascii_lower_str(m.0).replace("-", "").replace("_", "").replace(" ", "")
+            if id == want || want == "readonly" && id.contains(want) { return .Some(m.0.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn Talk.prompt(mut t: Talk) -> str {
+    t.stage = .Prompt
+    t.doing = "Thinking"
+    t.ask_id = t.next
+    let all = if t.rules.len() > 0 { "${t.rules}\n\n${t.text}" } else { t.text.clone() }
+    t.call("session/prompt", "{\"sessionId\":${json_text(t.session)},\"prompt\":[{\"type\":\"text\",\"text\":${json_text(all)}}]}")
+}
+
+/// No, in the agent's own words when it offers one.
+priv fn refusal(p: std.json.Value) -> str {
+    let none = std.json.Value.Null
+    let list = p.get_view("options") ?? none
+    for i in 0..list.len() { let o = list.at_view(i) ?? none; if json_word(o, "kind") == "reject_once" { return "{\"outcome\":\"selected\",\"optionId\":${json_text(json_word(o, "optionId"))}}" } }
+    "{\"outcome\":\"cancelled\"}"
+}
+
+priv fn Talk.update(mut t: Talk, p: std.json.Value) {
+    if json_word(p, "sessionId") != t.session || !(t.stage is .Prompt) { return }
+    let .Some(u) = p.get_view("update") else { return }
+    let none = std.json.Value.Null
+    let id = json_word(u, "messageId")
+    match json_word(u, "sessionUpdate") {
+        "agent_message_chunk" => { t.say(id, piece_text(u.get_view("content") ?? none), false); t.doing = "Writing" }
+        "agent_message" => {
+            let all = ""
+            let c = u.get_view("content") ?? none
+            if c.is_array() { for i in 0..c.len() { all.push(piece_text(c.at_view(i) ?? none)) } } else { return }
+            t.say(id, all, true)
+        }
+        "tool_call" | "tool_call_update" => {
+            let one = json_word(u, "toolCallId")
+            if !t.tools.contains(one.clone()) && t.tools.len() < 1000 { t.tools.push(one) }
+            t.doing = "Using a tool of its own"
+        }
+        "agent_thought_chunk" => t.doing = "Thinking"
+        "state_update" => if json_word(u, "state") == "idle" {
+            let why = json_word(u, "stopReason")
+            if why.len() > 0 { t.finish(why, if u.get_view("error") is .Some(e) { json_word(e, "message") } else { "" }) }
+        }
+        _ => {}
+    }
+}
+
+priv fn piece_text(c: std.json.Value) -> str { if json_word(c, "type") == "text" { json_word(c, "text") } else { "" } }
+
+priv fn Talk.say(mut t: Talk, id: str, text: str, whole: bool) {
+    t.size += text.len()
+    if t.size > ANSWER_MOST { t.fault = .Some(Fault { text: "The answer never ended, so it was stopped" }); return }
+    let i = t.said.len()
+    while i > 0 {
+        i -= 1
+        if t.said[i].0 == id { if whole { t.said[i].1 = text.clone() } else { t.said[i].1.push(text) }; return }
+    }
+    t.said.push((id.clone(), text.clone()))
+}
+
+priv fn Talk.finish(mut t: Talk, why: str, error: str) {
+    t.stage = .Done
+    let have = t.answer().trim().len() > 0
+    match why {
+        "refusal" => t.fault = .Some(Fault { text: "The agent did not want to answer that" })
+        "cancelled" => t.fault = .Some(Fault { text: "Stopped" })
+        "error" => t.fault = .Some(acp_fault(0, error, t.name))
+        "max_tokens" => t.fault = .Some(Fault { text: "The answer got too long for the agent" })
+        _ => if !have { t.fault = .Some(Fault { text: "The agent gave no answer" }) }
+    }
+}
+
+pub fn acp_fault(code: i64, message: str, name: str) -> Fault {
+    let who = if name.len() > 0 { name.clone() } else { "The agent" }
+    if code == -32000 { return Fault { text: "${who} is not signed in", hint: "Sign in to it in a terminal, then try again." } }
+    Fault { text: if message.trim().len() > 0 { "${who}: ${short_name(message)}" } else { "${who} could not answer" } }
+}
+
+/// One line of somebody else's text, kept short.
+pub fn short_name(text: str) -> str {
+    let one = clean_text(text).replace("\n", " ").trim().clone()
+    if one.len() <= 240 { one } else { "${one[0..one.floor_char_boundary(240)]}…" }
+}
+
+/// Splits a command the way a terminal would, without running one: quotes and backslashes, nothing else.
+pub fn command_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let now = std.bytes.Bytes.new()
+    let (open, some): (u8, bool) = (0, false)
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len {
+        let c = b[i]
+        if open == 0 && (c == ' ' || c == '\t' || c == '\n') {
+            if some { out.push(std.text.from_utf8_lossy(now.view_of())); now = std.bytes.Bytes.new(); some = false }
+        } else if open == 0 && (c == '"' || c == '\'') { open = c; some = true }
+        else if c == open && open != 0 { open = 0 }
+        else {
+            if c == '\\' && open != '\'' && i + 1 < b.len { i += 1 }
+            now.push_byte(b[i])
+            some = true
+        }
+        i += 1
+    }
+    if some { out.push(std.text.from_utf8_lossy(now.view_of())) }
+    out
+}
