@@ -1,0 +1,367 @@
+/// Reads the part of mongosh people type every day: `db.people.find({age: {$gt: 30}}).limit(5)`.
+///
+/// It is not JavaScript. Values, calls and chains are understood; variables and functions are refused
+/// with a reason.
+namespace snom
+
+pub struct MongoCall { name: str, args: Vec<Bson> = [] }
+
+/// One line, understood. `coll` is empty for calls on the database itself.
+pub struct MongoLine {
+    coll: str = ""
+    calls: Vec<MongoCall> = []
+}
+
+priv struct Reader { text: str, at: u64 = 0, now_ms: i64 = 0 }
+
+priv fn no(r: Reader, what: str) -> Fault { Fault { text: what.clone(), at: r.at + 1 } }
+
+priv fn Reader.peek(r: Reader) -> u8 { if r.at < r.text.len() { r.text.byte(r.at) } else { 0 } }
+
+/// Past spaces and notes.
+priv fn Reader.space(mut r: Reader) {
+    while r.at < r.text.len() {
+        let c = r.text.byte(r.at)
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' { r.at += 1; continue }
+        if c == '/' && r.at + 1 < r.text.len() && r.text.byte(r.at + 1) == '/' { while r.at < r.text.len() && r.text.byte(r.at) != '\n' { r.at += 1 }; continue }
+        if c == '/' && r.at + 1 < r.text.len() && r.text.byte(r.at + 1) == '*' {
+            r.at += 2
+            while r.at + 1 < r.text.len() && !(r.text.byte(r.at) == '*' && r.text.byte(r.at + 1) == '/') { r.at += 1 }
+            r.at = std.num.min<u64>(r.at + 2, r.text.len())
+            continue
+        }
+        return
+    }
+}
+
+priv fn Reader.takes(mut r: Reader, c: u8) -> bool {
+    r.space()
+    if r.peek() != c { return false }
+    r.at += 1
+    true
+}
+
+priv fn Reader.must(mut r: Reader, c: u8) fails { Fault } {
+    if r.takes(c) { return }
+    let want = ""
+    want.push_byte(c)
+    fail no(r, if r.at >= r.text.len() { "Something is missing: ${want}" } else { "Expected ${want} here" })
+}
+
+priv fn name_byte(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '$' || c >= 128 }
+
+priv fn Reader.name(mut r: Reader) -> str {
+    r.space()
+    let from = r.at
+    while r.at < r.text.len() && name_byte(r.text.byte(r.at)) { r.at += 1 }
+    r.text[from..r.at].clone()
+}
+
+priv fn Reader.quoted(mut r: Reader) -> str fails { Fault } {
+    let mark = r.peek()
+    let from = r.at
+    r.at += 1
+    let out = std.bytes.Bytes.new()
+    while true {
+        if r.at >= r.text.len() { r.at = from; fail no(r, "This text never ends") }
+        let c = r.text.byte(r.at)
+        r.at += 1
+        if c == mark { break }
+        if c != '\\' { out.push_byte(c); continue }
+        let e = r.peek()
+        r.at += 1
+        match e {
+            'n' => out.push_byte('\n'), 't' => out.push_byte('\t'), 'r' => out.push_byte('\r'), 'b' => out.push_byte(8), 'f' => out.push_byte(12), 'v' => out.push_byte(11), '0' => out.push_byte(0)
+            'x' => { let _ = out.push_scalar(r.hex(2)?) }
+            'u' => {
+                let v = if r.peek() == '{' { r.at += 1; let n: u32 = 0; while r.peek() != '}' { n = n * 16 + r.hex(1)? ; if n > 0x10FFFF { fail no(r, "There is no such character") } }; r.at += 1; n } else { r.hex(4)? }
+                if v >= 0xD800 && v < 0xDC00 && r.peek() == '\\' { r.at += 2; let low = r.hex(4)?; if low >= 0xDC00 && low < 0xE000 { v = 0x10000 + ((v - 0xD800) << 10) + (low - 0xDC00) } }
+                let _ = out.push_scalar(v)
+            }
+            _ => out.push_byte(e)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn Reader.hex(mut r: Reader, n: u64) -> u32 fails { Fault } {
+    let v: u32 = 0
+    for _ in 0..n {
+        let c = std.text.ascii_lower(r.peek())
+        let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { fail no(r, "Expected a hex digit here") }
+        v = v * 16 + d.to_u32()
+        r.at += 1
+    }
+    v
+}
+
+priv fn Reader.number(mut r: Reader) -> Bson fails { Fault } {
+    let from = r.at
+    if r.peek() == '-' || r.peek() == '+' { r.at += 1; r.space() }
+    let minus = r.text.byte(from) == '-'
+    let start = r.at
+    if r.name_ahead("Infinity") { return .Double { x: if minus { -1.0 / 0.0 } else { 1.0 / 0.0 } } }
+    let whole_one = true
+    while r.at < r.text.len() {
+        let c = r.text.byte(r.at)
+        if c >= '0' && c <= '9' || c == '_' { r.at += 1; continue }
+        if c == '.' || c == 'e' || c == 'E' { whole_one = false; r.at += 1; if (c == 'e' || c == 'E') && (r.peek() == '-' || r.peek() == '+') { r.at += 1 }; continue }
+        break
+    }
+    if r.at == start || name_byte(r.peek()) { r.at = from; fail no(r, "This is not a number") }
+    let t = "${if minus { "-" } else { "" }}${r.text[start..r.at]}".replace("_", "")
+    if whole_one {
+        let n: Option<i64> = try { .Some(std.num.parse_i64(t)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+        if n is .Some(v) { return if v >= -2147483648 && v <= 2147483647 { .Int { n: v.to_i32() } } else { .Long { n: v } } }
+    }
+    .Double { x: try { std.num.parse_f64(t)? } catch { std.Malformed { .. } => fail no(r, "This is not a number") } }
+}
+
+/// Takes a whole word if it is the next thing.
+priv fn Reader.name_ahead(mut r: Reader, word: str) -> bool {
+    let end = r.at + word.len()
+    if end > r.text.len() || !std.text.is_char_boundary(r.text, end) || r.text[r.at..end] != word { return false }
+    if end < r.text.len() && name_byte(r.text.byte(end)) { return false }
+    r.at = end
+    true
+}
+
+priv fn Reader.value(mut r: Reader, deep: u64) -> Bson fails { Fault } {
+    if deep > 100 { fail no(r, "Too many levels") }
+    r.space()
+    let c = r.peek()
+    if c == '"' || c == '\'' || c == '`' { return .Text { s: r.quoted()? } }
+    if c == '{' { return extended(r.document(deep)?, r)? }
+    if c == '[' {
+        r.at += 1
+        let items: Vec<Bson> = []
+        while !r.takes(']') { items.push(r.value(deep + 1)?); if !r.takes(',') { r.must(']')?; break } }
+        return .List { items }
+    }
+    if c >= '0' && c <= '9' || c == '-' || c == '+' || c == '.' { return r.number()? }
+    if c == '/' {
+        let from = r.at
+        r.at += 1
+        let class = false
+        while r.at < r.text.len() && (r.peek() != '/' || class) { if r.peek() == '\\' { r.at += 1 } else if r.peek() == '[' { class = true } else if r.peek() == ']' { class = false }; r.at += 1 }
+        if r.at >= r.text.len() { r.at = from; fail no(r, "This pattern never ends") }
+        let pattern = r.text[from + 1..r.at].clone()
+        r.at += 1
+        return .Regex { pattern, flags: r.name() }
+    }
+    let from = r.at
+    let word = r.name()
+    if word == "new" { from = r.at; word = r.name() }
+    match word {
+        "true" => return .Bool { on: true }
+        "false" => return .Bool { on: false }
+        "null" | "undefined" => return .Null
+        "NaN" => return .Double { x: 0.0 / 0.0 }
+        "Infinity" => return .Double { x: 1.0 / 0.0 }
+        "" => fail no(r, if r.at >= r.text.len() { "Something is missing at the end" } else { "A value was expected here" })
+        _ => {}
+    }
+    if !r.takes('(') { r.at = from; fail Fault { text: "${word} is not known here", hint: "This app reads mongosh's values and calls, not JavaScript. Texts need quotes.", at: from + 1 } }
+    let args: Vec<Bson> = []
+    while !r.takes(')') { args.push(r.value(deep + 1)?); if !r.takes(',') { r.must(')')?; break } }
+    let made = built(word, args, r.now_ms)
+    if made is .Some(b) { return b }
+    r.at = from
+    fail no(r, "${word}(…) could not be read")
+}
+
+/// `ObjectId("…")` and the other makers of values.
+priv fn built(word: str, args: Vec<Bson>, now_ms: i64) -> Option<Bson> {
+    let text = if args.is_empty() { "" } else { match args[0] { .Text(s) => s.clone(), .Int(n) => "${n}", .Long(n) => "${n}", .Double(x) => double_text(x), _ => "" } }
+    match word {
+        "ObjectId" => id_of(text)
+        "ISODate" | "Date" => {
+            if args.is_empty() { return .Some(.Date { ms: now_ms }) }
+            if args[0] is .Int(n) { return .Some(.Date { ms: n.to_i64() }) }
+            if args[0] is .Long(n) { return .Some(.Date { ms: n }) }
+            if date_of(text) is .Some(ms) { .Some(.Date { ms }) } else { .None }
+        }
+        "NumberLong" | "Long" => { let n: Option<i64> = try { .Some(std.num.parse_i64(text)?) } catch { _ => .None }; if n is .Some(v) { .Some(.Long { n: v }) } else { .None } }
+        "NumberInt" | "Int32" => { let n: Option<i64> = try { .Some(std.num.parse_i64(text)?) } catch { _ => .None }; if n is .Some(v) { if v >= -2147483648 && v <= 2147483647 { .Some(.Int { n: v.to_i32() }) } else { .None } } else { .None } }
+        "NumberDecimal" | "Decimal128" => decimal_of(text)
+        "Double" => { let x: Option<f64> = try { .Some(std.num.parse_f64(text)?) } catch { _ => .None }; if x is .Some(v) { .Some(.Double { x: v }) } else { .None } }
+        "UUID" => uuid_of(text)
+        "BinData" | "HexData" => {
+            if args.len() != 2 { return .None }
+            let sort: u8 = if args[0] is .Int(n) { n.to_u8() } else { 0 }
+            let t = if args[1] is .Text(s) { s.clone() } else { return .None }
+            let raw: Vec<u8> = if word == "HexData" { try { std.enc.hex_decode_vec(t)? } catch { std.Malformed { .. } => return .None } } else { try { std.enc.base64_decode_vec(t, .Standard)? } catch { std.Malformed { .. } => return .None } }
+            .Some(.Binary { sort, raw })
+        }
+        "Timestamp" => {
+            if args.len() != 2 { return .None }
+            let t = match args[0] { .Int(n) => n.to_i64(), .Long(n) => n, _ => return .None }
+            let i = match args[1] { .Int(n) => n.to_i64(), .Long(n) => n, _ => return .None }
+            .Some(.Stamp { seconds: t.to_u32(), count: i.to_u32() })
+        }
+        "RegExp" => .Some(.Regex { pattern: text, flags: if args.len() > 1 { if args[1] is .Text(s) { s.clone() } else { "" } } else { "" } })
+        "Code" => .Some(.Code { s: text })
+        "MinKey" => .Some(.Min)
+        "MaxKey" => .Some(.Max)
+        _ => .None
+    }
+}
+
+priv fn id_of(text: str) -> Option<Bson> {
+    if text.len() != 24 { return .None }
+    let raw = try { std.enc.hex_decode_vec(text)? } catch { std.Malformed { .. } => return .None }
+    .Some(.Id { raw })
+}
+
+priv fn uuid_of(text: str) -> Option<Bson> {
+    let raw = try { std.enc.hex_decode_vec(text.replace("-", ""))? } catch { std.Malformed { .. } => return .None }
+    if raw.len() != 16 { return .None }
+    .Some(.Binary { sort: 4, raw })
+}
+
+priv fn Reader.document(mut r: Reader, deep: u64) -> Bson fails { Fault } {
+    r.must('{')?
+    let fields: Vec<(str, Bson)> = []
+    while !r.takes('}') {
+        r.space()
+        let c = r.peek()
+        let name = if c == '"' || c == '\'' { r.quoted()? } else { r.name() }
+        if name.len() == 0 && c != '"' && c != '\'' { fail no(r, "A field's name was expected here") }
+        r.must(':')?
+        fields.push((name, r.value(deep + 1)?))
+        if !r.takes(',') { r.must('}')?; break }
+    }
+    .Doc { fields }
+}
+
+/// `{"$oid": "…"}` and its kind stand for one value.
+priv fn extended(doc: Bson, r: Reader) -> Bson fails { Fault } {
+    let .Doc(fields) = doc else { return doc.clone() }
+    if fields.len() != 1 || !fields[0].0.starts_with("$$") { return doc.clone() }
+    let v = fields[0].1.clone()
+    let text = if v is .Text(s) { s.clone() } else { "" }
+    let made: Option<Bson> = match fields[0].0 {
+        "$$oid" => id_of(text)
+        "$$date" => match v {
+            .Text(s) => if date_of(s) is .Some(ms) { Option.Some(Bson.Date { ms }) } else { .None }
+            .Int(n) => .Some(.Date { ms: n.to_i64() })
+            .Long(n) => .Some(.Date { ms: n })
+            _ => .None
+        }
+        "$$numberLong" => built("NumberLong", [v.clone()], 0)
+        "$$numberInt" => built("NumberInt", [v.clone()], 0)
+        "$$numberDouble" => built("Double", [v.clone()], 0)
+        "$$numberDecimal" => decimal_of(text)
+        "$$uuid" => uuid_of(text)
+        "$$minKey" => .Some(.Min)
+        "$$maxKey" => .Some(.Max)
+        "$$code" => .Some(.Code { s: text })
+        "$$binary" => {
+            let raw: Option<Vec<u8>> = try { .Some(std.enc.base64_decode_vec(v.word("base64"), .Standard)?) } catch { std.Malformed { .. } => .None }
+            let sort: Option<u64> = try { .Some(std.num.parse_u64_radix(v.word("subType"), 16)?) } catch { _ => .None }
+            if raw is .Some(b) { Option.Some(Bson.Binary { sort: (sort ?? 0).to_u8(), raw: b.clone() }) } else { .None }
+        }
+        "$$timestamp" => .Some(.Stamp { seconds: (v.count("t") ?? 0).to_u32(), count: (v.count("i") ?? 0).to_u32() })
+        "$$regularExpression" => .Some(.Regex { pattern: v.word("pattern"), flags: v.word("options") })
+        _ => return doc.clone()
+    }
+    if made is .Some(b) { return b.clone() }
+    fail no(r, "${fields[0].0} does not have a value it can read")
+}
+
+/// Reads one value and nothing after it.
+pub fn read_bson(text: str, now_ms: i64) -> Bson fails { Fault } {
+    let r = Reader { text: text.clone(), now_ms }
+    let v = r.value(0)?
+    r.space()
+    if r.at < r.text.len() { fail no(r, "Something is left over here") }
+    v
+}
+
+/// Reads a whole line.
+pub fn read_mongo(text: str, now_ms: i64) -> MongoLine fails { Fault } {
+    let r = Reader { text: text.clone(), now_ms }
+    let first = r.name()
+    if first == "show" || first == "use" {
+        r.space()
+        let what = r.text[r.at..].trim().replace("\"", "").replace("'", "").replace(";", "")
+        return MongoLine { calls: [MongoCall { name: first, args: [.Text { s: what }] }] }
+    }
+    if first != "db" { r.at = 0; r.space(); fail Fault { text: "A line starts with db", hint: "Like db.people.find({age: {$$gt: 30}}), show collections, or use shop.", at: r.at + 1 } }
+    let line = MongoLine {}
+    let names: Vec<str> = []
+    while true {
+        r.space()
+        if r.takes('[') { r.space(); names.push(r.quoted()?); r.must(']')?; continue }
+        if r.takes(';') { r.space() }
+        if r.at >= r.text.len() { break }
+        if !r.takes('.') { fail no(r, "Expected a dot or the end here") }
+        let name = r.name()
+        // Names of collections may hold dashes.
+        while r.peek() == '-' && line.calls.is_empty() { name.push("-"); r.at += 1; name = "${name}${r.name()}" }
+        if name.len() == 0 { fail no(r, "A name was expected here") }
+        if !r.takes('(') { names.push(name); continue }
+        let args: Vec<Bson> = []
+        while !r.takes(')') { args.push(r.value(0)?); if !r.takes(',') { r.must(')')?; break } }
+        if (name == "getCollection" || name == "collection") && line.calls.is_empty() && names.is_empty() {
+            if args.len() == 1 && args[0] is .Text(s) { names.push(s.clone()); continue }
+            fail no(r, "getCollection wants a name")
+        }
+        if name == "getSiblingDB" { fail Fault { text: "getSiblingDB is not supported", hint: "Write use NAME on a line of its own first." } }
+        if !names.is_empty() { if !line.calls.is_empty() { fail no(r, "Expected a call here") }; line.coll = std.text.join(names, "."); names.clear() }
+        line.calls.push(MongoCall { name, args })
+    }
+    if line.calls.is_empty() || !names.is_empty() { fail Fault { text: "Nothing is called here", hint: "Add .find() to see the documents.", at: r.text.len() } }
+    line
+}
+
+/// How a statement names a collection.
+pub fn mongo_path(name: str) -> str {
+    let plain = name.len() > 0 && !(name.byte(0) >= '0' && name.byte(0) <= '9')
+    let b: [u8] = name
+    for c in b { if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_') { plain = false } }
+    let taken: Vec<str> = ["version", "stats", "getName", "getCollection", "runCommand", "adminCommand", "help", "hello", "aggregate", "watch"]
+    if plain && !taken.contains(name.clone()) { return "db.${name}" }
+    let q = ""
+    push_json_text(mut q, name)
+    "db.getCollection(${q})"
+}
+
+priv fn is_number(text: str) -> bool { let ok = try { let _ = std.num.parse_f64(text)?; true } catch { std.Malformed { .. } => false }; ok && text.len() > 0 }
+
+/// What a person typed into a cell or a filter, as mongosh would write it. The column's type decides.
+pub fn mongo_literal(type_name: str, kind: u8, text: str) -> str {
+    let quoted = ""
+    push_json_text(mut quoted, text)
+    match type_name {
+        "string" => return quoted
+        "objectId" => return if id_of(text) is .Some(_) { "ObjectId(${quoted})" } else { quoted }
+        "uuid" => return if uuid_of(text) is .Some(_) { "UUID(${quoted})" } else { quoted }
+        "long" => { let whole_one = try { let _ = std.num.parse_i64(text)?; true } catch { _ => false }; if whole_one { return "NumberLong(${quoted})" } }
+        "decimal" => if decimal_of(text) is .Some(_) { return "NumberDecimal(${quoted})" }
+        "double" => if is_number(text) { return "Double(${quoted})" }
+        _ => {}
+    }
+    if kind == NUMBER && is_number(text) { return text.trim().clone() }
+    if kind == BOOL && (text == "true" || text == "false") { return text.clone() }
+    if kind == TIME && date_of(text) is .Some(_) { return "ISODate(${quoted})" }
+    if kind == JSON { let ok = try { let _ = read_bson(text, 0)?; true } catch { Fault { .. } => false }; if ok { return text.clone() } }
+    if kind == BYTES && text.starts_with("0x") { return "HexData(0, \"${text[2..]}\")" }
+    if kind == TEXT && type_name == "mixed" && id_of(text) is .Some(_) { return "ObjectId(${quoted})" }
+    quoted
+}
+
+/// Quotes what a pattern would read as a sign.
+pub fn regex_text(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let signs = "\\^$$.|?*+()[]{}/-"
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let sign = false
+        for j in 0..signs.len() { if signs.byte(j) == c { sign = true } }
+        if sign { out.push(text[from..i]); out.push("\\"); from = i }
+    }
+    out.push(text[from..])
+    out
+}

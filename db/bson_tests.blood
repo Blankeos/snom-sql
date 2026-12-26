@@ -1,0 +1,47 @@
+namespace snom
+
+priv fn json_of(b: Bson) -> str { let s = ""; push_json(mut s, b); s }
+
+test "a document survives being written and read" {
+    let raw: Vec<u8> = []
+    for i in 0..12u64 { raw.push((i * 20).to_u8()) }
+    let doc: Bson = .Doc { fields: [
+        ("_id", .Id { raw }), ("name", bson_text("né\n\"雪\"")), ("n", .Int { n: -5 }), ("big", .Long { n: 9007199254740993 }), ("x", .Double { x: 0.1 }),
+        ("on", .Bool { on: true }), ("none", .Null), ("at", .Date { ms: -1 }), ("list", .List { items: [.Int { n: 1 }, .Doc { fields: [("a", .Null)] }] }),
+        ("bin", .Binary { sort: 0, raw: [1u8, 255u8] }), ("re", .Regex { pattern: "^a", flags: "i" }), ("ts", .Stamp { seconds: 7, count: 2 }),
+    ] }
+    let bytes = doc.encode()
+    let at: u64 = 0
+    let back = read_doc(bytes.view_of(), mut at)?
+    assert at == bytes.len()
+    assert json_of(back) == json_of(doc)
+    assert json_of(back) == "{\"_id\":{\"$$oid\":\"0014283c5064788ca0b4c8dc\"},\"name\":\"né\\n\\\"雪\\\"\",\"n\":-5,\"big\":{\"$$numberLong\":\"9007199254740993\"},\"x\":0.1,\"on\":true,\"none\":null,\"at\":{\"$$date\":\"1969-12-31T23:59:59.999Z\"},\"list\":[1,{\"a\":null}],\"bin\":{\"$$binary\":{\"base64\":\"Af8=\",\"subType\":\"00\"}},\"re\":{\"$$regularExpression\":{\"pattern\":\"^a\",\"options\":\"i\"}},\"ts\":{\"$$timestamp\":{\"t\":7,\"i\":2}}}"
+}
+
+test "broken documents are refused, not followed" {
+    let all: Vec<Vec<u8>> = [[5u8, 0, 0, 0], [200u8, 0, 0, 0, 0], [12u8, 0, 0, 0, 2, 'a', 0, 99, 0, 0, 0, 0]]
+    for bad in all {
+        let at: u64 = 0
+        let refused = try { let _ = read_doc(bad.view_of(), mut at)?; false } catch { Fault { .. } => true }
+        assert refused
+    }
+}
+
+test "decimals keep every digit" {
+    for t in ["0", "1", "-1", "0.5", "12345678.0123456789", "-0.000001", "9999999999999999999999999999999999", "1.10", "1E+3", "1.5E-10", "Infinity", "-Infinity", "NaN"] {
+        let .Some(.Decimal { lo, hi }) = decimal_of(t) else { assert false; return }
+        assert decimal_text(lo, hi) == t
+    }
+    assert decimal_of("12345678901234567890123456789012345") is .None
+    assert decimal_of("1x") is .None
+}
+
+test "dates read as written" {
+    assert date_of("1970-01-01") == .Some(0)
+    assert date_of("2026-02-03 04:05:06.789") == .Some(1770091506789)
+    assert date_of("2026-02-03T04:05:06+02:00") == .Some(1770084306000)
+    assert date_of("9999-12-31T23:59:59.999Z") == .Some(253402300799999)
+    assert date_of("yesterday") is .None
+    assert date_text(1770091506789) == "2026-02-03T04:05:06.789Z"
+    assert date_text(253402300799999) == "9999-12-31T23:59:59.999Z"
+}

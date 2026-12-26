@@ -1,0 +1,451 @@
+/// BSON, MongoDB's binary documents: reading them, writing them, and showing them as text.
+///
+/// Text is relaxed extended JSON inside cells, and mongosh's own words (`ObjectId("…")`) in statements.
+namespace snom
+
+pub enum Bson {
+    Null
+    Bool { on: bool }
+    Int { n: i32 }
+    Long { n: i64 }
+    Double { x: f64 }
+    Decimal { lo: u64, hi: u64 }
+    Text { s: str }
+    Doc { fields: Vec<(str, Bson)> }
+    List { items: Vec<Bson> }
+    /// Twelve bytes.
+    Id { raw: Vec<u8> }
+    /// Milliseconds since 1970.
+    Date { ms: i64 }
+    Binary { sort: u8, raw: Vec<u8> }
+    Regex { pattern: str, flags: str }
+    Stamp { seconds: u32, count: u32 }
+    Code { s: str }
+    Min
+    Max
+}
+
+pub fn bson_text(s: str) -> Bson { .Text { s: s.clone() } }
+
+/// A field of a document. Nothing when it is missing, or when this is no document.
+pub fn Bson.at(b: Bson, name: str) -> Option<Bson> {
+    if b is .Doc(fields) { for f in fields { if f.0 == name { return .Some(f.1.clone()) } } }
+    .None
+}
+
+/// A field as text, or nothing at all.
+pub fn Bson.word(b: Bson, name: str) -> str { if b.at(name) is .Some(.Text(s)) { s.clone() } else { "" } }
+
+/// A field as a whole number.
+pub fn Bson.count(b: Bson, name: str) -> Option<i64> {
+    match b.at(name) {
+        .Some(.Int(n)) => .Some(n.to_i64())
+        .Some(.Long(n)) => .Some(n)
+        .Some(.Double(x)) => .Some(x.to_i64())
+        _ => .None
+    }
+}
+
+pub fn Bson.items(b: Bson) -> Vec<Bson> {
+    match b { .List(items) => items.clone(), _ => [] }
+}
+
+// ---- Writing ----
+
+pub fn Bson.encode(b: Bson) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    put_bson(mut out, b)
+    out.view_of().to_vec()
+}
+
+priv fn put_cstr(mut out: std.bytes.Bytes, s: str) {
+    // A NUL would end the name early.
+    let b: [u8] = s
+    for c in b { if c != 0 { out.push_byte(c) } }
+    out.push_byte(0)
+}
+
+priv fn put_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le((s.len() + 1).to_u32())
+    out.push_str(s)
+    out.push_byte(0)
+}
+
+priv fn put_i32(mut out: std.bytes.Bytes, n: i32) { out.push_u32_le(n.to_u32()) }
+
+priv fn put_field(mut out: std.bytes.Bytes, name: str, b: Bson) {
+    out.push_byte(match b {
+        .Double { .. } => 1u8, .Text { .. } => 2u8, .Doc { .. } => 3u8, .List { .. } => 4u8, .Binary { .. } => 5u8, .Id { .. } => 7u8
+        .Bool { .. } => 8u8, .Date { .. } => 9u8, .Null => 10u8, .Regex { .. } => 11u8, .Code { .. } => 13u8, .Int { .. } => 16u8
+        .Stamp { .. } => 17u8, .Long { .. } => 18u8, .Decimal { .. } => 19u8, .Min => 255u8, .Max => 127u8
+    })
+    put_cstr(mut out, name)
+    put_bson(mut out, b)
+}
+
+priv fn put_bson(mut out: std.bytes.Bytes, b: Bson) {
+    match b {
+        .Null | .Min | .Max => {}
+        .Bool(on) => out.push_byte(if on { 1 } else { 0 })
+        .Int(n) => put_i32(mut out, n)
+        .Long(n) => out.push_u64_le(n.to_u64())
+        .Double(x) => out.push_u64_le(x.to_bits())
+        .Decimal { lo, hi } => { out.push_u64_le(lo); out.push_u64_le(hi) }
+        .Text(s) => put_string(mut out, s)
+        .Code(s) => put_string(mut out, s)
+        .Id(raw) => out.push_bytes(raw.view_of())
+        .Date(ms) => out.push_u64_le(ms.to_u64())
+        .Binary { sort, raw } => { out.push_u32_le(raw.len().to_u32()); out.push_byte(sort); out.push_bytes(raw.view_of()) }
+        .Regex { pattern, flags } => { put_cstr(mut out, pattern); put_cstr(mut out, flags) }
+        .Stamp { seconds, count } => { out.push_u32_le(count); out.push_u32_le(seconds) }
+        .Doc(fields) => {
+            let at = out.len()
+            out.push_u32_le(0)
+            for f in fields { put_field(mut out, f.0, f.1) }
+            out.push_byte(0)
+            out.put_u32_le(at, (out.len() - at).to_u32())
+        }
+        .List(items) => {
+            let at = out.len()
+            out.push_u32_le(0)
+            for i in 0..items.len() { put_field(mut out, "${i}", items[i]) }
+            out.push_byte(0)
+            out.put_u32_le(at, (out.len() - at).to_u32())
+        }
+    }
+}
+
+// ---- Reading ----
+
+pub fn le32(b: [u8], at: u64) -> u64 fails { Fault } {
+    if at + 4 > b.len() { fail Fault.odd("a short document") }
+    b[at].to_u64() | (b[at + 1].to_u64() << 8) | (b[at + 2].to_u64() << 16) | (b[at + 3].to_u64() << 24)
+}
+
+priv fn le64(b: [u8], at: u64) -> u64 fails { Fault } { le32(b, at)? | (le32(b, at + 4)? << 32) }
+
+priv fn read_cstr(b: [u8], mut at: u64) -> str fails { Fault } {
+    let from = at
+    while at < b.len() && b[at] != 0 { at += 1 }
+    if at >= b.len() { fail Fault.odd("a name that never ends") }
+    let s = std.text.from_utf8_lossy(b[from..at])
+    at += 1
+    s
+}
+
+priv fn read_string(b: [u8], mut at: u64) -> str fails { Fault } {
+    let n = le32(b, at)?
+    if n == 0 || at + 4 + n > b.len() { fail Fault.odd("a text that is too long") }
+    let s = std.text.from_utf8_lossy(b[at + 4..at + 3 + n])
+    at += 4 + n
+    s
+}
+
+/// Reads the document that starts at `at`, and moves past it.
+pub fn read_doc(b: [u8], mut at: u64) -> Bson fails { Fault } { .Doc { fields: read_fields(b, mut at, 0)? } }
+
+priv fn read_fields(b: [u8], mut at: u64, deep: u64) -> Vec<(str, Bson)> fails { Fault } {
+    if deep > 200 { fail Fault.odd("a document nested too deeply") }
+    let size = le32(b, at)?
+    let end = at + size
+    if size < 5 || end > b.len() { fail Fault.odd("a document of ${size} bytes") }
+    at += 4
+    let out: Vec<(str, Bson)> = []
+    while at < end - 1 {
+        let tag = b[at]
+        at += 1
+        let name = read_cstr(b, mut at)?
+        let v = read_value(b, mut at, tag, deep)?
+        out.push((name, v))
+    }
+    if at != end - 1 || b[at] != 0 { fail Fault.odd("a document that ends in the wrong place") }
+    at = end
+    out
+}
+
+priv fn read_value(b: [u8], mut at: u64, tag: u8, deep: u64) -> Bson fails { Fault } {
+    match tag {
+        1 => { let v = le64(b, at)?; at += 8; .Double { x: std.f64.from_bits(v) } }
+        2 => .Text { s: read_string(b, mut at)? }
+        3 => .Doc { fields: read_fields(b, mut at, deep + 1)? }
+        4 => { let fields = read_fields(b, mut at, deep + 1)?; let items: Vec<Bson> = []; for f in move fields { items.push(f.1) }; .List { items } }
+        5 => {
+            let n = le32(b, at)?
+            if at + 5 + n > b.len() { fail Fault.odd("binary that is too long") }
+            let v: Bson = .Binary { sort: b[at + 4], raw: b[at + 5..at + 5 + n].to_vec() }
+            at += 5 + n
+            v
+        }
+        6 | 10 => .Null
+        7 => { if at + 12 > b.len() { fail Fault.odd("a short id") }; let v: Bson = .Id { raw: b[at..at + 12].to_vec() }; at += 12; v }
+        8 => { if at >= b.len() { fail Fault.odd("a short document") }; let on = b[at] != 0; at += 1; .Bool { on } }
+        9 => { let v = le64(b, at)?; at += 8; .Date { ms: v.to_i64() } }
+        11 => { let pattern = read_cstr(b, mut at)?; .Regex { pattern, flags: read_cstr(b, mut at)? } }
+        12 => { let _ = read_string(b, mut at)?; at += 12; .Null }
+        13 | 14 => .Code { s: read_string(b, mut at)? }
+        15 => { let from = at + 4; let n = le32(b, at)?; let s = read_string(b, mut from)?; at += n; .Code { s } }
+        16 => { let v = le32(b, at)?; at += 4; .Int { n: v.to_i32() } }
+        17 => { let count = le32(b, at)?; let seconds = le32(b, at + 4)?; at += 8; .Stamp { seconds: seconds.to_u32(), count: count.to_u32() } }
+        18 => { let v = le64(b, at)?; at += 8; .Long { n: v.to_i64() } }
+        19 => { let lo = le64(b, at)?; let hi = le64(b, at + 8)?; at += 16; .Decimal { lo, hi } }
+        127 => .Max
+        255 => .Min
+        _ => fail Fault.odd("a value of type ${tag}")
+    }
+}
+
+// ---- Decimals ----
+
+/// The text of a 128-bit decimal, as the standard writes it.
+pub fn decimal_text(lo: u64, hi: u64) -> str {
+    let minus = if hi >> 63 == 1 { "-" } else { "" }
+    let five = (hi >> 58) & 31
+    if five == 30 { return "${minus}Infinity" }
+    if five == 31 { return "NaN" }
+    let raw: u64 = 0
+    let top: u64 = 0
+    if ((hi >> 61) & 3) == 3 { raw = (hi >> 47) & 0x3FFF; top = 0 } else { raw = (hi >> 49) & 0x3FFF; top = hi & 0x1FFFFFFFFFFFF }
+    let low = if ((hi >> 61) & 3) == 3 { 0u64 } else { lo }
+    let limbs: [u64; 4] = [top >> 32, top & 0xFFFFFFFF, low >> 32, low & 0xFFFFFFFF]
+    let digits: Vec<u8> = []
+    while limbs[0] | limbs[1] | limbs[2] | limbs[3] != 0 {
+        let rest: u64 = 0
+        for i in 0..4u64 { let v = (rest << 32) | limbs[i]; limbs[i] = v / 10; rest = v % 10 }
+        digits.push(rest.to_u8() + '0')
+    }
+    if digits.is_empty() { digits.push('0') }
+    let n = digits.len().to_i64()
+    let power = raw.to_i64() - 6176
+    let out = minus.clone()
+    let point = n + power
+    if power <= 0 && point > -6 {
+        if point <= 0 { out.push("0."); for _ in 0..(0 - point) { out.push("0") } }
+        for i in 0..n { if i == point && i > 0 { out.push(".") }; out.push_byte(digits[(n - 1 - i).to_u64()]) }
+        return out
+    }
+    out.push_byte(digits[digits.len() - 1])
+    if n > 1 { out.push("."); for i in 1..n { out.push_byte(digits[(n - 1 - i).to_u64()]) } }
+    let e = point - 1
+    out.push(if e >= 0 { "E+${e}" } else { "E${e}" })
+    out
+}
+
+/// Reads a decimal of up to 34 digits. Nothing when it does not fit, rather than rounding it.
+pub fn decimal_of(text: str) -> Option<Bson> {
+    let t = text.trim()
+    let i: u64 = 0
+    let minus = t.starts_with("-")
+    if minus || t.starts_with("+") { i = 1 }
+    let sign: u64 = if minus { 1u64 << 63 } else { 0 }
+    let low = std.text.ascii_lower_str("${t[i..]}")
+    if low == "infinity" || low == "inf" { return .Some(.Decimal { lo: 0, hi: sign | (30u64 << 58) }) }
+    if low == "nan" { return .Some(.Decimal { lo: 0, hi: 31u64 << 58 }) }
+    let limbs: [u64; 4] = [0u64; 4]
+    let digits: u64 = 0
+    let any = false
+    let power: i64 = 0
+    let point = false
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == '.' && !point { point = true; i += 1; continue }
+        if c < '0' || c > '9' { break }
+        any = true
+        if digits > 0 || c != '0' { digits += 1 }
+        if digits > 34 { return .None }
+        let carry = (c - '0').to_u64()
+        let k: u64 = 4
+        while k > 0 { k -= 1; let v = limbs[k] * 10 + carry; limbs[k] = v & 0xFFFFFFFF; carry = v >> 32 }
+        if point { power -= 1 }
+        i += 1
+    }
+    if !any { return .None }
+    if i < t.len() {
+        if t.byte(i) != 'e' && t.byte(i) != 'E' { return .None }
+        let e = try { std.num.parse_i64("${t[i + 1..]}".replace("+", ""))? } catch { _ => return .None }
+        if e > 7000 || e < -7000 { return .None }
+        power += e
+    }
+    if power < -6176 || power > 6111 { return .None }
+    let raw = (power + 6176).to_u64()
+    .Some(.Decimal { lo: (limbs[2] << 32) | limbs[3], hi: sign | (raw << 49) | (limbs[0] << 32) | limbs[1] })
+}
+
+// ---- Dates ----
+
+priv fn two(n: i64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+/// Milliseconds since 1970 as `2026-02-03T04:05:06.789Z`.
+pub fn date_text(ms: i64) -> str {
+    let day = ms.div_floor(86_400_000)
+    let rest = ms - day * 86_400_000
+    if day < -719162 || day > 2932896 { return "${ms}" }
+    let d = std.time.format_date(std.time.civil_from_days(day))
+    let milli = rest % 1000
+    let tail = if milli == 0 { "" } else if milli < 10 { ".00${milli}" } else if milli < 100 { ".0${milli}" } else { ".${milli}" }
+    "${d}T${two(rest / 3_600_000)}:${two(rest / 60_000 % 60)}:${two(rest / 1000 % 60)}${tail}Z"
+}
+
+/// Reads a date, a date and time, with or without a zone. Without one it is UTC.
+pub fn date_of(text: str) -> Option<i64> {
+    let b: [u8] = text.trim()
+    if b.len() < 10 || b[4] != '-' || b[7] != '-' { return .None }
+    let year = number_at(b, 0, 4)
+    let month = number_at(b, 5, 2)
+    let day = number_at(b, 8, 2)
+    if year < 0 || month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    let ms = days_from(year, month, day) * 86_400_000
+    if b.len() == 10 { return .Some(ms) }
+    if b.len() < 16 || b[10] != 'T' && b[10] != ' ' || b[13] != ':' { return .None }
+    let hour = number_at(b, 11, 2)
+    let minute = number_at(b, 14, 2)
+    if hour < 0 || hour > 24 || minute < 0 || minute > 59 { return .None }
+    ms += hour * 3_600_000 + minute * 60_000
+    let i: u64 = 16
+    if i < b.len() && b[i] == ':' {
+        let second = number_at(b, 17, 2)
+        if second < 0 || second > 60 { return .None }
+        ms += second * 1000
+        i = 19
+        if i < b.len() && b[i] == '.' {
+            i += 1
+            let worth: i64 = 100
+            while i < b.len() && b[i] >= '0' && b[i] <= '9' { ms += (b[i] - '0').to_i64() * worth; worth = worth / 10; i += 1 }
+        }
+    }
+    if i == b.len() { return .Some(ms) }
+    if b[i] == 'Z' && i + 1 == b.len() { return .Some(ms) }
+    if b[i] != '+' && b[i] != '-' { return .None }
+    let h = number_at(b, i + 1, 2)
+    let m = if b.len() == i + 6 { number_at(b, i + 4, 2) } else if b.len() == i + 5 { number_at(b, i + 3, 2) } else { 0 }
+    if h < 0 || m < 0 { return .None }
+    let shift = (h * 60 + m) * 60_000
+    .Some(if b[i] == '+' { ms - shift } else { ms + shift })
+}
+
+/// `n` digits as a number, or -1.
+priv fn number_at(b: [u8], at: u64, n: u64) -> i64 {
+    if at + n > b.len() { return -1 }
+    let v: i64 = 0
+    for c in b[at..at + n] { if c < '0' || c > '9' { return -1 }; v = v * 10 + (c - '0').to_i64() }
+    v
+}
+
+/// Days since 1970 for a day in the calendar.
+pub fn days_from(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y.div_floor(400)
+    let of_era = y - era * 400
+    let shifted = if month > 2 { month - 3 } else { month + 9 }
+    let of_year = (153 * shifted + 2) / 5 + day - 1
+    era * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719468
+}
+
+// ---- Showing ----
+
+/// The name of a value's type, as MongoDB says it.
+pub fn Bson.type_name(b: Bson) -> str {
+    match b {
+        .Null => "null", .Bool { .. } => "bool", .Int { .. } => "int", .Long { .. } => "long", .Double { .. } => "double", .Decimal { .. } => "decimal"
+        .Text { .. } => "string", .Doc { .. } => "object", .List { .. } => "array", .Id { .. } => "objectId", .Date { .. } => "date"
+        .Binary { sort, raw } => if sort == 4 && raw.len() == 16 { "uuid" } else { "binData" }
+        .Regex { .. } => "regex", .Stamp { .. } => "timestamp", .Code { .. } => "javascript", .Min => "minKey", .Max => "maxKey"
+    }
+}
+
+pub fn bson_kind(type_name: str) -> u8 {
+    match type_name { "int" | "long" | "double" | "decimal" => NUMBER, "bool" => BOOL, "date" => TIME, "object" | "array" => JSON, "binData" => BYTES, _ => TEXT }
+}
+
+pub fn double_text(x: f64) -> str {
+    if x != x { return "NaN" }
+    if x > 1.7976931348623157e308 { return "Infinity" }
+    if x < -1.7976931348623157e308 { return "-Infinity" }
+    let s = ""
+    std.text.push_f64_shortest_compact(mut s, x)
+    s
+}
+
+/// `61f0c404-5cb3-11e7-907b-a6006ad3dba0` from sixteen bytes.
+pub fn uuid_text(raw: [u8]) -> str {
+    let h = std.enc.hex_str(raw)
+    if h.len() != 32 { return h }
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
+/// Puts a value into the next cell of a row.
+pub fn Rows.put_bson(mut r: Rows, b: Bson) {
+    match b {
+        .Null => r.put_null()
+        .Text(s) => r.put_str(TEXT, s)
+        .Id(raw) => r.put_str(TEXT, std.enc.hex_str(raw.view_of()))
+        .Bool(on) => r.put_str(BOOL, if on { "true" } else { "false" })
+        .Int(n) => r.put_str(NUMBER, "${n}")
+        .Long(n) => r.put_str(NUMBER, "${n}")
+        .Double(x) => r.put_str(NUMBER, double_text(x))
+        .Decimal { lo, hi } => r.put_str(NUMBER, decimal_text(lo, hi))
+        .Date(ms) => r.put_str(TIME, date_text(ms))
+        .Binary { sort, raw } => if sort == 4 && raw.len() == 16 { r.put_str(TEXT, uuid_text(raw.view_of())) } else { r.put_bytes(raw.view_of()) }
+        .Regex { pattern, flags } => r.put_str(TEXT, "/${pattern}/${flags}")
+        .Stamp { seconds, count } => r.put_str(TEXT, "Timestamp(${seconds}, ${count})")
+        .Code(s) => r.put_str(TEXT, s)
+        .Min => r.put_str(TEXT, "MinKey")
+        .Max => r.put_str(TEXT, "MaxKey")
+        _ => { let s = ""; push_json(mut s, b); r.put_str(JSON, s) }
+    }
+}
+
+/// A text as JSON writes it, quotes and all.
+pub fn push_json_text(mut out: str, text: str) {
+    out.push("\"")
+    let from: u64 = 0
+    let b: [u8] = text
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 32 && c != '"' && c != '\\' { continue }
+        out.push(text[from..i])
+        from = i + 1
+        match c { '"' => out.push("\\\""), '\\' => out.push("\\\\"), '\n' => out.push("\\n"), '\r' => out.push("\\r"), '\t' => out.push("\\t"), _ => out.push("\\u${std.text.fmt_hex_u64(c.to_u64(), 4)}") }
+    }
+    out.push(text[from..])
+    out.push("\"")
+}
+
+/// Relaxed extended JSON: plain where JSON has the type, `{"$oid": …}` where it has not.
+pub fn push_json(mut out: str, b: Bson) {
+    match b {
+        .Null => out.push("null")
+        .Bool(on) => out.push(if on { "true" } else { "false" })
+        .Int(n) => out.push("${n}")
+        // Beyond this, other JSON readers would round it.
+        .Long(n) => if n > 9007199254740992 || n < -9007199254740992 { out.push("{\"$$numberLong\":\"${n}\"}") } else { out.push("${n}") }
+        .Double(x) => { let t = double_text(x); if t.contains("N") || t.contains("I") { out.push("{\"$$numberDouble\":\"${t}\"}") } else { out.push(t) } }
+        .Decimal { lo, hi } => out.push("{\"$$numberDecimal\":\"${decimal_text(lo, hi)}\"}")
+        .Text(s) => push_json_text(mut out, s)
+        .Id(raw) => out.push("{\"$$oid\":\"${std.enc.hex_str(raw.view_of())}\"}")
+        .Date(ms) => out.push("{\"$$date\":\"${date_text(ms)}\"}")
+        .Binary { sort, raw } => {
+            if sort == 4 && raw.len() == 16 { out.push("{\"$$uuid\":\"${uuid_text(raw.view_of())}\"}") }
+            else { out.push("{\"$$binary\":{\"base64\":\"${std.enc.base64_str(raw.view_of(), .Standard)}\",\"subType\":\"${std.text.fmt_hex_u64(sort.to_u64(), 2)}\"}}") }
+        }
+        .Regex { pattern, flags } => { out.push("{\"$$regularExpression\":{\"pattern\":"); push_json_text(mut out, pattern); out.push(",\"options\":"); push_json_text(mut out, flags); out.push("}}") }
+        .Stamp { seconds, count } => out.push("{\"$$timestamp\":{\"t\":${seconds},\"i\":${count}}}")
+        .Code(s) => { out.push("{\"$$code\":"); push_json_text(mut out, s); out.push("}") }
+        .Min => out.push("{\"$$minKey\":1}")
+        .Max => out.push("{\"$$maxKey\":1}")
+        .Doc(fields) => {
+            out.push("{")
+            for i in 0..fields.len() {
+                if i > 0 { out.push(",") }
+                push_json_text(mut out, fields[i].0)
+                out.push(":")
+                push_json(mut out, fields[i].1)
+            }
+            out.push("}")
+        }
+        .List(items) => {
+            out.push("[")
+            for i in 0..items.len() { if i > 0 { out.push(",") }; push_json(mut out, items[i]) }
+            out.push("]")
+        }
+    }
+}

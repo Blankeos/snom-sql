@@ -1,0 +1,48 @@
+namespace snom
+
+priv fn shown(text: str) -> str fails { Fault } { let s = ""; push_json(mut s, read_bson(text, 5)?); s }
+
+test "values are read the way mongosh writes them" {
+    assert shown("{a: 1, 'b': [1.5, -2, 3000000000,], \"c\": {d: null}, }")? == "{\"a\":1,\"b\":[1.5,-2,3000000000],\"c\":{\"d\":null}}"
+    assert shown("ObjectId('65a1b2c3d4e5f60718293a4b')")? == "{\"$$oid\":\"65a1b2c3d4e5f60718293a4b\"}"
+    assert shown("{$$oid: '65a1b2c3d4e5f60718293a4b'}")? == "{\"$$oid\":\"65a1b2c3d4e5f60718293a4b\"}"
+    assert shown("new Date()")? == "{\"$$date\":\"1970-01-01T00:00:00.005Z\"}"
+    assert shown("[ISODate('2026-02-03'), /^a\\/b/i, Infinity, -Infinity, NumberDecimal('1.10')]")? == "[{\"$$date\":\"2026-02-03T00:00:00Z\"},{\"$$regularExpression\":{\"pattern\":\"^a\\\\/b\",\"options\":\"i\"}},{\"$$numberDouble\":\"Infinity\"},{\"$$numberDouble\":\"-Infinity\"},{\"$$numberDecimal\":\"1.10\"}]"
+    assert shown("'\\u00e9\\n\\ud83d\\ude00 // no note'")? == "\"é\\n😀 // no note\""
+    assert shown("{ // a note\n a: /* b */ 2 }")? == "{\"a\":2}"
+    assert shown("{$$regex: 'x', $$options: 'i'}")? == "{\"$$regex\":\"x\",\"$$options\":\"i\"}"
+    assert shown("UUID('61f0c404-5cb3-11e7-907b-a6006ad3dba0')")? == "{\"$$uuid\":\"61f0c404-5cb3-11e7-907b-a6006ad3dba0\"}"
+}
+
+test "a mistake is pointed at" {
+    let at: u64 = 0
+    try { let _ = read_mongo("db.a.find({b: c})", 0)? } catch { f => { at = f.at } }
+    assert at == 15
+    for bad in ["db.a", "find()", "db.a.find({a: })", "db.a.find(", "db.a.find('x)", "db.a.find(x => 1)", "db.a.find() db"] {
+        let refused = try { let _ = read_mongo(bad, 0)?; false } catch { Fault { .. } => true }
+        assert refused
+    }
+}
+
+test "lines are taken apart into calls" {
+    let l = read_mongo("db.fs.files.find({a: 1}, {b: 1})\n  .sort({a: -1})\n  .limit(5);", 0)?
+    assert l.coll == "fs.files"
+    assert l.calls.len() == 3 && l.calls[0].args.len() == 2 && l.calls[2].name == "limit"
+    assert read_mongo("db.getCollection('odd name').drop()", 0)?.coll == "odd name"
+    assert read_mongo("db['x'].drop()", 0)?.coll == "x"
+    assert read_mongo("db.runCommand({ping: 1})", 0)?.coll == ""
+    assert read_mongo("show collections", 0)?.calls[0].name == "show"
+}
+
+test "what is typed becomes a value of the column's type" {
+    assert mongo_literal("string", TEXT, "5") == "\"5\""
+    assert mongo_literal("int", NUMBER, "5") == "5"
+    assert mongo_literal("long", NUMBER, "5") == "NumberLong(\"5\")"
+    assert mongo_literal("double", NUMBER, "5") == "Double(\"5\")"
+    assert mongo_literal("date", TIME, "2026-02-03") == "ISODate(\"2026-02-03\")"
+    assert mongo_literal("object", JSON, "{a: 1}") == "{a: 1}"
+    assert mongo_literal("object", JSON, "{a: ") == "\"{a: \""
+    assert mongo_path("people") == "db.people"
+    assert mongo_path("a b") == "db.getCollection(\"a b\")"
+    assert regex_text("a.b$$é") == "a\\.b\\$$é"
+}
