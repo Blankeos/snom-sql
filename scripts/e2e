@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Drives the app off screen with real keys, then looks at the database and the saved files to see what truly happened."""
+import json, os, pathlib, sqlite3, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+root = pathlib.Path(__file__).resolve().parent.parent
+binary = os.environ.get("SNOM_BIN", str(root / "build/dev"))
+top = pathlib.Path(tempfile.mkdtemp(prefix="snom-e2e."))
+sample = (root / "scripts/sample.sql").read_text()
+
+
+class Desk:
+    """A database, a settings folder and what the app said, for one case."""
+
+    def __init__(self, folder, **profile):
+        self.dir = top / folder
+        self.home = self.dir / "home"
+        self.home.mkdir(parents=True)
+        self.path = self.dir / "shop.db"
+        with sqlite3.connect(self.path) as db:
+            db.executescript(sample)
+        if profile:
+            (self.home / "connections.json").write_text(json.dumps([{"id": 1, "engine": "Sqlite", "path": str(self.path), **profile}]))
+
+    def play(self, *steps, open=None):
+        script = self.dir / "steps"
+        script.write_text("\n".join(["idle", *steps, ""]))
+        out = subprocess.run([binary, "--home", str(self.home), "--watch", str(self.dir), "--press", str(script), *(open or [str(self.path)])],
+                             capture_output=True, text=True, timeout=40)
+        self.said = out.stdout.splitlines()
+        self.err = out.stderr
+        return self.said
+
+    def ask(self, sql):
+        db = sqlite3.connect(self.path)
+        try:
+            return db.execute(sql).fetchall()
+        finally:
+            db.close()
+
+
+def keys(*names):
+    return [f"key {n}" for n in names]
+
+
+def table(name):
+    return ["key cmd+p", f"type {name}", "key enter", "idle"]
+
+
+def run(sql):
+    return ["key cmd+t", f"type {sql}", "key cmd+enter", "idle", "wait 60"]
+
+
+NEW_NAME = [*table("customers"), *keys("right", "enter", "cmd+a"), "type O'Brien; -- ?", "key enter"]
+
+
+def edit_waits():
+    d = Desk("waits")
+    said = d.play(*NEW_NAME, "say", "key cmd+s", "wait 80", "say")
+    assert "draft=1" in said[0] and "sheet" in said[1], said
+    assert d.ask("select count(*) from customers where name like 'O''Brien%'") == [(0,)], "saved without being asked"
+
+
+def edit_saves():
+    d = Desk("saves")
+    said = d.play(*NEW_NAME, "key cmd+s", "wait 80", "key cmd+enter", "idle", "wait 60", "say")
+    assert "1 row saved" in said[0] and "draft=0" in said[0], said
+    assert d.ask("select id from customers where name = 'O''Brien; -- ?'") == [(1,)]
+
+
+def edit_undone():
+    said = Desk("undone").play(*NEW_NAME, "key cmd+z", "say")
+    assert "draft=0" in said[0], said
+
+
+def delete_row():
+    d = Desk("deletes")
+    d.play(*table("customers"), *keys("down", "cmd+back", "cmd+s"), "wait 80", "key cmd+enter", "idle", "wait 60")
+    # Something points at that customer, and the app turns foreign keys on.
+    left = d.ask("select count(*) from customers where id = 2")[0][0]
+    used = d.ask("select count(*) from orders where customer_id = 2")[0][0]
+    assert left == (1 if used else 0), (left, used)
+
+
+def failed_batch():
+    """Two changes, one of them impossible: neither may stay."""
+    d = Desk("batch")
+    d.play(*NEW_NAME, *keys("down", "right", "enter", "cmd+a"), "type person9@example.com", *keys("enter", "cmd+s"), "wait 80", "key cmd+enter", "idle", "wait 60", "say")
+    assert d.ask("select count(*) from customers where name like 'O''Brien%'") == [(0,)], "half a batch was saved"
+
+
+def drop_asks():
+    d = Desk("drop")
+    said = d.play(*run("drop table order_items"), "say", "key esc", "wait 60", "say")
+    assert "sheet" in said[0] and "sheet" not in said[1], said
+    assert d.ask("select count(*) from order_items")[0][0] > 0
+
+
+def drop_agreed():
+    d = Desk("agreed")
+    d.play(*run("drop table order_items"), "key cmd+enter", "idle", "wait 60")
+    assert d.ask("select count(*) from sqlite_master where name = 'order_items'") == [(0,)]
+
+
+def wide_delete_asks():
+    d = Desk("wide")
+    said = d.play(*run("update orders set total = 0"), "say")
+    assert "sheet" in said[0], said
+    assert d.ask("select count(*) from orders where total = 0") == [(0,)]
+
+
+def production_asks():
+    d = Desk("production", stage="Production")
+    said = d.play(*run("insert into products (name, price) values ('x', 1)"), "say")
+    assert "sheet" in said[0], said
+    assert d.ask("select count(*) from products where name = 'x'") == [(0,)]
+
+
+def read_only():
+    d = Desk("readonly", read_only=True)
+    d.play(*run("insert into products (name, price) values ('x', 1)"), "key cmd+enter", "idle", "wait 60",
+           *run("with a as (select 1) delete from order_items"), "key cmd+enter", "idle", *NEW_NAME, "key cmd+s", "wait 80", "key cmd+enter", "idle", "say")
+    assert d.ask("select count(*) from products where name = 'x'") == [(0,)]
+    assert d.ask("select count(*) from order_items")[0][0] > 0
+    assert d.ask("select count(*) from customers where name like 'O''Brien%'") == [(0,)]
+
+
+def paging():
+    said = Desk("paging").play(*table("orders"), "say", "key end", "idle", "wait 60", "say")
+    assert "rows=500" in said[0] and "total=5000" in said[0] and "rows=1000" in said[1], said
+
+
+def mistakes():
+    said = Desk("mistakes").play(*run("select * frm orders"), "say")
+    assert "error=" in said[0], said
+
+
+def several():
+    said = Desk("several").play("key cmd+t", "type select 1; select 2, 3", "key shift+cmd+enter", "idle", "wait 60", "say")
+    assert "cols=2" in said[0] and "cell=2" in said[0], said
+
+
+def imports():
+    d = Desk("imports")
+    csv = d.dir / "in.csv"
+    csv.write_text('id,name,email,city,vip\n901,Zed Test,zed@example.com,Oslo,true\n902,"Quote ""Q""",q@example.com,,false\n')
+    said = d.play(*table("customers"), f"drop {csv}", "wait 100", "say", "key cmd+enter", "idle", "wait 60", "say")
+    assert "sheet" in said[0], said
+    assert d.ask("select name, city from customers where id > 900 order by id") == [("Zed Test", "Oslo"), ('Quote "Q"', None)], said
+
+
+def structure():
+    d = Desk("structure")
+    d.play(*run("alter table products add column maker text default 'us'"), "key cmd+enter", "idle", "wait 60", *table("products"), "say")
+    assert "maker" in [r[1] for r in d.ask("pragma table_info(products)")]
+    assert "cols=6" in d.said[0], d.said
+
+
+def comes_back():
+    d = Desk("back", name="Shop")
+    d.play(*table("orders"), *run("select 42 as answer"), "wait 1500")
+    said = d.play("say")
+    assert "tabs=2 tab=Query 2" in said[0], said
+
+
+def keeps_no_password():
+    d = Desk("secret")
+    d.play("key cmd+n", "wait 80", "type postgres://me:hunter2@127.0.0.1:9/shop", "wait 60", "key cmd+enter", "idle", "wait 1500", "say", open=["--"])
+    found = [str(p) for p in d.home.rglob("*") if p.is_file() and b"hunter2" in p.read_bytes()]
+    assert (d.home / "connections.json").exists() and not found, found
+    assert "hunter2" not in "\n".join(d.said) + d.err
+
+
+def asks_an_agent():
+    """The answer lands in the editor, and nothing runs until the person runs it."""
+    d = Desk("agent", stage="Development")
+    (d.home / "settings.json").write_text(json.dumps({"helper": {"kind": "Agent", "command": f"python3 {root}/scripts/fake/agent.py fine {d.dir}/agent.log", "base": "", "model": ""}}))
+    said = d.play("key cmd+j", "wait 60", "type newest orders", "key enter", "idle", "wait 1500", "say", "key enter", "wait 100", "say", "key cmd+enter", "idle", "wait 60", "say")
+    assert "ask=" in said[0] and "rows=0" in said[0], said
+    assert "ask=" not in said[1] and "rows=0" in said[1], said
+    log = (d.dir / "agent.log").read_text()
+    assert "customer_id" in log and "example.com" not in log and str(d.path) not in log, "more was sent than names"
+
+
+def closed_port():
+    said = Desk("closed").play("say", open=["postgres://me@127.0.0.1:9/shop"])
+    assert "up=false" in said[0] and "Nothing is listening" in said[0], said
+
+
+def broken_file():
+    d = Desk("broken")
+    d.path.write_bytes(b"this is not a database at all" * 99)
+    said = d.play("say")
+    assert "up=true" in said[0] or "fault=" in said[0], said
+
+
+def try_one(case):
+    try:
+        case()
+        return f"ok   {case.__name__}"
+    except AssertionError as e:
+        return f"FAIL {case.__name__}: {e}"
+    except Exception as e:
+        return f"FAIL {case.__name__}: {type(e).__name__} {e}"
+
+
+cases = [edit_waits, edit_saves, edit_undone, delete_row, failed_batch, drop_asks, drop_agreed, wide_delete_asks, production_asks, read_only,
+         paging, mistakes, several, imports, structure, comes_back, keeps_no_password, asks_an_agent, closed_port, broken_file]
+if len(sys.argv) > 1:
+    cases = [c for c in cases if c.__name__ in sys.argv[1:]]
+with ThreadPoolExecutor(4) as pool:
+    lines = list(pool.map(try_one, cases))
+print("\n".join(lines))
+sys.exit(any(l.startswith("FAIL") for l in lines))
