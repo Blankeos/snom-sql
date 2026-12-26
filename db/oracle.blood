@@ -762,16 +762,16 @@ priv fn OraDb.login_head(mut d: OraDb, number: u64, user: str, mode: u64, pairs:
 pub fn OraDb.run(mut d: OraDb, sql: str, args: Vec<Option<str>>, limit: u64) -> Outcome needs { Line } fails { Fault } {
     let first = first_word(sql)
     let text = sql.trim().clone()
-    let block = first == "begin" || first == "declare" || first == "call"
-    // SQL*Plus's shorthand for a block of one call.
-    if first == "exec" || first == "execute" {
+    let block = first == "begin" || first == "declare"
+    // SQL*Plus's shorthand for a block of one call. CALL would lose the results of what it calls.
+    if first == "exec" || first == "execute" || first == "call" {
         if text.ends_with(";") { text = text[0..text.len() - 1].clone() }
         text = "BEGIN ${text[first.len()..].trim()}; END;"
         block = true
     }
     let done = Outcome { sql: sql.clone(), note: "Done" }
     // PL/SQL needs its last semicolon, and SQL may not have one.
-    let code = first == "begin" || first == "declare" || ora_makes_code(text)
+    let code = block || ora_makes_code(text)
     if code && !text.ends_with(";") { text = "${text};" }
     while !code && text.ends_with(";") { text = text[0..text.len() - 1].trim().clone() }
     if first == "commit" || first == "rollback" && !std.text.ascii_lower_str(text).contains(" to ") {
