@@ -1,0 +1,53 @@
+#!/bin/bash
+# Asks agents and servers that misbehave, and checks that nothing gets out and nothing stays behind.
+cd "$(dirname "$0")/.."
+bin=${SNOM_BIN:-build/dev}
+dir=$(mktemp -d); port=$((20000 + RANDOM % 20000)); bad=0
+# One agent leaves a link to this folder behind. Cleaning up must take the link and leave the folder.
+mkdir "$dir/outside"; echo keep >"$dir/outside/file"
+# Things that must never reach an agent.
+export PGPASSWORD=hunter2 DATABASE_URL=postgres://me:hunter2@db/shop OPENAI_API_KEY=sk-hunter2
+python3 scripts/fake/api.py $port "$dir/api.log" & api=$!
+trap 'kill $api 2>/dev/null' EXIT
+
+fail() { echo "FAIL $1"; bad=1; }
+check() { # name, what it must say, what it said
+    if grep -qF -- "$2" <<<"$3"; then echo "ok   $1"; else fail "$1: wanted “$2”, got: $(cut -c1-300 <<<"$3")"; fi
+}
+agent() { "$bin" --ask "python3 $PWD/scripts/fake/agent.py $1 $dir/$1.log" "newest orders" 2>&1; }
+said() { cat "$dir/$1.out"; }
+for how in fine v2 noise loud dies signin modes refuses hostile litter family stubborn endless; do agent $how >"$dir/$how.out" & jobs="$jobs $!"; done
+wait $jobs
+for how in fine v2 noise loud modes litter family stubborn; do check "$how answers" "ORDER BY placed_at DESC" "$(said $how)"; done
+check "dies: its last words are shown" "this agent is broken" "$(said dies)"
+check "signin is explained" "is not signed in" "$(said signin)"
+check "refuses" "did not want to answer" "$(said refuses)"
+check "hostile gets nothing" "SELECT 0 AS granted; -- hidden" "$(said hostile)"
+check "endless is cut off" "never ended" "$(said endless)"
+check "the careful mode is set" '"modeId": "read-only"' "$(sed 's/":"/": "/g' "$dir/modes.log")"
+check "it starts in an empty folder" '"files": []' "$(head -1 "$dir/fine.log")"
+[ -e /tmp/snom-fake-agent-was-here ] && fail "a file was written for the agent"
+if grep -l hunter2 "$dir"/*.log; then fail "a secret reached an agent"; else echo "ok   no secret reached an agent"; fi
+for how in family stubborn; do
+    for pid in $(grep -o '"kids": \[[^]]*' "$dir/$how.log" | grep -o '[0-9]*'); do kill -0 $pid 2>/dev/null && fail "$how left process $pid"; done
+done
+for log in "$dir"/*.log; do
+    room=$(grep -o '"cwd": "[^"]*' "$log" | head -1 | cut -c9-)
+    [ -n "$room" ] && [ -e "$room" ] && fail "$room was left behind"
+done
+[ -e "$dir/outside/file" ] || fail "a link was followed"
+
+ask() { SNOM_ASK_KEY=$2 "$bin" --ask "${3:-http://127.0.0.1:$port/v1}" "newest orders" "$1" 2>&1; }
+check "api streams" "ORDER BY placed_at DESC" "$(ask fine right)"
+check "api without a stream" "ORDER BY placed_at DESC" "$(ask whole right)"
+check "api with odd events" "ORDER BY placed_at DESC" "$(ask odd right)"
+check "api breaks halfway" "Provider disconnected" "$(ask breaks right)"
+check "api with a wrong key" "The key was refused" "$(ask fine sk-wrong)"
+[[ "$(ask fine sk-wrong)" == *sk-wrong* ]] && fail "the key was shown"
+check "api that moved is not followed" "sends you somewhere else" "$(ask moved right)"
+check "api with a web page" "answered with 502" "$(ask html right)"
+check "a key is not sent in the open" "not sent without https" "$(ask fine right http://192.0.2.1/v1)"
+check "nothing is sent in the open" "needs https" "$(ask fine "" http://192.0.2.1/v1)"
+check "nobody there" "127.0.0.1" "$(ask fine "" http://127.0.0.1:1/v1)"
+[ $bad = 0 ] && echo "all fine"
+exit $bad
