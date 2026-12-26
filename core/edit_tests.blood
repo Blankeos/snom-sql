@@ -17,7 +17,7 @@ test "an edit becomes one update by key, with its values apart" {
     assert o.len() == 1 && o[0].single
     assert o[0].sql == "UPDATE \"people\" SET \"name\" = $$1::text WHERE \"id\" = $$2::int4"
     assert o[0].args == [.Some("O'Neil"), .Some("7")]
-    assert o[0].preview(.Postgres) == "UPDATE \"people\" SET \"name\" = 'O''Neil'::text WHERE \"id\" = '7'::int4"
+    assert o[0].preview(.Postgres) == "UPDATE \"people\" SET \"name\" = 'O''Neil' WHERE \"id\" = 7"
 }
 
 test "putting a value back forgets the change" {

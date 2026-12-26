@@ -227,6 +227,17 @@ pub fn Order.preview(o: Order, e: Engine) -> str {
             n += 1
         }
     }
+    // The types that the server is told are noise to a reader where the value says it all.
+    for a in o.args {
+        if a is .Some(v) {
+            let q = e.literal(v)
+            if json_number(v) {
+                out = out.replace("CAST(${q} AS NUMERIC)", v)
+                for ty in ["int2", "int4", "int8", "numeric", "float4", "float8"] { out = out.replace("${q}::${ty}", v) }
+            }
+            for ty in ["text", "varchar", "bpchar"] { out = out.replace("${q}::${ty}", q) }
+        } else { for ty in ["text", "varchar", "int4", "int8", "numeric", "timestamptz", "timestamp"] { out = out.replace("NULL::${ty}", "NULL") } }
+    }
     out
 }
 
