@@ -2,6 +2,7 @@
 namespace snom
 
 pub fn App.hear_note(mut a: App, move n: Note) {
+    if n.lane == ASK_LANE { return }
     if n.lane == LANES { a.hear_test(move n.news); return }
     let at = a.sessions.len()
     for k in 0..a.sessions.len() { if a.sessions[k].lanes == n.lane || a.sessions[k].lanes + 1 == n.lane { at = k } }
@@ -105,6 +106,7 @@ pub fn App.hear_note(mut a: App, move n: Note) {
             else if at == a.here && a.has_tab() { let i = a.sessions[at].tab; if a.sessions[at].tabs[i].kind is .Table && a.sessions[at].tabs[i].draft.is_empty() { a.reload_tab(at, i) } }
         }
         .Progress { text } => { a.tell(text, false) }
+        .Said { .. } | .Answered { .. } | .Agents { .. } => {}
     }
 }
 

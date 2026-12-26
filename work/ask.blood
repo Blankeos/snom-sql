@@ -1,0 +1,182 @@
+/// Puts a question to an agent or a model, and passes on what comes back. It has no way to a database.
+namespace snom
+
+pub shareable extern service Agent {
+    fn find(name: [u8], mut out: [u8]) -> u64 = "snom_agent_find"
+    fn start(words: [u8]) -> u64 = "snom_agent_start"
+    fn room(h: u64, mut out: [u8]) -> u64 = "snom_agent_room"
+    /// Bytes read, 0 at the end, -1 when nothing came in time.
+    fn read(h: u64, mut out: [u8], ms: u64) -> i64 = "snom_agent_read"
+    /// Bytes taken, -1 when it is not listening, -2 when it is gone.
+    fn write(h: u64, from: [u8]) -> i64 = "snom_agent_write"
+    fn log(h: u64, mut out: [u8]) -> u64 = "snom_agent_log"
+    fn stop(h: u64) = "snom_agent_stop"
+}
+
+/// What is asked, already in words. This is all the lane is told.
+pub struct Errand { to: Ticket, helper: Helper, key: str, rules: str, text: str }
+
+/// Getting ready may include a download the first time. After that, silence for a minute is too long.
+priv const READY_NS: u64 = 120_000_000_000
+priv const QUIET_NS: u64 = 75_000_000_000
+priv const ALL_NS: u64 = 300_000_000_000
+
+priv fn find_program(name: str) -> str needs { Agent } {
+    let b: Vec<u8> = Vec.filled(4096, 0u8)
+    let n = { let into: [u8] = b.slice_mut(0, 4096); Agent.find(name, mut into) }
+    std.text.from_utf8_lossy(b.view_of()[0..n])
+}
+
+/// Which of the known agents are on this computer.
+pub fn find_agents() -> Vec<u64> needs { Agent } {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    for k in agents() {
+        let words = command_words(k.command)
+        if find_program(k.program).len() > 0 && find_program(words[0]).len() > 0 { out.push(i) }
+        i += 1
+    }
+    out
+}
+
+pub fn run_errand(id: u64, e: Errand, out: std.sync.Channel<Note>) needs { Line, Agent } {
+    let r: Result<Told, Fault> = try { .Ok(if e.helper.kind is .Agent { ask_agent(id, e, out)? } else { ask_api(id, e, out)? }) } catch { f => .Err(f) }
+    match move r {
+        .Ok(t) => send_news(out, id, .Answered { to: e.to, text: t.text, name: t.name, tools: t.tools, fault: .None })
+        .Err(f) => send_news(out, id, .Answered { to: e.to, text: "", name: "", tools: 0, fault: .Some(f) })
+    }
+}
+
+priv struct Told { text: str, name: str = "", tools: u64 = 0 }
+
+priv fn ask_api(id: u64, e: Errand, out: std.sync.Channel<Note>) -> Told needs { Line } fails { Fault } {
+    let .Some(b) = read_base(e.helper.base) else { fail Fault { text: "That is not an address of an API" } }
+    let web = llm_open(b, e.key)?
+    defer web.close()
+    web.patience(QUIET_NS / 1_000_000)
+    let body = llm_body(e.helper.model, e.rules, e.text)
+    let head = web.ask("POST", "${b.path}/chat/completions", llm_fields(e.key), body)?
+    if head.status != 200 { fail api_fault(head.status, std.text.from_utf8_lossy(web.all()?.view_of()), e.key) }
+    let l = Listen {}
+    let began = std.sys.Clock.now()
+    let told: u64 = 0
+    while !l.done {
+        let part = std.bytes.Bytes.new()
+        if !web.more(mut part)? { l.end(); break }
+        l.hear(part.view_of())
+        if l.fault is .Some(_) { break }
+        let now = std.sys.Clock.now()
+        if now - began > ALL_NS { fail Fault { text: "The answer took too long" } }
+        if l.text.len() > 0 && now - told > 40_000_000 { told = now; send_news(out, id, .Said { to: e.to, text: l.text.clone(), doing: "Writing" }) }
+    }
+    web.abandon()
+    if l.fault is .None && l.text.trim().len() == 0 { l.end() }
+    if l.fault is .Some(f) { let g = f.clone(); if e.key.len() > 0 { g.text = g.text.replace(e.key, "…") }; fail g }
+    Told { text: l.text }
+}
+
+priv fn ask_agent(id: u64, e: Errand, out: std.sync.Channel<Note>) -> Told needs { Line, Agent } fails { Fault } {
+    let words = command_words(e.helper.command)
+    if words.is_empty() { fail Fault { text: "There is no agent to ask" } }
+    if find_program(words[0]).len() == 0 { fail Fault { text: "“${short_name(words[0])}” is not on this computer", hint: "Install it, or fill in its whole path." } }
+    let line: Vec<u8> = []
+    for w in words { let b: [u8] = w; for c in b { if c != 0 { line.push(c) } }; line.push(0) }
+    let version: u64 = 1
+    loop {
+        let h = Agent.start(line.view_of())
+        if h == 0 { fail Fault { text: "The agent could not be started" } }
+        defer Agent.stop(h)
+        let t = Talk { rules: e.rules.clone(), text: e.text.clone(), room: agent_text(h, true), model: e.helper.model.trim().clone(), version }
+        talk_to(id, h, mut t, e.to, out)?
+        if t.newer && version == 1 { version = 2; continue }
+        if t.fault is .Some(f) { fail f.clone() }
+        return Told { text: t.answer(), name: t.name.clone(), tools: t.tools.len() }
+    }
+}
+
+/// Its folder, or the last it printed for people.
+priv fn agent_text(h: u64, room: bool) -> str needs { Agent } {
+    let b: Vec<u8> = Vec.filled(4096, 0u8)
+    let n = { let into: [u8] = b.slice_mut(0, 4096); if room { Agent.room(h, mut into) } else { Agent.log(h, mut into) } }
+    std.text.from_utf8_lossy(b.view_of()[0..n])
+}
+
+priv fn say_line(h: u64, line: str) needs { Agent, Line } fails { Fault } {
+    let all = "${line}\n"
+    let b: [u8] = all
+    let at: u64 = 0
+    let began = std.sys.Clock.now()
+    while at < b.len {
+        let n = Agent.write(h, b[at..b.len])
+        if n == -2 { fail agent_gone(h) }
+        if n > 0 { at += n.to_u64() }
+        if Stop.asked() { fail Fault.stopped() }
+        if std.sys.Clock.now() - began > 20_000_000_000 { fail Fault { text: "The agent is not listening" } }
+    }
+}
+
+/// Why it ended by itself, in its own last words.
+priv fn agent_gone(h: u64) -> Fault needs { Agent } {
+    let last = ""
+    for l in agent_text(h, false).split("\n") { if l.trim().len() > 0 && !l.starts_with("npm notice") { last = l.clone() } }
+    Fault { text: "The agent ended without an answer", hint: short_name(last) }
+}
+
+priv fn talk_to(id: u64, h: u64, mut t: Talk, to: Ticket, out: std.sync.Channel<Note>) needs { Agent, Line } fails { Fault } {
+    say_line(h, t.hello())?
+    let held = std.bytes.Bytes.new()
+    let into: Vec<u8> = Vec.filled(65536, 0u8)
+    let began = std.sys.Clock.now()
+    let (heard, told, was): (u64, u64, str) = (began, 0, "")
+    while !t.done() {
+        let now = std.sys.Clock.now()
+        if Stop.asked() {
+            // It is told to stop, and then it is stopped.
+            if t.enough() is .Some(l) { try { say_line(h, l)? } catch { Fault { .. } => () } }
+            fail Fault.stopped()
+        }
+        if !t.prompted() && now - began > READY_NS { fail Fault { text: "The agent did not get ready in time", hint: agent_gone(h).hint } }
+        if t.prompted() && now - heard > QUIET_NS || now - began > ALL_NS { fail Fault { text: "The answer took too long" } }
+        let n = { let b: [u8] = into.slice_mut(0, 65536); Agent.read(h, mut b, 40) }
+        if n == 0 { fail agent_gone(h) }
+        if n > 0 {
+            heard = now
+            held.push_bytes(into.view_of()[0..n.to_u64()])
+            if held.len() > 8_000_000 { fail Fault { text: "The agent said too much at once" } }
+            let all = held.view_of().to_vec()
+            let from: u64 = 0
+            for i in all.len() - n.to_u64()..all.len() {
+                if all[i] != '\n' { continue }
+                let line = std.text.from_utf8_lossy(all.view_of()[from..i])
+                from = i + 1
+                for back in t.hear(line) { if back.len() > 0 { say_line(h, back)? } }
+            }
+            if from > 0 { held = std.bytes.Bytes.new(); held.push_bytes(all.view_of()[from..all.len()]) }
+        }
+        if t.doing != was || n > 0 && now - told > 40_000_000 { was = t.doing.clone(); told = now; send_news(out, id, .Said { to, text: t.answer(), doing: t.doing.clone() }) }
+    }
+}
+
+/// Asks for one statement and prints it. For trying out agents and APIs from a script.
+pub fn ask_once(place: str, request: str, model: str) -> u8 needs { Line, Agent, std.sys.Stdio, std.sys.Env } {
+    let api = place.starts_with("http://") || place.starts_with("https://")
+    let h = if api { Helper { kind: .Api, base: place.clone(), model: model.clone() } } else { Helper { kind: .Agent, command: place.clone(), model: model.clone() } }
+    // A made-up shop, so nothing of anybody's is ever sent.
+    let shop = Shape { thing: Thing { schema: "shop", name: "orders" }, fields: [Field { name: "id", type_name: "bigint", key: 1 }, Field { name: "customer", type_name: "text" }, Field { name: "total", type_name: "numeric" }, Field { name: "placed_at", type_name: "timestamptz" }] }
+    let b = Brief { server: "PostgreSQL 17", request: request.clone(), shapes: [shop] }
+    let out = std.sync.Channel.unbounded<Note>()
+    run_errand(0, Errand { to: Ticket { tab: 0, turn: 0 }, helper: h, key: std.sys.Env.var("SNOM_ASK_KEY") ?? "", rules: b.rules(), text: b.text() }, out)
+    let code: u8 = 1
+    let steps: u64 = 0
+    while true {
+        let n = try { out.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        if n.news is .Said { .. } { steps += 1 }
+        if n.news is .Answered { text, name, tools, fault, .. } {
+            if fault is .Some(f) { std.sys.Stdio.eprintln("${f.text}${if f.hint.len() > 0 { " (${f.hint})" } else { "" }}") }
+            else { std.sys.Stdio.write_out("${read_answer(text)}\n") ?? (); std.sys.Stdio.eprintln("${name}: ${steps} steps, ${tools} tools of its own"); code = 0 }
+            break
+        }
+    }
+    out.release()
+    code
+}

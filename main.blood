@@ -4,6 +4,8 @@
 /// off screen and saves pictures, keeping passwords in memory and settings in `--home DIR`.
 namespace snom
 
+pub const APP_VERSION: str = "0.1.0"
+
 /// What drivers need from outside, when nothing stops them and nothing is in between.
 pub bundle Plain = { MacTls, Embedded, SqliteLib, DuckLib, Stop.Never, Way.Direct }
 
@@ -19,6 +21,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
     if first == "--probe" && args.len() >= 2 { return provide { Plain } { probe(args[1]) } }
     if first == "--query" && args.len() >= 3 { return provide { Plain } { query(args[1], args[2], 100) } }
     if first == "--look" && args.len() >= 2 { return provide { Plain } { look(args[1], if args.len() > 2 { args[2] } else { "" }) } }
+    // Asks an agent (a command) or an API (an address, with its key in SNOM_ASK_KEY) without a window.
+    if first == "--ask" && args.len() >= 3 { return provide { Plain, Agent } { ask_once(args[1], args[2], if args.len() > 3 { args[3] } else { "" }) } }
     let start = Start {}
     let i: u64 = 0
     while i < args.len() {
@@ -34,16 +38,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
     }
     if start.watch.len() > 0 && start.home.len() == 0 { std.sys.Stdio.eprintln("--watch needs --home, so that it never touches your own settings"); return 1 }
     let lanes: Vec<std.sync.Channel<Job>> = []
-    for _ in 0..LANES + 1 { lanes.push(std.sync.Channel.unbounded<Job>()) }
+    for _ in 0..ALL_LANES { lanes.push(std.sync.Channel.unbounded<Job>()) }
     let out = std.sync.Channel.unbounded<Note>()
     let code: u8 = 0
     provide { std.tasks.PoolTasks, Embedded } {
         // Every connection works on threads of its own. This one only ever draws.
         scope {
             let hands: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-            for i in 0..LANES + 1 { hands.push(fork { provide { MacTls, Embedded, SqliteLib, DuckLib, Ssh } { lane(i, lanes[i], out) } }) }
+            for i in 0..ALL_LANES { hands.push(fork { provide { MacTls, Embedded, SqliteLib, DuckLib, Ssh, Agent } { lane(i, lanes[i], out) } }) }
             code = provide { ui.WindowHost, ui.MacUnsafeHost, Shell } { window_loop(start, lanes, out) }
-            for i in 0..LANES + 1 { Embedded.raise(i, 1); lanes[i].close() }
+            for i in 0..ALL_LANES { Embedded.raise(i, 1); lanes[i].close() }
             for t in move hands { t.join_ok() }
         }
     }
