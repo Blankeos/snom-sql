@@ -1,0 +1,134 @@
+/// What a database sends back: rows of cells, kept as text in one long buffer.
+///
+/// A million rows of ten columns is ten million cells, so a cell costs one kind byte, one offset and its
+/// own text, and nothing else.
+namespace snom
+
+pub const NULL: u8 = 0
+pub const TEXT: u8 = 1
+pub const NUMBER: u8 = 2
+pub const BOOL: u8 = 3
+pub const TIME: u8 = 4
+pub const JSON: u8 = 5
+/// Raw bytes, written as `0x` and hex.
+pub const BYTES: u8 = 6
+
+/// One column of a result.
+@derive(Eq, Show)
+pub struct Column {
+    name: str
+    /// The type as the database names it.
+    type_name: str = ""
+    /// What its cells usually are.
+    kind: u8 = TEXT
+}
+
+/// A grid of cells, row after row.
+pub struct Rows {
+    cols: Vec<Column> = []
+    text: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Where each cell's text stops. It starts where the one before it stopped.
+    ends: Vec<u64> = []
+    kinds: Vec<u8> = []
+    /// There was more, and it was left behind because of the row limit.
+    more: bool = false
+}
+
+pub fn Rows.new(move cols: Vec<Column>) -> Rows { Rows { cols } }
+
+pub fn Rows.width(r: Rows) -> u64 { r.cols.len() }
+
+pub fn Rows.count(r: Rows) -> u64 { if r.cols.is_empty() { 0 } else { r.kinds.len() / r.cols.len() } }
+
+pub fn Rows.is_empty(r: Rows) -> bool { r.kinds.is_empty() }
+
+/// Adds the next cell, filling rows from left to right.
+pub fn Rows.put(mut r: Rows, kind: u8, text: [u8]) {
+    r.text.push_bytes(text)
+    r.ends.push(r.text.len())
+    r.kinds.push(kind)
+}
+
+pub fn Rows.put_str(mut r: Rows, kind: u8, text: str) {
+    r.text.push_str(text)
+    r.ends.push(r.text.len())
+    r.kinds.push(kind)
+}
+
+pub fn Rows.put_null(mut r: Rows) {
+    r.ends.push(r.text.len())
+    r.kinds.push(NULL)
+}
+
+/// Adds raw bytes as `0x…`.
+pub fn Rows.put_bytes(mut r: Rows, raw: [u8]) {
+    r.text.push_str("0x")
+    push_hex(mut r.text, raw)
+    r.ends.push(r.text.len())
+    r.kinds.push(BYTES)
+}
+
+/// The place of a cell, counting along the rows.
+pub fn Rows.at(r: Rows, row: u64, col: u64) -> u64 { row * r.cols.len() + col }
+
+pub fn Rows.kind(r: Rows, row: u64, col: u64) -> u8 {
+    let i = r.at(row, col)
+    if i < r.kinds.len() { r.kinds[i] } else { NULL }
+}
+
+pub fn Rows.is_null(r: Rows, row: u64, col: u64) -> bool { r.kind(row, col) == NULL }
+
+/// The bytes of a cell.
+pub fn Rows.bytes(r: Rows, row: u64, col: u64) -> [u8] from { r } {
+    let i = r.at(row, col)
+    if i >= r.ends.len() { return r.text.view_of()[0..0] }
+    let from = if i == 0 { 0 } else { r.ends[i - 1] }
+    r.text.view_of()[from..r.ends[i]]
+}
+
+/// The text of a cell. Bytes that are not UTF-8 show as replacement marks.
+pub fn Rows.cell(r: Rows, row: u64, col: u64) -> str { std.text.from_utf8_lossy(r.bytes(row, col)) }
+
+/// The text of a cell, or nothing for NULL.
+pub fn Rows.value(r: Rows, row: u64, col: u64) -> Option<str> {
+    if r.is_null(row, col) { .None } else { .Some(r.cell(row, col)) }
+}
+
+pub fn Rows.column(r: Rows, name: str) -> Option<u64> {
+    for i in 0..r.cols.len() { if r.cols[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Adds the rows of `more` under these. Both must have the same columns.
+pub fn Rows.append(mut r: Rows, more: Rows) {
+    if more.cols.len() != r.cols.len() { return }
+    let base = r.text.len()
+    r.text.push_bytes(more.text.view_of())
+    for e in more.ends { r.ends.push(base + e) }
+    for k in more.kinds { r.kinds.push(k) }
+    r.more = more.more
+}
+
+/// How many bytes of memory the cells take.
+pub fn Rows.weight(r: Rows) -> u64 { r.text.len() + r.ends.len() * 9 }
+
+priv const HEX: str = "0123456789abcdef"
+
+pub fn push_hex(mut out: std.bytes.Bytes, raw: [u8]) {
+    for b in raw {
+        out.push_byte(HEX.byte((b >> 4).to_u64()))
+        out.push_byte(HEX.byte((b & 15).to_u64()))
+    }
+}
+
+/// Everything one statement gave back.
+pub struct Outcome {
+    rows: Rows = Rows {}
+    /// Rows changed, for statements that change rows.
+    changed: Option<u64> = .None
+    /// What the database said it did, like `CREATE TABLE`.
+    note: str = ""
+    /// The statement this answers.
+    sql: str = ""
+    took_ns: u64 = 0
+}

@@ -1,0 +1,55 @@
+namespace snom
+
+priv fn two_by_two() -> Rows {
+    let r = Rows.new([Column { name: "id", kind: NUMBER }, Column { name: "name" }])
+    r.put_str(NUMBER, "1")
+    r.put_str(TEXT, "Ana")
+    r.put_str(NUMBER, "2")
+    r.put_null()
+    r
+}
+
+test "cells come back where they were put" {
+    let r = two_by_two()
+    assert r.count() == 2 && r.width() == 2
+    assert r.cell(0, 1) == "Ana"
+    assert r.cell(1, 0) == "2"
+    assert r.is_null(1, 1)
+    assert r.value(1, 1) is .None
+    assert r.kind(0, 0) == NUMBER
+}
+
+test "an empty text is not NULL" {
+    let r = Rows.new([Column { name: "a" }])
+    r.put_str(TEXT, "")
+    assert !r.is_null(0, 0)
+    assert r.value(0, 0) == .Some("")
+}
+
+test "pages join up" {
+    let r = two_by_two()
+    let next = two_by_two()
+    next.more = true
+    r.append(next)
+    assert r.count() == 4 && r.more
+    assert r.cell(2, 1) == "Ana" && r.is_null(3, 1)
+}
+
+test "raw bytes read as hex" {
+    let r = Rows.new([Column { name: "b" }])
+    let raw: Vec<u8> = [0u8, 255u8, 16u8]
+    r.put_bytes(raw)
+    assert r.cell(0, 0) == "0x00ff10" && r.kind(0, 0) == BYTES
+}
+
+test "text that is not UTF-8 still shows" {
+    let r = Rows.new([Column { name: "a" }])
+    let raw: Vec<u8> = [65u8, 255u8, 66u8]
+    r.put(TEXT, raw)
+    assert r.cell(0, 0).starts_with("A") && r.cell(0, 0).ends_with("B")
+}
+
+test "asking past the end is NULL, not a crash" {
+    let r = two_by_two()
+    assert r.is_null(9, 0) && r.cell(9, 0) == ""
+}
