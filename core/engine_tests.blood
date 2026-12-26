@@ -1,0 +1,40 @@
+namespace snom
+
+test "every engine has its own word, and finds itself by it" {
+    let seen: Set<str> = Set.new()
+    for e in engines() {
+        let t = e.traits()
+        assert seen.insert(t.id.clone())
+        assert engine_of(t.id) == .Some(e)
+        assert t.name.len() > 0 && t.mark.len() == 2
+        assert t.file || t.port > 0
+    }
+    assert seen.len() == 23
+}
+
+test "names are quoted so they cannot break out" {
+    assert Engine.ident(.Postgres, "a\"b") == "\"a\"\"b\""
+    assert Engine.ident(.MySql, "a`b") == "`a``b`"
+    assert Engine.ident(.SqlServer, "a]b") == "[a]]b]"
+    assert Engine.path(.Postgres, "public", "users") == "\"public\".\"users\""
+    assert Engine.path(.Sqlite, "", "users") == "\"users\""
+}
+
+test "literals cannot break out either" {
+    assert Engine.literal(.Postgres, "it's") == "'it''s'"
+    assert Engine.literal(.MySql, "a\\' OR 1") == "'a\\\\'' OR 1'"
+    assert Engine.literal(.SqlServer, "ñ") == "N'ñ'"
+}
+
+test "other spellings of a scheme are understood" {
+    assert engine_of("postgresql") == .Some(.Postgres)
+    assert engine_of("mongodb+srv") == .Some(.Mongo)
+    assert engine_of("rediss") == .Some(.Redis)
+    assert engine_of("gopher") is .None
+}
+
+test "parameters go where each engine expects them" {
+    assert Engine.slot(.Postgres, 2) == "$$2"
+    assert Engine.slot(.SqlServer, 1) == "@p1"
+    assert Engine.slot(.Sqlite, 7) == "?"
+}

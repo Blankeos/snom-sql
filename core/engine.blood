@@ -1,0 +1,155 @@
+/// Every database this app speaks to, and how each one likes things written.
+namespace snom
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Engine {
+    Postgres, Cockroach, Redshift, Greengage
+    MySql, MariaDb, TiDb
+    Sqlite, LibSql, DuckDb
+    ClickHouse, Mongo, SqlServer, Redis
+    Cassandra, Scylla, Firebird, Oracle
+    Trino, Surreal, Dynamo, Snowflake, BigQuery
+}
+
+/// How an engine is spoken to underneath.
+@derive(Copy, Eq, Show)
+pub enum Speech { Pg, MySql, Sqlite, Duck, Click, Mongo, Tds, Redis, Cql, Fire, Oracle, Hrana, Trino, Surreal, Dynamo, Snow, Big }
+
+pub fn engines() -> Vec<Engine> {
+    [
+        .Postgres, .MySql, .Sqlite, .Mongo, .SqlServer, .MariaDb, .Redis, .ClickHouse, .DuckDb, .LibSql,
+        .Cockroach, .Redshift, .Oracle, .Snowflake, .BigQuery, .Dynamo, .Cassandra, .Scylla, .Trino,
+        .TiDb, .Firebird, .Surreal, .Greengage,
+    ]
+}
+
+/// What an engine is and can do. The window shows only what is true here.
+pub struct Traits {
+    /// The word used in saved files and in URLs.
+    id: str
+    name: str
+    speech: Speech
+    port: u16 = 0
+    /// Two letters for the badge.
+    mark: str
+    /// The badge's colour.
+    tint: u32
+    /// It is a file, not a server.
+    file: bool = false
+    /// Reached over HTTP.
+    web: bool = false
+    /// It takes SQL. When not, the editor speaks its own language.
+    sql: bool = true
+    /// Tables live in schemas.
+    schemas: bool = false
+    /// Several databases behind one address.
+    databases: bool = true
+    /// Rows can be changed in the grid.
+    edits: bool = true
+    /// Changes can be undone together when one fails.
+    transactions: bool = true
+    /// `ALTER TABLE` works well enough to offer it.
+    alters: bool = true
+    /// The user and database a fresh server has.
+    user: str = ""
+    database: str = ""
+}
+
+pub fn Engine.traits(e: Engine) -> Traits {
+    match e {
+        .Postgres => Traits { id: "postgres", name: "PostgreSQL", speech: .Pg, port: 5432, mark: "Pg", tint: 0x4F86B8, schemas: true, user: "postgres", database: "postgres" }
+        .Cockroach => Traits { id: "cockroach", name: "CockroachDB", speech: .Pg, port: 26257, mark: "Cr", tint: 0x7C6BD6, schemas: true, user: "root", database: "defaultdb" }
+        .Redshift => Traits { id: "redshift", name: "Amazon Redshift", speech: .Pg, port: 5439, mark: "Rs", tint: 0x8A6FC9, schemas: true, user: "awsuser", database: "dev" }
+        .Greengage => Traits { id: "greengage", name: "Greengage", speech: .Pg, port: 5432, mark: "Gg", tint: 0x5BA57A, schemas: true, user: "gpadmin", database: "postgres" }
+        .MySql => Traits { id: "mysql", name: "MySQL", speech: .MySql, port: 3306, mark: "My", tint: 0x3F8FA8, user: "root" }
+        .MariaDb => Traits { id: "mariadb", name: "MariaDB", speech: .MySql, port: 3306, mark: "Ma", tint: 0xA9784F, user: "root" }
+        .TiDb => Traits { id: "tidb", name: "TiDB", speech: .MySql, port: 4000, mark: "Ti", tint: 0xCB5A5E, user: "root" }
+        .Sqlite => Traits { id: "sqlite", name: "SQLite", speech: .Sqlite, mark: "Sq", tint: 0x5B9BD0, file: true, databases: false }
+        .LibSql => Traits { id: "libsql", name: "libSQL / Turso", speech: .Hrana, port: 443, mark: "Li", tint: 0x4FB79A, web: true, databases: false }
+        .DuckDb => Traits { id: "duckdb", name: "DuckDB", speech: .Duck, mark: "Dk", tint: 0xC9A227, file: true, databases: false, schemas: true }
+        .ClickHouse => Traits { id: "clickhouse", name: "ClickHouse", speech: .Click, port: 8123, mark: "Ch", tint: 0xC9A92E, web: true, transactions: false, user: "default", database: "default" }
+        .Mongo => Traits { id: "mongodb", name: "MongoDB", speech: .Mongo, port: 27017, mark: "Mo", tint: 0x55A35A, sql: false, transactions: false, alters: false, database: "test" }
+        .SqlServer => Traits { id: "sqlserver", name: "SQL Server", speech: .Tds, port: 1433, mark: "Ms", tint: 0xC4605C, schemas: true, user: "sa", database: "master" }
+        .Redis => Traits { id: "redis", name: "Redis", speech: .Redis, port: 6379, mark: "Re", tint: 0xCF5B4E, sql: false, transactions: false, alters: false, database: "0" }
+        .Cassandra => Traits { id: "cassandra", name: "Cassandra", speech: .Cql, port: 9042, mark: "Ca", tint: 0x5E9FC4, transactions: false, user: "cassandra" }
+        .Scylla => Traits { id: "scylla", name: "ScyllaDB", speech: .Cql, port: 9042, mark: "Sc", tint: 0x4FA3B5, transactions: false, user: "cassandra" }
+        .Firebird => Traits { id: "firebird", name: "Firebird", speech: .Fire, port: 3050, mark: "Fb", tint: 0xD07B3F, databases: false, user: "SYSDBA" }
+        .Oracle => Traits { id: "oracle", name: "Oracle", speech: .Oracle, port: 1521, mark: "Or", tint: 0xC25548, schemas: true, databases: false, user: "system", database: "FREEPDB1" }
+        .Trino => Traits { id: "trino", name: "Trino", speech: .Trino, port: 8080, mark: "Tr", tint: 0xB55AA0, web: true, schemas: true, edits: false, transactions: false, alters: false, user: "trino" }
+        .Surreal => Traits { id: "surrealdb", name: "SurrealDB", speech: .Surreal, port: 8000, mark: "Su", tint: 0xC44F9B, web: true, transactions: true, alters: false, user: "root", database: "test/test" }
+        .Dynamo => Traits { id: "dynamodb", name: "DynamoDB", speech: .Dynamo, port: 443, mark: "Dy", tint: 0x5673C8, web: true, databases: false, transactions: false, alters: false, database: "us-east-1" }
+        .Snowflake => Traits { id: "snowflake", name: "Snowflake", speech: .Snow, port: 443, mark: "Sf", tint: 0x4DAAD0, web: true, schemas: true, transactions: false }
+        .BigQuery => Traits { id: "bigquery", name: "BigQuery", speech: .Big, port: 443, mark: "Bq", tint: 0x5B87D6, web: true, schemas: true, databases: false, transactions: false }
+    }
+}
+
+pub fn Engine.name(e: Engine) -> str { e.traits().name }
+
+/// The engine a saved word or a URL's scheme stands for.
+pub fn engine_of(word: str) -> Option<Engine> {
+    match word {
+        "postgresql" | "pg" | "postgis" => return .Some(.Postgres)
+        "mongo" | "mongodb+srv" => return .Some(.Mongo)
+        "mssql" | "tds" | "azuresql" => return .Some(.SqlServer)
+        "rediss" | "valkey" | "valkeys" => return .Some(.Redis)
+        "turso" => return .Some(.LibSql)
+        "cockroachdb" => return .Some(.Cockroach)
+        "scylladb" | "cql" => return .Some(.Scylla)
+        "surreal" => return .Some(.Surreal)
+        "clickhouses" => return .Some(.ClickHouse)
+        "file" => return .Some(.Sqlite)
+        _ => {}
+    }
+    for e in engines() { if e.traits().id == word { return .Some(e) } }
+    .None
+}
+
+/// How names are quoted.
+@derive(Copy, Eq)
+pub enum Quote { Double, Tick, Bracket }
+
+pub fn Engine.quote(e: Engine) -> Quote {
+    match e.traits().speech {
+        .MySql | .Click | .Big => .Tick
+        .Tds => .Bracket
+        _ => .Double
+    }
+}
+
+/// `name`, quoted so that it means exactly that name.
+pub fn Engine.ident(e: Engine, name: str) -> str {
+    match e.quote() {
+        .Tick => if e is .BigQuery { "`${name.replace("\\", "\\\\").replace("`", "\\`")}`" } else { "`${name.replace("`", "``")}`" }
+        .Bracket => "[${name.replace("]", "]]")}]"
+        .Double => if e is .Surreal { "`${name.replace("\\", "\\\\").replace("`", "\\`")}`" } else { "\"${name.replace("\"", "\"\"")}\"" }
+    }
+}
+
+/// A table's full name.
+pub fn Engine.path(e: Engine, schema: str, name: str) -> str {
+    if schema.len() == 0 { return e.ident(name) }
+    "${e.ident(schema)}.${e.ident(name)}"
+}
+
+/// `text` as a literal. Only for engines and places that take no parameters.
+pub fn Engine.literal(e: Engine, text: str) -> str {
+    let doubled = text.replace("'", "''")
+    match e.traits().speech {
+        // A backslash starts an escape in these.
+        .MySql | .Click => "'${text.replace("\\", "\\\\").replace("'", "''")}'"
+        .Big | .Snow | .Surreal => "'${text.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n")}'"
+        .Tds => "N'${doubled}'"
+        _ => "'${doubled}'"
+    }
+}
+
+/// Where parameter number `n`, from 1, goes in a statement.
+pub fn Engine.slot(e: Engine, n: u64) -> str {
+    match e.traits().speech {
+        .Pg => "$$${n}"
+        .Tds => "@p${n}"
+        .Oracle => ":${n}"
+        .Surreal => "$$p${n}"
+        _ => "?"
+    }
+}
