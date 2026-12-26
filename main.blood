@@ -3,7 +3,7 @@ namespace snom
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     let args = std.os.args()
-    if args.len() >= 2 && args[0] == "--probe" { return provide { MacTls, Stop.Never } { probe(args[1]) } }
-    if args.len() >= 3 && args[0] == "--query" { return provide { MacTls, Stop.Never } { query(args[1], args[2], 100) } }
+    if args.len() >= 2 && args[0] == "--probe" { return provide { MacTls, Embedded, SqliteLib, Stop.Never } { probe(args[1]) } }
+    if args.len() >= 3 && args[0] == "--query" { return provide { MacTls, Embedded, SqliteLib, Stop.Never } { query(args[1], args[2], 100) } }
     0
 }

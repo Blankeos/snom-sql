@@ -1,0 +1,161 @@
+/// Databases that are a file on this Mac. SQLite is the copy that comes with macOS; Blood's own SQLite
+/// cannot yet write to every file or run recursive queries.
+namespace snom
+
+pub extern service Embedded {
+    fn go(h: u64) -> u64 = "snom_embed_go"
+    fn wait(h: u64, ms: u64) -> u64 = "snom_embed_wait"
+    fn stop(h: u64) = "snom_embed_stop"
+    fn size(h: u64, which: u64) -> u64 = "snom_embed_size"
+    fn copy(h: u64, which: u64, mut out: [u8]) = "snom_embed_copy"
+    fn fact(h: u64, which: u64) -> u64 = "snom_embed_fact"
+    fn error(h: u64, mut out: [u8]) -> u64 = "snom_embed_error"
+}
+
+pub extern service SqliteLib {
+    fn open(path: [u8], how: u64, mut why: [u8]) -> u64 = "snom_lite_open"
+    fn prepare(h: u64, sql: [u8], limit: u64) -> u64 = "snom_lite_prepare"
+    fn bind(h: u64, at: u64, null: u64, text: [u8]) = "snom_lite_bind"
+    fn end(h: u64) = "snom_lite_end"
+    fn close(h: u64) = "snom_lite_close"
+}
+
+pub struct SqliteDb { priv h: u64 }
+
+/// `~/x` as a full path.
+pub fn full_path(path: str) -> str needs { std.sys.Env } {
+    if !path.starts_with("~/") { return path.clone() }
+    let home = std.sys.Env.var("HOME") ?? ""
+    "${home}${path[1..]}"
+}
+
+pub fn SqliteDb.open(p: Profile) -> SqliteDb needs { Line } fails { Fault } {
+    if p.path.len() == 0 { fail Fault.lost("No file was chosen") }
+    let why: Vec<u8> = Vec.filled(512, 0u8)
+    let how: u64 = if p.read_only { 1 } else if p.option("mode") == "rwc" || p.path == ":memory:" { 2 } else { 0 }
+    let path = full_path(p.path)
+    let h = { let into: [u8] = why.slice_mut(0, 512); SqliteLib.open(path, how, mut into) }
+    if h == 0 {
+        let end: u64 = 0
+        while end < 512 && why[end] != 0 { end += 1 }
+        let text = std.text.from_utf8_lossy(why.view_of()[0..end])
+        fail Fault { text: if text == "unable to open database file" { "There is no database file at that path" } else { text }, hint: p.path.clone(), gone: true }
+    }
+    SqliteDb { h }
+}
+
+pub fn SqliteDb.close(move d: SqliteDb) needs { Line } { SqliteLib.close(d.h) }
+
+pub fn SqliteDb.run(mut d: SqliteDb, sql: str, args: Vec<Option<str>>, limit: u64) -> Outcome needs { Line } fails { Fault } {
+    let r = SqliteLib.prepare(d.h, sql, limit)
+    if r == 0 { fail embed_fault(d.h) }
+    let got = Outcome { sql: sql.clone() }
+    if r == 2 { return got }
+    for i in 0..args.len() {
+        match args[i] { .Some(t) => SqliteLib.bind(d.h, i + 1, 0, t), .None => SqliteLib.bind(d.h, i + 1, 1, "") }
+    }
+    defer SqliteLib.end(d.h)
+    embed_rows(d.h, mut got)?
+    if got.rows.cols.is_empty() {
+        let first = first_word(sql)
+        if first == "insert" || first == "update" || first == "delete" || first == "replace" || first == "with" { got.changed = .Some(Embedded.fact(d.h, 0)) }
+        got.note = "Done"
+    }
+    got
+}
+
+pub fn first_word(sql: str) -> str {
+    for p in lex(sql, .Sqlite) { if p.part is .Keyword | .Word { return lower_part(sql, p) } }
+    ""
+}
+
+pub fn embed_fault(h: u64) -> Fault needs { Embedded } {
+    let out: Vec<u8> = Vec.filled(2048, 0u8)
+    let n = { let into: [u8] = out.slice_mut(0, 2048); Embedded.error(h, mut into) }
+    Fault { text: std.text.from_utf8_lossy(out.view_of()[0..n]), at: Embedded.fact(h, 1) }
+}
+
+/// Runs what was prepared and gathers its rows, looking now and then whether to stop.
+pub fn embed_rows(h: u64, mut got: Outcome) needs { Line } fails { Fault } {
+    let n = Embedded.size(h, 1)
+    let heads: Vec<u8> = Vec.filled(n + 1, 0u8)
+    { let into: [u8] = heads.slice_mut(0, n); Embedded.copy(h, 1, mut into) }
+    let words: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..n { if heads[i] == 0 { words.push(std.text.from_utf8_lossy(heads.view_of()[from..i])); from = i + 1 } }
+    let cols: Vec<Column> = []
+    let i: u64 = 0
+    while i + 1 < words.len() { cols.push(Column { name: words[i].clone(), type_name: words[i + 1].clone(), kind: kind_of_type(words[i + 1]) }); i += 2 }
+    let width = cols.len()
+    got.rows = Rows.new(move cols)
+    let stopped = false
+    while true {
+        if Embedded.go(h) == 0 { fail Fault.lost("The Mac could not start a thread") }
+        let s = loop {
+            let s = Embedded.wait(h, 40)
+            if s != 0 { break s }
+            if !stopped && Stop.asked() { stopped = true; Embedded.stop(h) }
+        }
+        if s == 3 { if stopped { fail Fault { text: "Stopped" } }; fail embed_fault(h) }
+        let size = Embedded.size(h, 0)
+        if size > 0 && width > 0 {
+            let part: Vec<u8> = Vec.filled(size, 0u8)
+            { let into: [u8] = part.slice_mut(0, size); Embedded.copy(h, 0, mut into) }
+            unpack(part.view_of(), mut got.rows)
+        }
+        if s == 2 { break }
+        if stopped || Stop.asked() { fail Fault { text: "Stopped" } }
+    }
+    got.rows.more = Embedded.fact(h, 2) != 0
+}
+
+priv fn unpack(b: [u8], mut rows: Rows) {
+    let i: u64 = 0
+    while i + 5 <= b.len() {
+        let kind = b[i]
+        let n = b[i + 1].to_u64() | (b[i + 2].to_u64() << 8) | (b[i + 3].to_u64() << 16) | (b[i + 4].to_u64() << 24)
+        i += 5
+        if kind == NULL { rows.put_null() } else if kind == BYTES { rows.put_bytes(b[i..i + n]) } else {
+            let own = rows.cols[rows.kinds.len() % rows.cols.len()].kind
+            rows.put(if kind == TEXT && own != NUMBER && own != BYTES { own } else { kind }, b[i..i + n])
+        }
+        i += n
+    }
+}
+
+/// The columns, indexes and keys of a SQLite table. libSQL answers the same questions.
+pub fn Db.lite_things(mut d: Db) -> Vec<Thing> needs { Line } fails { Fault } {
+    let r = d.run("SELECT name, type FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'libsql_%' AND name NOT LIKE '_litestream_%' ORDER BY name COLLATE NOCASE", [], 0)?
+    let out: Vec<Thing> = []
+    for i in 0..r.rows.count() { out.push(Thing { name: r.rows.cell(i, 0), sort: if r.rows.cell(i, 1) == "view" { .View } else { .Table } }) }
+    out
+}
+
+pub fn Db.lite_shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault } {
+    let s = Shape { thing: t.clone() }
+    let me = d.engine.literal(t.name)
+    let c = d.run("SELECT name, type, \"notnull\", dflt_value, pk, hidden FROM pragma_table_xinfo(${me}) WHERE hidden <> 1 ORDER BY cid", [], 0)?
+    for i in 0..c.rows.count() {
+        let ty = c.rows.cell(i, 1)
+        let key = whole(c.rows.cell(i, 4)) ?? 0
+        s.fields.push(Field {
+            name: c.rows.cell(i, 0), kind: kind_of_type(ty), nullable: c.rows.cell(i, 2) == "0" && key == 0,
+            // A single INTEGER PRIMARY KEY is the row's own number, filled in by SQLite.
+            auto: std.text.ascii_lower_str(ty) == "integer" && key == 1 || c.rows.cell(i, 5) != "0",
+            type_name: ty, default: c.rows.cell(i, 3), key,
+        })
+    }
+    let keys = s.fields.count { f => f.key > 0 }
+    if keys > 1 { for i in 0..s.fields.len() { s.fields[i].auto = false } }
+    let ix = d.run("SELECT l.name, coalesce(i.name, '(expression)'), l.\"unique\", l.origin FROM pragma_index_list(${me}) l, pragma_index_info(l.name) i ORDER BY l.origin = 'pk' DESC, l.name, i.seqno", [], 0)?
+    for i in 0..ix.rows.count() { add_to_index(mut s.indexes, ix.rows.cell(i, 0), ix.rows.cell(i, 1), ix.rows.cell(i, 2) == "1", ix.rows.cell(i, 3) == "pk", "btree") }
+    let fk = d.run("SELECT f.id, f.\"from\", f.\"table\", coalesce(f.\"to\", (SELECT p.name FROM pragma_table_info(f.\"table\") p WHERE p.pk = f.seq + 1)) FROM pragma_foreign_key_list(${me}) f ORDER BY f.id, f.seq", [], 0)?
+    for i in 0..fk.rows.count() { add_to_bond(mut s.bonds, fk.rows.cell(i, 0), fk.rows.cell(i, 1), "", fk.rows.cell(i, 2), fk.rows.cell(i, 3)) }
+    let back = d.run("SELECT m.name || ' ' || f.id, coalesce(f.\"to\", (SELECT p.name FROM pragma_table_info(${me}) p WHERE p.pk = f.seq + 1)), m.name, f.\"from\" FROM sqlite_master m, pragma_foreign_key_list(m.name) f WHERE m.type = 'table' AND lower(f.\"table\") = lower(${me}) ORDER BY m.name, f.id, f.seq", [], 0)?
+    for i in 0..back.rows.count() { add_to_bond(mut s.inbound, back.rows.cell(i, 0), back.rows.cell(i, 1), "", back.rows.cell(i, 2), back.rows.cell(i, 3)) }
+    let made = d.run("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND (name = ${me} OR tbl_name = ${me}) ORDER BY type <> 'table', name", [], 0)?
+    let parts: Vec<str> = []
+    for i in 0..made.rows.count() { parts.push("${made.rows.cell(i, 0)};") }
+    s.ddl = std.text.join(parts, "\n\n")
+    s
+}

@@ -5,6 +5,7 @@ namespace snom
 pub fn Db.things(mut d: Db) -> Vec<Thing> needs { Line } fails { Fault } {
     match d.engine.traits().speech {
         .Pg => d.pg_things()?
+        .Sqlite => d.lite_things()?
         _ => []
     }
 }
@@ -13,6 +14,7 @@ pub fn Db.things(mut d: Db) -> Vec<Thing> needs { Line } fails { Fault } {
 pub fn Db.shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault } {
     let s = match d.engine.traits().speech {
         .Pg => d.pg_shape(t)?
+        .Sqlite => d.lite_shape(t)?
         _ => Shape { thing: t.clone() }
     }
     if s.ddl.len() == 0 && d.engine.traits().sql { s.ddl = s.make_ddl(d.engine) }
@@ -36,13 +38,13 @@ priv fn Db.column(mut d: Db, sql: str) -> Vec<str> needs { Line } fails { Fault 
 }
 
 /// Gathers rows of (name, column, …) into one entry for each name. The rows arrive in order.
-priv fn add_to_index(mut list: Vec<Index>, name: str, col: str, unique: bool, primary: bool, how: str) {
+pub fn add_to_index(mut list: Vec<Index>, name: str, col: str, unique: bool, primary: bool, how: str) {
     let n = list.len()
     if n > 0 && list[n - 1].name == name { list[n - 1].cols.push(col.clone()); return }
     list.push(Index { name: name.clone(), cols: [col.clone()], unique, primary, how: how.clone() })
 }
 
-priv fn add_to_bond(mut list: Vec<Bond>, name: str, col: str, schema: str, table: str, to: str) {
+pub fn add_to_bond(mut list: Vec<Bond>, name: str, col: str, schema: str, table: str, to: str) {
     let n = list.len()
     if n > 0 && list[n - 1].name == name && list[n - 1].table == table && list[n - 1].schema == schema {
         list[n - 1].cols.push(col.clone())

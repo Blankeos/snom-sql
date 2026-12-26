@@ -6,14 +6,16 @@ pub struct Db {
     engine: Engine
     /// What the server calls itself, with its version.
     greeting: str = ""
-    priv pg: Vec<PgDb>
+    priv pg: Vec<PgDb> = []
+    priv lite: Vec<SqliteDb> = []
 }
 
 pub fn Db.open(p: Profile, password: str) -> Db needs { Line } fails { Fault } {
-    let d = Db { engine: p.engine, pg: [] }
+    let d = Db { engine: p.engine }
     errdefer d.close()
     match p.engine.traits().speech {
         .Pg => d.pg.push(PgDb.open(p, password)?)
+        .Sqlite => d.lite.push(SqliteDb.open(p)?)
         _ => fail Fault { text: "${p.engine.name()} is not ready yet", gone: true }
     }
     d.greeting = d.hello() ?? ""
@@ -22,12 +24,14 @@ pub fn Db.open(p: Profile, password: str) -> Db needs { Line } fails { Fault } {
 
 pub fn Db.close(move d: Db) needs { Line } {
     for x in move d.pg { x.close() }
+    for x in move d.lite { x.close() }
 }
 
 /// Runs one statement and gives back at most `limit` rows. 0 means all.
 pub fn Db.run(mut d: Db, sql: str, args: Vec<Option<str>>, limit: u64) -> Outcome needs { Line } fails { Fault } {
     let began = std.sys.Clock.now()
     let o = if !d.pg.is_empty() { d.pg[0].run(sql, args, limit)? }
+    else if !d.lite.is_empty() { d.lite[0].run(sql, args, limit)? }
     else { fail Fault.lost("The connection is closed") }
     o.took_ns = std.sys.Clock.now() - began
     o
@@ -39,6 +43,7 @@ pub fn Db.word(mut d: Db, sql: str) -> str needs { Line } fails { Fault } { d.ru
 priv fn Db.hello(mut d: Db) -> str needs { Line } fails { Fault } {
     match d.engine.traits().speech {
         .Pg => { let v = d.word("SELECT version()")?; first_words(v) }
+        .Sqlite => "SQLite ${d.word("SELECT sqlite_version()")?}"
         _ => ""
     }
 }

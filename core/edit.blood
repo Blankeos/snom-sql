@@ -66,16 +66,44 @@ pub fn Draft.toggle_gone(mut d: Draft, row: u64) {
     if d.gone.contains(row) { d.gone.retain { g => g != row } } else { d.gone.push(row) }
 }
 
-/// The type to give a parameter so the database reads the text as the column would.
-priv fn slot_for(t: Target, col: u64, n: u64) -> str {
-    let slot = t.engine.slot(n)
-    let ty = t.cols[col].type_name.clone()
+/// Adds a value to `args` and gives back what stands for it in the statement: a slot, with whatever the
+/// engine needs around it to read the text as a value of type `ty`.
+pub fn give(e: Engine, ty: str, kind: u8, text: str, mut args: Vec<Option<str>>) -> str {
+    let slot = e.slot(args.len() + 1)
+    let speech = e.traits().speech
+    if kind == BYTES && text.starts_with("0x") {
+        let hex = "${text[2..]}"
+        match speech {
+            .Pg => args.push(.Some("\\x${hex}"))
+            .Tds => args.push(.Some(text.clone()))
+            _ => args.push(.Some(hex))
+        }
+        return match speech {
+            .Pg => "${slot}::bytea"
+            .Tds => "CONVERT(varbinary(max), ${slot}, 1)"
+            .Click | .MySql | .Sqlite | .Hrana | .Duck => "unhex(${slot})"
+            .Oracle => "HEXTORAW(${slot})"
+            .Trino | .Big => "from_hex(${slot})"
+            .Snow => "TO_BINARY(${slot}, 'HEX')"
+            .Fire => "HEX_DECODE(${slot})"
+            _ => slot
+        }
+    }
+    args.push(.Some(text.clone()))
     if ty.len() == 0 { return slot }
-    match t.engine.traits().speech {
+    match speech {
         .Pg | .Duck => "${slot}::${ty}"
-        .Click => "CAST(${slot} AS ${ty})"
+        .Click | .Trino | .Snow | .Big => "CAST(${slot} AS ${ty})"
+        // A column without a declared type compares text with text only.
+        .Sqlite | .Hrana => if kind == NUMBER { "CAST(${slot} AS NUMERIC)" } else { slot }
         _ => slot
     }
+}
+
+/// What a cell really holds. SQLite lets a cell differ from its column.
+priv fn cell_kind(t: Target, rows: Rows, row: u64, col: u64) -> u8 {
+    let k = rows.kind(row, col)
+    if k == NUMBER || k == BYTES { k } else { t.cols[col].kind }
 }
 
 priv fn where_row(t: Target, rows: Rows, row: u64, mut args: Vec<Option<str>>) -> str {
@@ -83,8 +111,8 @@ priv fn where_row(t: Target, rows: Rows, row: u64, mut args: Vec<Option<str>>) -
     for k in t.keys {
         let name = t.engine.ident(t.cols[k].name)
         if rows.value(row, k) is .Some(v) {
-            args.push(.Some(v))
-            parts.push("${name} = ${slot_for(t, k, args.len())}")
+            let slot = give(t.engine, t.cols[k].type_name, cell_kind(t, rows, row, k), v, mut args)
+            parts.push("${name} = ${slot}")
         } else { parts.push("${name} IS NULL") }
     }
     std.text.join(parts, " AND ")
@@ -117,8 +145,8 @@ pub fn Draft.orders(d: Draft, t: Target, rows: Rows) -> Vec<Order> fails { Fault
                 .Null => sets.push("${name} = NULL")
                 .Default => sets.push("${name} = DEFAULT")
                 .Text { text } => {
-                    args.push(.Some(text.clone()))
-                    sets.push("${name} = ${slot_for(t, other.col, args.len())}")
+                    let slot = give(t.engine, t.cols[other.col].type_name, t.cols[other.col].kind, text, mut args)
+                    sets.push("${name} = ${slot}")
                 }
             }
         }
@@ -135,9 +163,8 @@ pub fn Draft.orders(d: Draft, t: Target, rows: Rows) -> Vec<Order> fails { Fault
                 .Default => continue
                 .Null => { names.push(t.engine.ident(t.cols[i].name)); slots.push("NULL") }
                 .Text { text } => {
-                    args.push(.Some(text.clone()))
                     names.push(t.engine.ident(t.cols[i].name))
-                    slots.push(slot_for(t, i, args.len()))
+                    slots.push(give(t.engine, t.cols[i].type_name, t.cols[i].kind, text, mut args))
                 }
             }
         }

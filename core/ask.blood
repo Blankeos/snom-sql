@@ -34,17 +34,6 @@ priv fn like_arg(e: Engine, before: str, text: str, after: str) -> str {
     "${before}${like_text(text)}${after}"
 }
 
-/// The slot for a value that is compared with a column of `ty`.
-priv fn typed_slot(e: Engine, ty: str, n: u64) -> str {
-    let slot = e.slot(n)
-    if ty.len() == 0 { return slot }
-    match e.traits().speech {
-        .Pg | .Duck => "${slot}::${ty}"
-        .Trino | .Snow | .Big => "CAST(${slot} AS ${ty})"
-        _ => slot
-    }
-}
-
 priv fn type_in(fields: Vec<Field>, name: str) -> str {
     for f in fields { if f.name == name { return f.type_name.clone() } }
     ""
@@ -58,8 +47,8 @@ pub fn condition(e: Engine, filters: Vec<Filter>, fields: Vec<Field>, extra: str
         let ty = type_in(fields, f.col)
         let math = match f.op { .Is => "=", .Not => "<>", .Less => "<", .LessIs => "<=", .More => ">", .MoreIs => ">=", _ => "" }
         if math.len() > 0 {
-            args.push(.Some(f.text.clone()))
-            parts.push("${name} ${math} ${typed_slot(e, ty, args.len())}")
+            let slot = give(e, ty, kind_of_type(ty), f.text, mut args)
+            parts.push("${name} ${math} ${slot}")
             continue
         }
         match f.op {
@@ -76,8 +65,7 @@ pub fn condition(e: Engine, filters: Vec<Filter>, fields: Vec<Field>, extra: str
                 for one in f.text.split(",") {
                     let v = one.trim()
                     if v.len() == 0 { continue }
-                    args.push(.Some(v.clone()))
-                    slots.push(typed_slot(e, ty, args.len()))
+                    slots.push(give(e, ty, kind_of_type(ty), v, mut args))
                 }
                 if slots.is_empty() { parts.push("1 = 0") } else { parts.push("${name} IN (${std.text.join(slots, ", ")})") }
             }

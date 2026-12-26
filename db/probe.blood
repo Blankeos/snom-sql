@@ -87,7 +87,8 @@ priv fn probe_sql(mut d: Db, e: Engine) needs { Line, std.sys.Stdio } fails { Fa
     expect(page.rows.count() == 2 && page.rows.more, "a page of two, and more to come")?
     expect(page.rows.cell(0, 0) == "9007199254740993", "a big whole number survives")?
     expect(page.rows.cell(0, 1) == odd, "quotes, new lines and snow survive")?
-    expect(page.rows.cell(0, 2).starts_with("12345678.0123456789"), "a decimal keeps every digit")?
+    // SQLite keeps decimals as 8-byte floats, whatever the column says.
+    expect(page.rows.cell(0, 2).starts_with(if speech is .Sqlite | .Hrana { "12345678.0123" } else { "12345678.0123456789" }), "a decimal keeps its digits")?
     expect(page.rows.cell(0, 3).starts_with("2026-02-03"), "a time reads as a time")?
     let next = d.page(Ask { thing: thing.clone(), sorts: ask.sorts.clone(), limit: 2, offset: 2 }, shape)?
     expect(next.rows.count() == 1 && !next.rows.more && next.rows.is_null(0, 1), "the second page ends, with a NULL")?
