@@ -1,0 +1,8 @@
+#!/bin/sh
+# Take what others pushed, check, and push.
+set -e
+cd "$(dirname "$0")/.."
+git fetch -q origin main
+git rebase -q origin/main
+scripts/chk
+scripts/push.sh 2>&1 | tail -1
