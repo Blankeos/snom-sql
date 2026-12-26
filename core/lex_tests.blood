@@ -58,3 +58,27 @@ test "unfinished quotes and notes do not run off the end" {
         assert ps[ps.len() - 1].end == sql.len()
     }
 }
+
+test "mongosh lines part without semicolons, and say what they do" {
+    let text = "db.a.find({\n  db: 1\n})\n  .limit(5)\ndb.b.drop(); show dbs\n\nuse x"
+    let all = statements(text, .Mongo)
+    assert all.len() == 4
+    assert text[all[0].at..all[0].end].ends_with(".limit(5)")
+    assert text[all[2].at..all[2].end] == "show dbs"
+    assert danger_of("db.a.find({drop: 1}).sort({x: 1})", .Mongo) is .None
+    assert danger_of("db.a.drop()", .Mongo) is .Destroys
+    assert danger_of("db.a.deleteMany({})", .Mongo) is .Destroys
+    assert danger_of("db.a.deleteMany({a: 1})", .Mongo) is .Writes
+    assert danger_of("db.a.aggregate([{$$match: {}}, {$$out: 'b'}])", .Mongo) is .Writes
+    assert danger_of("db.a.aggregate([{$$match: {}}])", .Mongo) is .None
+}
+
+test "every line is a Redis command" {
+    let text = "GET a\n# note\n  SET b \"x\ny\" \n\nFLUSHALL"
+    let all = statements(text, .Redis)
+    assert all.len() == 3
+    assert text[all[1].at..all[1].end] == "SET b \"x\ny\""
+    assert danger_of("get a", .Redis) is .None
+    assert danger_of("SET a 1", .Redis) is .Writes
+    assert danger_of("FLUSHALL", .Redis) is .Destroys
+}

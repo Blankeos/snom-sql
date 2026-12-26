@@ -9,6 +9,7 @@ pub fn Db.things(mut d: Db) -> Vec<Thing> needs { Line } fails { Fault } {
         .Tds => d.tds_things()?
         .Sqlite => d.lite_things()?
         .Click => d.click_things()?
+        .Mongo => d.mongo[0].things()?
         _ => []
     }
 }
@@ -21,6 +22,7 @@ pub fn Db.shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault } {
         .Tds => d.tds_shape(t)?
         .Sqlite => d.lite_shape(t)?
         .Click => d.click_shape(t)?
+        .Mongo => d.mongo[0].shape(t)?
         _ => Shape { thing: t.clone() }
     }
     if s.ddl.len() == 0 && d.engine.traits().sql { s.ddl = s.make_ddl(d.engine) }
@@ -29,6 +31,7 @@ pub fn Db.shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault } {
 
 /// The other databases on the same server.
 pub fn Db.databases(mut d: Db) -> Vec<str> needs { Line } fails { Fault } {
+    if !d.mongo.is_empty() { return d.mongo[0].names()? }
     let sql = match d.engine.traits().speech {
         .Pg => "SELECT datname FROM pg_catalog.pg_database WHERE NOT datistemplate AND datallowconn ORDER BY 1"
         .MySql => "SELECT schema_name FROM information_schema.schemata WHERE lower(schema_name) NOT IN ('information_schema', 'performance_schema', 'mysql', 'sys', 'metrics_schema') ORDER BY 1"

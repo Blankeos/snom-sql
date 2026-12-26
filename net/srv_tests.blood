@@ -1,0 +1,25 @@
+namespace snom
+
+test "SRV and TXT answers are read, with names that point back" {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(dns_question("_mongodb._tcp.a.example.com", 33, 7).view_of())
+    b.put_u16_be(6, 2)
+    // First: port 27018, "one" + a pointer to "example.com" at 28.
+    for part in [0xC00Cu16, 33u16, 1u16, 0u16, 60u16, 12u16, 0u16, 0u16, 27018u16] { b.push_u16_be(part) }
+    b.push_byte(3); b.push_str("one"); b.push_u16_be(0xC01C)
+    // Second: a text of two pieces.
+    for part in [0xC00Cu16, 16u16, 1u16, 0u16, 60u16, 7u16] { b.push_u16_be(part) }
+    b.push_byte(2); b.push_str("ab"); b.push_byte(3); b.push_str("c=d")
+    let hosts = srv_answers(b.view_of())
+    assert hosts.len() == 1
+    assert hosts[0].host == "one.example.com"
+    assert hosts[0].port == 27018
+    assert txt_answers(b.view_of()) == ["abc=d"]
+}
+
+test "the published SCRAM-SHA-256 example" {
+    let salt = std.enc.base64_decode_vec("W22ZaJ0SNY7soEsUEjb6gQ==", .Standard)?
+    let (proof, server) = scram_proof(true, "pencil", salt.view_of(), 4096, "n=user,r=rOprNGfwEbeRWgbNEkqO,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096,c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0")?
+    assert std.enc.base64_str(proof.view_of(), .Standard) == "dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+    assert std.enc.base64_str(server.view_of(), .Standard) == "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
+}

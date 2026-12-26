@@ -149,8 +149,19 @@ pub fn statements(text: str, engine: Engine) -> Vec<Span> {
     let deep: u64 = 0
     let words: u64 = 0
     let create = false
+    if speech is .Redis { return redis_lines(text) }
+    // mongosh needs no semicolons: a new line that starts with `db`, `show` or `use` is a new statement.
+    let fresh_line = false
+    let inside: u64 = 0
     for p in lex(text, engine) {
-        if p.part is .Space { continue }
+        if p.part is .Space { if text[p.at..p.end].contains("\n") { fresh_line = true }; continue }
+        if speech is .Mongo {
+            let t = text[p.at..p.end]
+            if fresh_line && inside == 0 && (t == "db" || t == "show" || t == "use") && from is .Some(f) { out.push(Span { at: f, end: last }); from = .None }
+            if t == "(" || t == "{" || t == "[" { inside += 1 }
+            if (t == ")" || t == "}" || t == "]") && inside > 0 { inside -= 1 }
+            fresh_line = false
+        }
         if p.part is .Note && from is .None { continue }
         let word: str = if p.part is .Keyword | .Word { lower_part(text, p) } else { "" }
         // SQL Server's batches end with GO on its own line.
@@ -181,6 +192,30 @@ pub fn statements(text: str, engine: Engine) -> Vec<Span> {
         if !(p.part is .Note) { last = p.end }
     }
     if from is .Some(f) { if last > f { out.push(Span { at: f, end: last }) } }
+    out
+}
+
+/// Every line is a command. A line that starts with `#` is a note.
+priv fn redis_lines(text: str) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let b: [u8] = text
+    let from: u64 = 0
+    let quote: u8 = 0
+    let at: u64 = 0
+    while at <= b.len() {
+        let c: u8 = if at < b.len() { b[at] } else { '\n' }
+        if quote != 0 && at < b.len() { if c == '\\' && quote == '"' { at += 1 } else if c == quote { quote = 0 }; at += 1; continue }
+        if c == '"' || c == '\'' { quote = c; at += 1; continue }
+        if c == '\n' {
+            let i = from
+            let j = std.num.min<u64>(at, b.len())
+            while i < j && blank(b[i]) { i += 1 }
+            while j > i && blank(b[j - 1]) { j -= 1 }
+            if j > i && b[i] != '#' { out.push(Span { at: i, end: j }) }
+            from = at + 1
+        }
+        at += 1
+    }
     out
 }
 
@@ -219,6 +254,8 @@ pub enum Danger {
 }
 
 pub fn danger_of(sql: str, engine: Engine) -> Danger {
+    if engine is .Mongo { return mongo_danger(sql) }
+    if engine is .Redis { return redis_danger(sql) }
     let words: Vec<str> = []
     let deep: u64 = 0
     // Only words outside brackets decide, so a WHERE in a subquery does not make a DELETE safe.
@@ -253,6 +290,47 @@ pub fn danger_of(sql: str, engine: Engine) -> Danger {
         "begin" | "start" | "commit" | "end" | "rollback" | "savepoint" | "release" => .None
         _ => .Writes
     }
+}
+
+priv fn mongo_danger(sql: str) -> Danger {
+    let calls: Vec<str> = []
+    let word = ""
+    let first = ""
+    // Only words outside brackets are calls; the rest are values and names of fields.
+    let deep: u64 = 0
+    let bare = false
+    let pieces = lex(sql, .Mongo)
+    for i in 0..pieces.len() {
+        let p = pieces[i]
+        if p.part is .Space | .Note { continue }
+        let t = sql[p.at..p.end]
+        if p.part is .Keyword | .Word { word = t.clone(); if first.len() == 0 { first = t.clone() }; if deep > 0 && (word == "$$out" || word == "$$merge" || word == "out" || word == "merge") { calls.push("$$out") } }
+        if p.part is .Slot | .Text && deep > 0 && (t.contains("$$out") || t.contains("$$merge")) { calls.push("$$out") }
+        if t == "(" { if deep == 0 { calls.push(word.clone()); bare = i + 1 < pieces.len() && sql[pieces[i + 1].at..].starts_with("{}") || sql[p.end..].trim().starts_with(")") }; deep += 1 }
+        if t == ")" && deep > 0 { deep -= 1 }
+    }
+    if first == "show" || first == "use" || first.len() == 0 { return .None }
+    let worst: Danger = .None
+    for c in calls {
+        match c {
+            "drop" | "dropDatabase" => return .Destroys
+            "deleteMany" | "updateMany" | "remove" => { if bare || sql.contains("Many({}") { return .Destroys }; worst = .Writes }
+            "find" | "findOne" | "aggregate" | "count" | "countDocuments" | "estimatedDocumentCount" | "distinct" | "getIndexes" | "stats" | "sort" | "limit" | "skip" | "projection" | "hint" | "collation"
+            | "toArray" | "pretty" | "explain" | "itcount" | "size" | "min" | "max" | "comment" | "maxTimeMS" | "batchSize" | "allowDiskUse" | "getCollection" | "getCollectionNames" | "getName" | "version" | "serverStatus" => {}
+            _ => worst = .Writes
+        }
+    }
+    worst
+}
+
+priv fn redis_danger(line: str) -> Danger {
+    let words: Vec<str> = []
+    for w in line.trim().split(" ") { if w.len() > 0 { words.push(std.text.ascii_lower_str(w)) } }
+    if words.is_empty() { return .None }
+    let read = " get mget getrange strlen exists type ttl pttl expiretime keys scan sscan hscan zscan hget hgetall hmget hkeys hvals hlen hexists hstrlen hrandfield lrange llen lindex lpos smembers scard sismember smismember srandmember sinter sunion sdiff sintercard zrange zrangebyscore zrangebylex zrevrange zrevrangebyscore zcard zcount zlexcount zscore zmscore zrank zrevrank zrandmember zinter zunion zdiff xrange xrevrange xlen xinfo xpending xread bitcount bitpos getbit pfcount geopos geodist geohash geosearch dbsize info ping echo time object memory randomkey select lastsave command dump json.get json.type json.mget json.objkeys json.arrlen ft.search ft.info ts.range ts.get "
+    if words[0] == "flushall" || words[0] == "flushdb" { return .Destroys }
+    if words[0] == "config" && words.len() > 1 && words[1] == "get" { return .None }
+    if read.contains(" ${words[0]} ") { .None } else { .Writes }
 }
 
 priv fn changes(words: Vec<str>) -> bool {

@@ -79,6 +79,7 @@ pub fn condition(e: Engine, filters: Vec<Filter>, fields: Vec<Field>, extra: str
 
 /// The statement for one page. One row more than asked is fetched, to know whether there is a next page.
 pub fn Ask.order(a: Ask, e: Engine, fields: Vec<Field>, keys: Vec<str>) -> Order {
+    if e is .Mongo { return a.mongo_order(fields, keys) }
     let args: Vec<Option<str>> = []
     let where = condition(e, a.filters, fields, a.where, mut args)
     let path = e.path(a.thing.schema, a.thing.name)
@@ -113,10 +114,73 @@ pub fn Ask.order(a: Ask, e: Engine, fields: Vec<Field>, keys: Vec<str>) -> Order
 
 /// The statement that counts the rows a page is part of.
 pub fn Ask.count_order(a: Ask, e: Engine, fields: Vec<Field>) -> Order {
+    if e is .Mongo { return Order { sql: "${mongo_path(a.thing.name)}.countDocuments(${mongo_condition(a, fields)})" } }
     let args: Vec<Option<str>> = []
     let where = condition(e, a.filters, fields, a.where, mut args)
     let sql = "SELECT count(*) FROM ${e.path(a.thing.schema, a.thing.name)}"
     if e.traits().speech is .Tds { sql = sql.replace("count(*)", "count_big(*)") }
     if where.len() > 0 { sql = "${sql} WHERE ${where}" }
     Order { sql, args }
+}
+
+priv fn kind_in(fields: Vec<Field>, name: str) -> u8 {
+    for f in fields { if f.name == name { return f.kind } }
+    TEXT
+}
+
+/// The filters as a MongoDB query.
+pub fn mongo_condition(a: Ask, fields: Vec<Field>) -> str {
+    let parts: Vec<str> = []
+    for f in a.filters {
+        let ty = type_in(fields, f.col)
+        // A field with numbers of several types is still a field of numbers.
+        let kind = if ty == "mixed" { kind_in(fields, f.col) } else { bson_kind(ty) }
+        if ty == "mixed" && kind == TEXT && (f.op is .Is | .Not) && mongo_literal("", NUMBER, f.text) != mongo_literal("string", TEXT, f.text) {
+            let name = ""
+            push_json_text(mut name, f.col)
+            parts.push("{${name}: {${if f.op is .Is { "$$in" } else { "$$nin" }}: [${f.text.trim()}, ${mongo_literal("string", TEXT, f.text)}]}}")
+            continue
+        }
+        let name = ""
+        push_json_text(mut name, f.col)
+        let sign = match f.op { .Is => "$$eq", .Not => "$$ne", .Less => "$$lt", .LessIs => "$$lte", .More => "$$gt", .MoreIs => "$$gte", _ => "" }
+        if sign.len() > 0 { parts.push("{${name}: {${sign}: ${mongo_literal(ty, kind, f.text)}}}"); continue }
+        match f.op {
+            .Null => parts.push("{${name}: null}")
+            .NotNull => parts.push("{${name}: {$$ne: null}}")
+            .In => {
+                let all: Vec<str> = []
+                for one in f.text.split(",") { if one.trim().len() > 0 { all.push(mongo_literal(ty, kind, one.trim())) } }
+                parts.push("{${name}: {$$in: [${std.text.join(all, ", ")}]}}")
+            }
+            _ => {
+                let pattern = regex_text(f.text)
+                if f.op is .Starts { pattern = "^${pattern}" }
+                if f.op is .Ends { pattern = "${pattern}$$" }
+                let q = ""
+                push_json_text(mut q, pattern)
+                // Patterns see only texts, so anything else is turned into text first.
+                let one = if ty == "string" || ty == "mixed" || ty == "" { "{${name}: {$$regex: ${q}, $$options: \"i\"}}" } else {
+                    let at = ""
+                    push_json_text(mut at, "$$${f.col}")
+                    "{$$expr: {$$regexMatch: {input: {$$convert: {input: ${at}, to: \"string\", onError: \"\", onNull: \"\"}}, regex: ${q}, options: \"i\"}}}"
+                }
+                parts.push(if f.op is .HasNot { "{$$nor: [${one}]}" } else { one })
+            }
+        }
+    }
+    if a.where.trim().len() > 0 { parts.push(a.where.trim().clone()) }
+    if parts.is_empty() { return "{}" }
+    if parts.len() == 1 { return parts[0].clone() }
+    "{$$and: [${std.text.join(parts, ", ")}]}"
+}
+
+priv fn Ask.mongo_order(a: Ask, fields: Vec<Field>, keys: Vec<str>) -> Order {
+    let sorts: Vec<str> = []
+    for s in a.sorts { let q = ""; push_json_text(mut q, s.col); sorts.push("${q}: ${if s.down { "-1" } else { "1" }}") }
+    if !a.sorts.is_empty() || a.offset > 0 { for k in keys { if !(a.sorts.any { s => s.col == k }) { let q = ""; push_json_text(mut q, k); sorts.push("${q}: 1") } } }
+    let sql = "${mongo_path(a.thing.name)}.find(${mongo_condition(a, fields)})"
+    if !sorts.is_empty() { sql = "${sql}.sort({${std.text.join(sorts, ", ")}})" }
+    if a.offset > 0 { sql = "${sql}.skip(${a.offset})" }
+    Order { sql: "${sql}.limit(${a.limit + 1})" }
 }

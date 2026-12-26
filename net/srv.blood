@@ -1,0 +1,121 @@
+/// Looks up SRV and TXT records, which `mongodb+srv` addresses need. The Mac's own lookups give
+/// addresses only, so this asks the Mac's name servers itself, over TCP.
+namespace snom
+
+pub struct SrvHost { host: str, port: u16 }
+
+/// The name servers in `/etc/resolv.conf`.
+priv fn name_servers() -> Vec<str> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("/etc/resolv.conf")? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    let out: Vec<str> = []
+    for line in text.split("\n") { if line.starts_with("nameserver ") { out.push(line[11..].trim().clone()) } }
+    out
+}
+
+pub fn dns_question(name: str, sort: u16, id: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(id)
+    b.push_u16_be(0x0100)
+    b.push_u16_be(1)
+    b.push_u16_be(0); b.push_u16_be(0); b.push_u16_be(0)
+    for part in name.split(".") { if part.len() > 0 && part.len() < 64 { b.push_byte(part.len().to_u8()); b.push_str(part) } }
+    b.push_byte(0)
+    b.push_u16_be(sort)
+    b.push_u16_be(1)
+    b.view_of().to_vec()
+}
+
+priv fn be16(b: [u8], at: u64) -> u64 { if at + 2 > b.len() { 0 } else { (b[at].to_u64() << 8) | b[at + 1].to_u64() } }
+
+/// A name inside an answer. Names may point back at earlier ones.
+priv fn dns_name(b: [u8], mut at: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = at
+    let jumped = false
+    let steps: u64 = 0
+    while i < b.len() && steps < 128 {
+        steps += 1
+        let n = b[i].to_u64()
+        if n == 0 { if !jumped { at = i + 1 }; break }
+        if n >= 192 { if !jumped { at = i + 2 }; jumped = true; i = be16(b, i) & 0x3FFF; continue }
+        if i + 1 + n > b.len() { break }
+        if out.len() > 0 { out.push_byte('.') }
+        out.push_bytes(b[i + 1..i + 1 + n])
+        i += 1 + n
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The answers of one kind: where each record's data starts and how long it is.
+priv fn dns_answers(b: [u8], sort: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if b.len() < 12 { return out }
+    let at: u64 = 12
+    for _ in 0..be16(b, 4) { let _ = dns_name(b, mut at); at += 4 }
+    for _ in 0..be16(b, 6) {
+        let _ = dns_name(b, mut at)
+        if at + 10 > b.len() { break }
+        let n = be16(b, at + 8)
+        if at + 10 + n > b.len() { break }
+        if be16(b, at) == sort { out.push((at + 10, n)) }
+        at += 10 + n
+    }
+    out
+}
+
+pub fn srv_answers(b: [u8]) -> Vec<SrvHost> {
+    let out: Vec<SrvHost> = []
+    for a in dns_answers(b, 33) {
+        let at = a.0 + 6
+        out.push(SrvHost { port: be16(b, a.0 + 4).to_u16(), host: dns_name(b, mut at) })
+    }
+    out
+}
+
+pub fn txt_answers(b: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in dns_answers(b, 16) {
+        let one = std.bytes.Bytes.new()
+        let i = a.0
+        while i < a.0 + a.1 { let n = b[i].to_u64(); one.push_bytes(b[i + 1..std.num.min<u64>(i + 1 + n, a.0 + a.1)]); i += 1 + n }
+        out.push(std.text.from_utf8_lossy(one.view_of()))
+    }
+    out
+}
+
+priv fn dns_ask(name: str, sort: u16) -> Vec<u8> needs { Line } fails { Fault } {
+    let why = Fault { text: "The Mac's name servers did not answer", hint: "Paste the longer mongodb:// address instead, which lists the servers.", gone: true }
+    for server in name_servers() {
+        let r = try { dns_try(server, name, sort)? } catch { f => { if f.text == "Stopped" { fail f }; continue } }
+        return r
+    }
+    fail why
+}
+
+priv fn dns_try(server: str, name: str, sort: u16) -> Vec<u8> needs { Line } fails { Fault } {
+    let w = Wire.dial(server, 53, 3000)?
+    errdefer w.close()
+    w.patience_ms = 4000
+    let q = dns_question(name, sort, 0x51AB)
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(q.len().to_u16())
+    b.push_bytes(q.view_of())
+    w.send(b.view_of())?
+    let n = w.take(2)?
+    let r = w.take((n[0].to_u64() << 8) | n[1].to_u64())?
+    if r.len() < 12 || r[0] != 0x51 || r[1] != 0xAB { fail Fault.odd("an answer to another question") }
+    w.close()
+    r
+}
+
+/// The servers behind a `mongodb+srv` name, and the options that come with it.
+pub fn find_srv(name: str) -> (Vec<SrvHost>, str) needs { Line } fails { Fault } {
+    let hosts = srv_answers(dns_ask("_mongodb._tcp.${name}", 33)?.view_of())
+    if hosts.is_empty() { fail Fault { text: "No MongoDB servers are listed for ${name}", hint: "Check the address.", gone: true } }
+    // Only servers under the same name are trusted, so a forged answer cannot send the password away.
+    let dot = try { name.find(".")? } catch { NotFound { .. } => 0 }
+    let parent = std.text.ascii_lower_str("${name[dot..]}")
+    for h in hosts { if !std.text.ascii_lower_str(h.host).ends_with(parent) { fail Fault.lost("${h.host} does not belong to ${name}") } }
+    let texts: Vec<str> = try { txt_answers(dns_ask(name, 16)?.view_of()) } catch { Fault { .. } => [] }
+    (hosts, if texts.is_empty() { "" } else { texts[0].clone() })
+}

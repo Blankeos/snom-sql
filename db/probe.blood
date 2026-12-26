@@ -48,6 +48,7 @@ priv fn probe_all(p: Profile, password: str) needs { Line, std.sys.Stdio } fails
     let e = p.engine
     let t = e.traits()
     if t.sql { probe_sql(mut d, e)? }
+    if e is .Mongo { probe_mongo(mut d)? }
     d.close()
 }
 
@@ -168,4 +169,85 @@ pub fn look(url: str, name: str) -> u8 needs { Line, std.sys.Stdio } {
         d.close()
         0
     } catch { f => { say("FAILED ${f.text} | ${f.hint} | ${f.code}"); 1 } }
+/// The columns of a page, for the changes made in it.
+priv fn target_of(e: Engine, thing: Thing, page: Outcome) -> Target {
+    let cols: Vec<Column> = []
+    for c in page.rows.cols { cols.push(Column { name: c.name.clone(), type_name: c.type_name.clone(), kind: c.kind }) }
+    Target { engine: e, schema: thing.schema.clone(), table: thing.name.clone(), cols, keys: [0] }
+}
+
+priv fn col(o: Outcome, name: str) -> u64 { o.rows.column(name) ?? 99 }
+
+priv fn probe_mongo(mut d: Db) needs { Line, std.sys.Stdio } fails { Fault } {
+    let none: Vec<Option<str>> = []
+    try { let _ = d.run("db.snom_probe.drop()", none, 0)? } catch { f => if f.gone { fail f } }
+    let made = d.run("db.snom_probe.insertMany([{name: 'it\\'s \"né\" 雪 $$1', n: NumberLong('9007199254740993'), price: NumberDecimal('12345678.0123456789'), at: ISODate('2026-02-03T04:05:06.789Z'), tags: ['a', {b: 1}]}, {name: 'two', n: 2, ok: true}, {name: 'three', n: 3.5, u: UUID('61f0c404-5cb3-11e7-907b-a6006ad3dba0'), raw: BinData(0, 'Af8=')}])", none, 0)?
+    expect(made.changed == .Some(3), "three documents added")?
+    let _ = d.run("db.snom_probe.createIndex({name: 1}, {unique: true})", none, 0)?
+    let seen: Option<Thing> = .None
+    for x in d.things()? { if x.name == "snom_probe" { seen = .Some(x.clone()) } }
+    let .Some(thing) = seen else { fail Fault.of("the new collection is not in the list") }
+    expect(thing.about == .Some(3), "the list knows how many")?
+    let shape = d.shape(thing)?
+    let kinds: Vec<str> = []
+    for f in shape.fields { kinds.push("${f.name} ${f.type_name}") }
+    say("  ok shape: ${std.text.join(kinds, ", ")}; ${shape.indexes.len()} indexes; ${shape.note}")
+    let page = d.page(Ask { thing: thing.clone(), sorts: [By { col: "name" }], limit: 2 }, shape)?
+    grid(page)
+    expect(page.rows.count() == 2 && page.rows.more, "a page of two, and more to come")?
+    expect(page.rows.cell(0, col(page, "n")) == "9007199254740993", "a big whole number survives")?
+    expect(page.rows.cell(0, col(page, "price")) == "12345678.0123456789", "a decimal keeps its digits")?
+    expect(page.rows.cell(0, col(page, "tags")) == "[\"a\",{\"b\":1}]", "what is nested reads as JSON")?
+    let next = d.page(Ask { thing: thing.clone(), sorts: [By { col: "name" }], limit: 2, offset: 2 }, shape)?
+    expect(next.rows.count() == 1 && !next.rows.more, "the second page ends")?
+    let tries: Vec<(Filter, u64)> = [
+        (Filter { col: "name", op: .Has, text: "\" 雪 $$" }, 1), (Filter { col: "name", op: .Starts, text: "T" }, 2), (Filter { col: "name", op: .HasNot, text: "t" }, 0)
+        (Filter { col: "n", op: .More, text: "2" }, 2), (Filter { col: "n", op: .In, text: "2, 3.5" }, 2), (Filter { col: "ok", op: .Is, text: "true" }, 1), (Filter { col: "ok", op: .Null }, 2)
+        (Filter { col: "price", op: .Has, text: "0123" }, 1), (Filter { col: "u", op: .Is, text: "61f0c404-5cb3-11e7-907b-a6006ad3dba0" }, 1), (Filter { col: "raw", op: .Is, text: "0x01ff" }, 1)
+        (Filter { col: "at", op: .Less, text: "2026-03-01" }, 1), (Filter { col: "_id", op: .Is, text: page.rows.cell(0, 0) }, 1)
+    ]
+    for one in tries {
+        let ask = Ask { thing: thing.clone(), filters: [Filter { col: one.0.col.clone(), op: one.0.op, text: one.0.text.clone() }] }
+        let n = d.page(ask, shape)?.rows.count()
+        let m = d.count(ask, shape)?
+        expect(n == one.1 && m == n, "${one.0.col} ${one.0.op.word()} ${one.0.text}: ${n}")?
+    }
+    let all = d.page(Ask { thing: thing.clone(), sorts: [By { col: "name" }], where: "{n: {$$exists: true}}" }, shape)?
+    let change = Draft {}
+    change.set(all.rows, 1, col(all, "name"), .Text { text: "3" })
+    change.set(all.rows, 1, col(all, "n"), .Text { text: "4.5" })
+    change.set(all.rows, 1, col(all, "tags"), .Text { text: "[1, {c: 2}]" })
+    change.set(all.rows, 1, col(all, "raw"), .Default)
+    change.toggle_gone(2)
+    let line: Vec<Value> = []
+    for c in all.rows.cols { line.push(if c.name == "name" { .Text { text: "new" } } else { .Default }) }
+    change.fresh.push(line)
+    let orders = change.orders(target_of(.Mongo, thing, all), all.rows)?
+    for o in orders { say("    ${o.preview(.Mongo)}") }
+    let _ = d.apply(orders)?
+    let after = d.page(Ask { thing: thing.clone(), sorts: [By { col: "name" }] }, shape)?
+    grid(after)
+    expect(after.rows.count() == 3 && after.rows.cell(0, col(after, "name")) == "3" && after.rows.cell(0, col(after, "n")) == "4.5" && after.rows.cell(0, col(after, "tags")) == "[1,{\"c\":2}]" && after.rows.column("raw") is .None, "one changed, one removed, one new")?
+    let gone = try { let _ = d.apply([Order { sql: "db.snom_probe.updateOne({_id: 5}, {$$set: {a: 1}})", single: true }])?; false } catch { f => { say("    ${f.text}"); true } }
+    expect(gone, "changing a document that is gone is noticed")?
+    let groups = d.run("db.snom_probe.aggregate([{$$group: {_id: null, total: {$$sum: 1}}}])", none, 100)?
+    expect(groups.rows.cell(0, 1) == "3", "aggregate")?
+    let twice = try { let _ = d.run("db.snom_probe.insertOne({name: 'new'})", none, 0)?; "" } catch { f => f.text }
+    say("    ${twice}")
+    expect(twice.len() > 0, "a broken rule is explained")?
+    let from = std.sys.Clock.now()
+    let ended = provide { Stop.After(from + 400_000_000) } { try { let _ = d.run("db.snom_probe.find({$$where: 'sleep(20000) || true'})", none, 10)?; "finished" } catch { f => f.text } }
+    let took = (std.sys.Clock.now() - from) / 1_000_000
+    say("    ${ended} after ${took} ms")
+    expect(ended == "Stopped" && took < 6000, "a slow statement stops")?
+    expect(d.count(Ask { thing: thing.clone() }, shape)? == 3, "and the connection still works")?
+    // Enough for several batches.
+    let many: Vec<str> = []
+    for i in 0..1000u64 { many.push("{i: ${i}, name: 'm${i}'}") }
+    let _ = d.run("db.snom_probe.insertMany([${std.text.join(many, ",")}])", none, 0)?
+    expect(d.run("db.snom_probe.find()", none, 0)?.rows.count() == 1003, "every batch is read")?
+    let some = d.run("db.snom_probe.find()", none, 500)?
+    expect(some.rows.count() == 500 && some.rows.more, "a limit holds")?
+    let _ = d.run("db.snom_probe.drop()", none, 0)?
+    say("  ok cleaned up; databases: ${std.text.join(d.databases()?, ", ")}")
 }

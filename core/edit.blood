@@ -145,6 +145,7 @@ priv fn watch(mut o: Order, t: Target, rows: Rows, row: u64) {
 
 /// The statements that carry out a draft: removals, then changes, then new rows.
 pub fn Draft.orders(d: Draft, t: Target, rows: Rows) -> Vec<Order> fails { Fault } {
+    if t.engine is .Mongo { return d.mongo_orders(t, rows)? }
     let out: Vec<Order> = []
     let path = t.engine.path(t.schema, t.table)
     let alter = t.engine is .ClickHouse
@@ -207,6 +208,7 @@ pub fn Draft.orders(d: Draft, t: Target, rows: Rows) -> Vec<Order> fails { Fault
 
 /// A statement with its values written in, for reading. What runs keeps them apart.
 pub fn Order.preview(o: Order, e: Engine) -> str {
+    if o.args.is_empty() { return o.sql.clone() }
     let out = ""
     let n: u64 = 0
     for p in lex(o.sql, e) {
@@ -217,6 +219,59 @@ pub fn Order.preview(o: Order, e: Engine) -> str {
             match o.args[n] { .Some(v) => out.push(e.literal(v)), .None => out.push("NULL") }
             n += 1
         }
+    }
+    out
+}
+
+/// A cell's value as mongosh writes it. A column of many types leaves it to the cell.
+priv fn mongo_cell(t: Target, col: u64, kind: u8, text: str) -> str {
+    let ty = t.cols[col].type_name.clone()
+    mongo_literal(ty, if ty == "mixed" || ty == "null" || ty.len() == 0 { kind } else { t.cols[col].kind }, text)
+}
+
+/// The same, for MongoDB. Its statements hold their values, quoted by us.
+priv fn Draft.mongo_orders(d: Draft, t: Target, rows: Rows) -> Vec<Order> fails { Fault } {
+    let out: Vec<Order> = []
+    let path = mongo_path(t.table)
+    let id: Option<u64> = .None
+    for i in 0..t.cols.len() { if t.cols[i].name == "_id" { id = .Some(i) } }
+    if id is .None && !(d.tweaks.is_empty() && d.gone.is_empty()) { fail Fault { text: "These documents came without their _id", hint: "Without it, two documents cannot be told apart." } }
+    let key = id ?? 0
+    for g in d.gone { out.push(Order { sql: "${path}.deleteOne({_id: ${mongo_cell(t, key, rows.kind(g, key), rows.cell(g, key))}})", single: true }) }
+    let done: Vec<u64> = []
+    for tweak in d.tweaks {
+        let row = tweak.row
+        if done.contains(row) || d.gone.contains(row) { continue }
+        done.push(row)
+        let sets: Vec<str> = []
+        let away: Vec<str> = []
+        for other in d.tweaks {
+            if other.row != row { continue }
+            let name = ""
+            push_json_text(mut name, t.cols[other.col].name)
+            match other.value {
+                .Null => sets.push("${name}: null")
+                .Default => away.push("${name}: 1")
+                .Text { text } => sets.push("${name}: ${mongo_cell(t, other.col, rows.kind(row, other.col), text)}")
+            }
+        }
+        let parts: Vec<str> = []
+        if !sets.is_empty() { parts.push("$$set: {${std.text.join(sets, ", ")}}") }
+        if !away.is_empty() { parts.push("$$unset: {${std.text.join(away, ", ")}}") }
+        out.push(Order { sql: "${path}.updateOne({_id: ${mongo_cell(t, key, rows.kind(row, key), rows.cell(row, key))}}, {${std.text.join(parts, ", ")}})", single: true })
+    }
+    for row in d.fresh {
+        let parts: Vec<str> = []
+        for i in 0..row.len() {
+            let name = ""
+            push_json_text(mut name, t.cols[i].name)
+            match row[i] {
+                .Default => {}
+                .Null => parts.push("${name}: null")
+                .Text { text } => parts.push("${name}: ${mongo_cell(t, i, t.cols[i].kind, text)}")
+            }
+        }
+        out.push(Order { sql: "${path}.insertOne({${std.text.join(parts, ", ")}})" })
     }
     out
 }

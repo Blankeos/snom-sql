@@ -1,0 +1,561 @@
+/// MongoDB's wire protocol: OP_MSG with BSON, SCRAM logins, replica sets and `mongodb+srv`.
+namespace snom
+
+pub struct MongoDb {
+    priv w: Wire
+    priv profile: Profile
+    priv password: str
+    /// Where the login succeeded.
+    priv source: str = ""
+    database: str
+    priv asked: u32 = 0
+    /// Names this session, so its work can be stopped from another connection.
+    priv session: Vec<u8>
+    version: str = ""
+}
+
+pub fn MongoDb.open(p: Profile, password: str) -> MongoDb needs { Line } fails { Fault } {
+    let secure = p.secure
+    let q = p.clone()
+    let hosts: Vec<SrvHost> = []
+    if p.option("srv") == "1" {
+        let (found, options) = find_srv(p.host)?
+        hosts = found
+        if secure is .Try | .Off { secure = .Check }
+        for pair in options.split("&") { if pair.starts_with("authSource=") && p.option("authSource").len() == 0 { q.set_option("authSource", "${pair[11..]}") } }
+    } else {
+        for one in p.host.split(",") {
+            let h = one.trim()
+            let colon = try { std.text.rfind(h, ":")? } catch { NotFound { .. } => h.len() }
+            let port = if colon < h.len() && p.host.contains(",") { whole("${h[colon + 1..]}") ?? p.port.to_u64() } else { p.port.to_u64() }
+            hosts.push(SrvHost { host: if p.host.contains(",") { h[..colon].clone() } else { h.clone() }, port: port.to_u16() })
+        }
+    }
+    let session = try { std.sys.Random.bytes(16)? } catch { _ => fail Fault.lost("No random numbers") }
+    let why = Fault.lost("None of the servers takes writes")
+    let tried: Vec<str> = []
+    let i: u64 = 0
+    while i < hosts.len() && tried.len() < 12 {
+        let h = SrvHost { host: hosts[i].host.clone(), port: hosts[i].port }
+        i += 1
+        let key = "${h.host}:${h.port}"
+        if tried.contains(key.clone()) { continue }
+        tried.push(key)
+        let w = try { dial_direct(h.host, h.port, secure)? } catch { f => { why = f; if why.text == "Stopped" { fail why }; continue } }
+        q.host = h.host.clone()
+        q.port = h.port
+        q.secure = secure
+        let d = MongoDb { w, profile: q.clone(), password: password.clone(), database: if p.database.len() > 0 { p.database.clone() } else { "test" }, session: session.clone() }
+        let more = try { d.greet()? } catch { f => { why = f; d.close(); if hosts.len() > 1 { continue }; fail why } }
+        // A secondary names its primary. One server given by itself is used as it is.
+        if more is .Some(primary) && hosts.len() > 1 {
+            let colon = try { std.text.rfind(primary, ":")? } catch { NotFound { .. } => primary.len() }
+            if primary.len() > 0 { hosts.push(SrvHost { host: primary[..colon].clone(), port: (whole("${primary[std.num.min<u64>(colon + 1, primary.len())..]}") ?? 27017).to_u16() }) }
+            d.close()
+            continue
+        }
+        return d
+    }
+    fail why
+}
+
+/// Says hello and logs in. Gives the primary's name when this is not it.
+priv fn MongoDb.greet(mut d: MongoDb) -> Option<str> needs { Line } fails { Fault } {
+    d.w.patience_ms = 20000
+    let user = d.profile.user.clone()
+    let hello: Vec<(str, Bson)> = [("hello", .Int { n: 1 }), ("client", .Doc { fields: [
+        ("application", .Doc { fields: [("name", bson_text("snom-sql"))] }),
+        ("driver", .Doc { fields: [("name", bson_text("snom-sql")), ("version", bson_text("0.1"))] }),
+        ("os", .Doc { fields: [("type", bson_text("Darwin"))] }),
+    ] })]
+    let chosen = d.profile.option("authSource")
+    let first = if chosen.len() > 0 { chosen.clone() } else if d.profile.database.len() > 0 { d.profile.database.clone() } else { "admin" }
+    if user.len() > 0 { hello.push(("saslSupportedMechs", .Text { s: "${first}.${user}" })) }
+    let h = d.ask("admin", hello)?
+    if (h.count("maxWireVersion") ?? 0) < 6 { fail Fault.lost("This MongoDB is older than 3.6, which this app cannot talk to") }
+    if user.len() > 0 {
+        let ways: Vec<str> = []
+        if h.at("saslSupportedMechs") is .Some(l) { for m in l.items() { if m is .Text(s) { ways.push(s.clone()) } } }
+        let sha256 = ways.is_empty() || ways.contains("SCRAM-SHA-256")
+        let wrong: Option<Fault> = .None
+        try { d.login(first, sha256)?; d.source = first.clone() } catch { f => { if f.gone && f.code.len() == 0 { fail f }; wrong = .Some(f) } }
+        // Most users live in `admin`, whatever database they work in.
+        if wrong is .Some(f) {
+            if chosen.len() > 0 || first == "admin" { fail f }
+            let done = try { d.login("admin", true)?; true } catch { g => { if g.gone && g.code.len() == 0 { fail g }; false } }
+            if !done { d.login("admin", false)? }
+            d.source = "admin"
+        }
+    }
+    d.w.patience_ms = 0
+    let b = try { d.ask("admin", [("buildInfo", .Int { n: 1 })])? } catch { f => if f.gone { fail f } else { Bson.Null } }
+    d.version = b.word("version")
+    if h.at("isWritablePrimary") is .Some(.Bool(on)) && !on { return .Some(h.word("primary")) }
+    .None
+}
+
+pub fn MongoDb.close(move d: MongoDb) needs { Line } { d.w.close() }
+
+/// Sends a command and reads its reply, whatever the reply says.
+priv fn MongoDb.trade(mut d: MongoDb, db: str, fields: Vec<(str, Bson)>) -> Bson needs { Line } fails { Fault } {
+    let all = fields.clone()
+    if d.source.len() > 0 || d.profile.user.len() == 0 {
+        let first = if all.is_empty() { "" } else { all[0].0.clone() }
+        if first != "hello" && first != "killSessions" { all.push(("lsid", .Doc { fields: [("id", .Binary { sort: 4, raw: d.session.clone() })] })) }
+    }
+    all.push(("$$db", bson_text(db)))
+    let body = Bson.Doc { fields: all }.encode()
+    d.asked += 1
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le((body.len() + 21).to_u32())
+    out.push_u32_le(d.asked)
+    out.push_u32_le(0)
+    out.push_u32_le(2013)
+    out.push_u32_le(0)
+    out.push_byte(0)
+    out.push_bytes(body.view_of())
+    if body.len() > 48_000_000 { fail Fault.of("That is more than MongoDB takes in one go") }
+    d.w.send(out.view_of())?
+    try { d.reply()? } catch {
+        f => {
+            if f.text != "Stopped" { fail f }
+            // End the session's work from outside, then take the reply it still owes.
+            d.stop() ?? ()
+            provide { Stop.Never } { d.w.patience_ms = 6000; let _ = d.reply()? }
+            d.w.patience_ms = 0
+            fail Fault { text: "Stopped" }
+        }
+    }
+}
+
+priv fn MongoDb.reply(mut d: MongoDb) -> Bson needs { Line } fails { Fault } {
+    // Nothing is taken until all of it is here, so stopping halfway loses nothing.
+    d.w.need(16)?
+    let n = le32(d.w.peek(16), 0)?
+    let code = le32(d.w.peek(16), 12)?
+    if n < 26 || n > 100_000_000 { fail Fault.odd("a message of ${n} bytes") }
+    if code != 2013 { fail Fault.odd("a message of kind ${code}") }
+    d.w.need(n)?
+    let at: u64 = 21
+    let doc = read_doc(d.w.peek(n), mut at)?
+    d.w.skip(n)
+    doc
+}
+
+/// Stops everything this session is doing, over a second connection.
+priv fn MongoDb.stop(d: MongoDb) needs { Line } fails { Fault } {
+    provide { Stop.Never } {
+        let w = dial_direct(d.profile.host, d.profile.port, d.profile.secure)?
+        let other = MongoDb { w, profile: d.profile.clone(), password: d.password.clone(), database: "admin", session: d.session.clone() }
+        errdefer other.close()
+        let _ = other.greet()?
+        let _ = other.trade("admin", [("killSessions", .List { items: [.Doc { fields: [("id", .Binary { sort: 4, raw: d.session.clone() })] }] })])?
+        other.close()
+    }
+}
+
+priv fn mongo_fault(r: Bson) -> Option<Fault> {
+    let fine = match r.at("ok") { .Some(.Double(x)) => x != 0.0, .Some(.Int(n)) => n != 0, .Some(.Bool(on)) => on, _ => true }
+    if !fine { return .Some(Fault { text: r.word("errmsg"), code: r.word("codeName") }) }
+    if r.at("writeErrors") is .Some(l) {
+        let all = l.items()
+        if !all.is_empty() { return .Some(Fault { text: all[0].word("errmsg"), code: "${all[0].count("code") ?? 0}" }) }
+    }
+    if r.at("writeConcernError") is .Some(e) { return .Some(Fault { text: e.word("errmsg"), hint: "The change was made here, but not confirmed by enough servers." }) }
+    .None
+}
+
+/// Runs a command and gives its reply, or why it failed.
+pub fn MongoDb.ask(mut d: MongoDb, db: str, fields: Vec<(str, Bson)>) -> Bson needs { Line } fails { Fault } {
+    let r = d.trade(db, fields)?
+    if mongo_fault(r) is .Some(f) { fail f }
+    r
+}
+
+// ---- Logging in ----
+
+priv fn hmac(sha256: bool, key: [u8], data: [u8]) -> Vec<u8> {
+    if sha256 { let h = std.crypto.hmac_sha256(key, data); return h.to_vec() }
+    let h = std.crypto.hmac_sha1(key, data)
+    h.to_vec()
+}
+
+/// What a SCRAM login sends last, and what the server must answer to prove itself.
+pub fn scram_proof(sha256: bool, password: str, salt: [u8], rounds: u32, words: str) -> (Vec<u8>, Vec<u8>) fails { Fault } {
+    let salted = try { if sha256 { std.crypto.pbkdf2_hmac_sha256(password, salt, rounds, 32)? } else { std.crypto.pbkdf2_hmac_sha1(password, salt, rounds, 20)? } } catch { _ => fail Fault.odd("a login without rounds") }
+    let client = hmac(sha256, salted.view_of(), "Client Key")
+    let stored: Vec<u8> = if sha256 { let h = std.crypto.sha256(client.view_of()); h.to_vec() } else { let h = std.crypto.sha1(client.view_of()); h.to_vec() }
+    let sign = hmac(sha256, stored.view_of(), words)
+    let proof: Vec<u8> = []
+    for i in 0..client.len() { proof.push(client[i] ^ sign[i]) }
+    let server = hmac(sha256, salted.view_of(), "Server Key")
+    (proof, hmac(sha256, server.view_of(), words))
+}
+
+/// `r=abc,s=def,i=4096` holds `def` at `s`.
+priv fn scram_part(text: str, key: str) -> str {
+    for part in text.split(",") { if part.starts_with("${key}=") { return part[2..].clone() } }
+    ""
+}
+
+priv fn MongoDb.login(mut d: MongoDb, source: str, sha256: bool) needs { Line } fails { Fault } {
+    let user = d.profile.user.clone()
+    let password = if sha256 { d.password.clone() } else { std.enc.hex_str(std.crypto.md5("${user}:mongo:${d.password}")) }
+    let nonce = std.enc.base64_str((try { std.sys.Random.bytes(24)? } catch { _ => fail Fault.lost("No random numbers") }).view_of(), .Standard)
+    let bare = "n=${user.replace("=", "=3D").replace(",", "=2C")},r=${nonce}"
+    let first = d.ask(source, [("saslStart", .Int { n: 1 }), ("mechanism", bson_text(if sha256 { "SCRAM-SHA-256" } else { "SCRAM-SHA-1" })), ("payload", .Binary { sort: 0, raw: bytes_of("n,,${bare}") }), ("options", .Doc { fields: [("skipEmptyExchange", .Bool { on: true })] })])?
+    let said = scram_payload(first)
+    let both = scram_part(said, "r")
+    let rounds = whole(scram_part(said, "i")) ?? 0
+    if !both.starts_with(nonce) || rounds < 1000 || rounds > 10_000_000 { fail Fault.lost("The server's login answer makes no sense") }
+    let salt = try { std.enc.base64_decode_vec(scram_part(said, "s"), .Standard)? } catch { std.Malformed { .. } => fail Fault.lost("The server's login answer makes no sense") }
+    let last = "c=biws,r=${both}"
+    let (proof, expected) = scram_proof(sha256, password, salt.view_of(), rounds.to_u32(), "${bare},${said},${last}")?
+    let id = first.at("conversationId") ?? Bson.Int { n: 1 }
+    let r = d.ask(source, [("saslContinue", .Int { n: 1 }), ("conversationId", id.clone()), ("payload", .Binary { sort: 0, raw: bytes_of("${last},p=${std.enc.base64_str(proof.view_of(), .Standard)}") })])?
+    if scram_part(scram_payload(r), "v") != std.enc.base64_str(expected.view_of(), .Standard) { fail Fault.lost("The server could not prove that it knows the password") }
+    let done = r.at("done")
+    while !(done is .Some(.Bool(on)) && on) {
+        let more = d.ask(source, [("saslContinue", .Int { n: 1 }), ("conversationId", id.clone()), ("payload", .Binary { sort: 0, raw: [] })])?
+        done = more.at("done")
+        if done is .None { fail Fault.odd("a login that never ends") }
+    }
+}
+
+priv fn scram_payload(r: Bson) -> str { if r.at("payload") is .Some(.Binary { sort: _, raw }) { std.text.from_utf8_lossy(raw.view_of()) } else { "" } }
+
+// ---- Running ----
+
+priv fn empty_doc() -> Bson { .Doc { fields: [] } }
+
+priv fn arg(c: MongoCall, i: u64) -> Bson { if i < c.args.len() { c.args[i].clone() } else { empty_doc() } }
+
+/// Fields of a document given as options.
+priv fn options_of(b: Bson) -> Vec<(str, Bson)> { if b is .Doc(f) { f.clone() } else { [] } }
+
+priv fn is_doc(b: Bson) -> bool { b is .Doc { .. } }
+
+/// A table of documents: the union of their fields, in the order they first appear.
+pub fn docs_to_rows(docs: Vec<Bson>) -> Rows {
+    let cols: Vec<Column> = []
+    let places: Map<str, u64> = Map.new()
+    for d in docs {
+        if d is .Doc(fields) {
+            for f in fields {
+                let ty = f.1.type_name()
+                if places.get_view(f.0) is .Some(i) {
+                    let at = "${i}"
+                    let c = whole(at) ?? 0
+                    if ty == "null" || cols[c].type_name == ty { continue }
+                    if cols[c].type_name == "null" { cols[c].type_name = ty; cols[c].kind = bson_kind(cols[c].type_name) }
+                    else { if bson_kind(ty) != cols[c].kind { cols[c].kind = TEXT }; cols[c].type_name = "mixed" }
+                } else {
+                    let _ = places.insert(f.0.clone(), cols.len())
+                    cols.push(Column { name: f.0.clone(), kind: bson_kind(ty), type_name: ty })
+                }
+            }
+        }
+    }
+    let plain = cols.is_empty() && !docs.is_empty()
+    if plain { cols.push(Column { name: "value" }) }
+    let rows = Rows.new(move cols)
+    for d in docs {
+        if plain { rows.put_bson(d); continue }
+        let fields = options_of(d)
+        for c in 0..rows.cols.len() {
+            // Documents mostly agree on their order, so the first guess is usually right.
+            if c < fields.len() && fields[c].0 == rows.cols[c].name { rows.put_bson(fields[c].1); continue }
+            let found = false
+            for f in fields { if f.0 == rows.cols[c].name { rows.put_bson(f.1); found = true; break } }
+            if !found { rows.put_null() }
+        }
+    }
+    rows
+}
+
+/// Reads a cursor to its end or to `limit` documents.
+priv fn MongoDb.walk(mut d: MongoDb, first: Bson, limit: u64, mut got: Outcome) needs { Line } fails { Fault } {
+    let docs: Vec<Bson> = []
+    let c = first.at("cursor") ?? Bson.Null
+    let id = c.count("id") ?? 0
+    let ns = c.word("ns")
+    let dot = try { ns.find(".")? } catch { NotFound { .. } => 0 }
+    let db = "${ns[..dot]}"
+    let coll = "${ns[std.num.min<u64>(dot + 1, ns.len())..]}"
+    let batch = c.at("firstBatch") ?? Bson.Null
+    while true {
+        if batch is .List(items) { for x in items { docs.push(x.clone()) } }
+        if limit > 0 && docs.len() > limit { got.rows.more = true; break }
+        if id == 0 { break }
+        let r = d.ask(db, [("getMore", .Long { n: id }), ("collection", bson_text(coll))])?
+        let next = r.at("cursor") ?? Bson.Null
+        id = next.count("id") ?? 0
+        batch = next.at("nextBatch") ?? Bson.Null
+    }
+    if id != 0 { let _ = d.ask(db, [("killCursors", bson_text(coll)), ("cursors", .List { items: [.Long { n: id }] })])? }
+    let more = got.rows.more
+    if more { docs.truncate(limit) }
+    got.rows = docs_to_rows(docs)
+    got.rows.more = more
+}
+
+priv fn single_value(mut got: Outcome, name: str, b: Bson) {
+    let ty = b.type_name()
+    got.rows = Rows.new([Column { name: name.clone(), kind: bson_kind(ty), type_name: ty }])
+    got.rows.put_bson(b)
+}
+
+/// Gives a new document its `_id`, as every MongoDB driver does.
+priv fn with_id(doc: Bson) -> Bson needs { std.sys.Clock, std.sys.Random } fails { Fault } {
+    let .Doc(fields) = doc else { fail Fault.of("A document was expected, like {name: \"Ada\"}") }
+    for f in fields { if f.0 == "_id" { return doc.clone() } }
+    let raw: Vec<u8> = []
+    let s = (std.sys.Clock.wall().ns.div_floor(1_000_000_000)).to_u64()
+    for k in [24u64, 16u64, 8u64, 0u64] { raw.push(((s >> k) & 255).to_u8()) }
+    for b in (try { std.sys.Random.bytes(8)? } catch { _ => fail Fault.lost("No random numbers") }) { raw.push(b) }
+    let all: Vec<(str, Bson)> = [("_id", .Id { raw })]
+    for f in fields { all.push((f.0.clone(), f.1.clone())) }
+    .Doc { fields: all }
+}
+
+pub fn MongoDb.run(mut d: MongoDb, text: str, limit: u64) -> Outcome needs { Line } fails { Fault } {
+    let now = std.sys.Clock.wall().ns.div_floor(1_000_000)
+    let line = read_mongo(text, now)?
+    let got = Outcome { sql: text.clone() }
+    let first = MongoCall { name: line.calls[0].name.clone(), args: line.calls[0].args.clone() }
+    if line.coll.len() == 0 { d.on_database(first, limit, mut got)? } else { d.on_collection(line, first, limit, mut got)? }
+    got
+}
+
+priv fn MongoDb.on_database(mut d: MongoDb, c: MongoCall, limit: u64, mut got: Outcome) needs { Line } fails { Fault } {
+    let word = if !c.args.is_empty() { if c.args[0] is .Text(s) { s.clone() } else { "" } } else { "" }
+    let db = d.database.clone()
+    match c.name {
+        "use" => { d.database = word.clone(); got.note = "Using ${word}" }
+        "show" => {
+            if word == "dbs" || word == "databases" {
+                let r = d.ask("admin", [("listDatabases", .Int { n: 1 })])?
+                got.rows = docs_to_rows((r.at("databases") ?? Bson.Null).items())
+            } else if word == "collections" || word == "tables" { let r = d.ask(db, [("listCollections", .Int { n: 1 })])?; d.walk(r, limit, mut got)? }
+            else if word == "users" { let r = d.ask(db, [("usersInfo", .Int { n: 1 })])?; got.rows = docs_to_rows((r.at("users") ?? Bson.Null).items()) }
+            else { fail Fault { text: "show ${word} is not known here", hint: "Try show collections, show dbs or show users." } }
+        }
+        "runCommand" | "adminCommand" => {
+            let command: Vec<(str, Bson)> = if c.args.is_empty() { fail Fault.of("${c.name} wants a command, like {ping: 1}") } else if c.args[0] is .Text(s) { [(s.clone(), Bson.Int { n: 1 })] } else { options_of(c.args[0]) }
+            let r = d.ask(if c.name == "adminCommand" { "admin" } else { db }, command)?
+            if r.at("cursor") is .Some(_) { d.walk(r, limit, mut got)? } else { got.rows = docs_to_rows([r]) }
+        }
+        "getCollectionNames" => {
+            let names: Vec<Bson> = []
+            let part = Outcome {}
+            let r = d.ask(db, [("listCollections", .Int { n: 1 }), ("nameOnly", .Bool { on: true })])?
+            d.walk(r, 0, mut part)?
+            for i in 0..part.rows.count() { names.push(.Text { s: part.rows.cell(i, 0) }) }
+            got.rows = docs_to_rows(names)
+        }
+        "getName" => single_value(mut got, "name", bson_text(db))
+        "version" => single_value(mut got, "version", bson_text(d.version))
+        "stats" => got.rows = docs_to_rows([d.ask(db, [("dbStats", .Int { n: 1 })])?])
+        "serverStatus" => got.rows = docs_to_rows([d.ask("admin", [("serverStatus", .Int { n: 1 })])?])
+        "createCollection" => {
+            let all: Vec<(str, Bson)> = [("create", bson_text(word))]
+            for o in options_of(arg(c, 1)) { all.push((o.0.clone(), o.1.clone())) }
+            let _ = d.ask(db, all)?
+            got.note = "Created ${word}"
+        }
+        "createView" => {
+            let _ = d.ask(db, [("create", bson_text(word)), ("viewOn", arg(c, 1)), ("pipeline", arg(c, 2))])?
+            got.note = "Created ${word}"
+        }
+        "dropDatabase" => { let _ = d.ask(db, [("dropDatabase", .Int { n: 1 })])?; got.note = "Dropped ${db}" }
+        "aggregate" => { let r = d.ask(db, [("aggregate", .Int { n: 1 }), ("pipeline", arg(c, 0)), ("cursor", empty_doc())])?; d.walk(r, limit, mut got)? }
+        _ => fail Fault { text: "db.${c.name}() is not known here", hint: "db.runCommand({…}) can send any command." }
+    }
+}
+
+priv fn put_options(mut all: Vec<(str, Bson)>, options: Bson) {
+    for o in options_of(options) { if o.0 != "upsert" && o.0 != "arrayFilters" && o.0 != "collation" { all.push((o.0.clone(), o.1.clone())) } }
+}
+
+priv fn MongoDb.on_collection(mut d: MongoDb, line: MongoLine, c: MongoCall, limit: u64, mut got: Outcome) needs { Line } fails { Fault } {
+    let db = d.database.clone()
+    let coll = bson_text(line.coll)
+    match c.name {
+        "find" | "findOne" => {
+            let all: Vec<(str, Bson)> = [("find", coll), ("filter", arg(c, 0))]
+            if c.args.len() > 1 { if is_doc(c.args[1]) && c.args[1].at("projection") is .Some(p) { all.push(("projection", p)) } else { all.push(("projection", c.args[1].clone())) } }
+            let own: u64 = if c.name == "findOne" { 1 } else { 0 }
+            let counts = false
+            let explains = false
+            for i in 1..line.calls.len() {
+                let k = MongoCall { name: line.calls[i].name.clone(), args: line.calls[i].args.clone() }
+                match k.name {
+                    "sort" | "hint" | "collation" | "projection" | "min" | "max" | "comment" | "skip" | "maxTimeMS" => all.push((if k.name == "projection" { "projection" } else { k.name.clone() }, arg(k, 0)))
+                    "limit" => { let n = match arg(k, 0) { .Int(n) => n.to_i64(), .Long(n) => n, _ => 0 }; own = (if n < 0 { 0 - n } else { n }).to_u64() }
+                    "allowDiskUse" => all.push(("allowDiskUse", .Bool { on: true }))
+                    "toArray" | "pretty" | "batchSize" => {}
+                    "count" | "itcount" | "size" => counts = true
+                    "explain" => explains = true
+                    _ => fail Fault.of(".${k.name}() is not known here")
+                }
+            }
+            if counts {
+                let q: Vec<(str, Bson)> = [("count", bson_text(line.coll)), ("query", arg(c, 0))]
+                if own > 0 { q.push(("limit", .Long { n: own.to_i64() })) }
+                let r = d.ask(db, q)?
+                single_value(mut got, "count", r.at("n") ?? Bson.Null)
+                return
+            }
+            if own > 0 { all.push(("limit", .Long { n: own.to_i64() })) }
+            else if limit > 0 { all.push(("batchSize", .Long { n: std.num.min<u64>(limit + 1, 5000).to_i64() })) }
+            if own > 101 && limit > 0 { all.push(("batchSize", .Long { n: std.num.min<u64>(std.num.min<u64>(limit + 1, own), 5000).to_i64() })) }
+            if explains { got.rows = docs_to_rows([d.ask(db, [("explain", .Doc { fields: all })])?]); return }
+            let r = d.ask(db, all)?
+            d.walk(r, limit, mut got)?
+        }
+        "aggregate" => {
+            let stages = arg(c, 0)
+            let options = arg(c, 1)
+            if is_doc(stages) { let l: Vec<Bson> = []; for x in c.args { l.push(x.clone()) }; stages = .List { items: l }; options = empty_doc() }
+            let all: Vec<(str, Bson)> = [("aggregate", coll), ("pipeline", stages), ("cursor", empty_doc())]
+            put_options(mut all, options)
+            for i in 1..line.calls.len() { if line.calls[i].name == "explain" { got.rows = docs_to_rows([d.ask(db, [("explain", .Doc { fields: all })])?]); return } }
+            let r = d.ask(db, all)?
+            d.walk(r, limit, mut got)?
+            if got.rows.cols.is_empty() { got.note = "No documents" }
+        }
+        "count" | "countDocuments" | "estimatedDocumentCount" => {
+            let filter = arg(c, 0)
+            let bare = options_of(filter).is_empty()
+            let r = if bare { d.ask(db, [("count", coll)])? } else { d.ask(db, [("aggregate", coll), ("pipeline", .List { items: [.Doc { fields: [("$$match", filter)] }, .Doc { fields: [("$$count", bson_text("n"))] }] }), ("cursor", empty_doc())])? }
+            let n = r.at("n")
+            if !bare { let docs = ((r.at("cursor") ?? Bson.Null).at("firstBatch") ?? Bson.Null).items(); n = if docs.is_empty() { Option.Some(Bson.Int { n: 0 }) } else { docs[0].at("n") } }
+            single_value(mut got, "count", n ?? Bson.Null)
+        }
+        "distinct" => {
+            let r = d.ask(db, [("distinct", coll), ("key", arg(c, 0)), ("query", arg(c, 1))])?
+            let list = (r.at("values") ?? Bson.Null).items()
+            got.rows = docs_to_rows(list)
+        }
+        "insertOne" | "insertMany" | "insert" => {
+            let docs: Vec<Bson> = []
+            match arg(c, 0) { .List(items) => for x in items { docs.push(with_id(x)?) }, one => docs.push(with_id(one)?) }
+            let r = d.ask(db, [("insert", coll), ("documents", .List { items: docs })])?
+            got.changed = .Some((r.count("n") ?? 0).to_u64())
+            got.note = "Inserted"
+        }
+        "updateOne" | "updateMany" | "replaceOne" => {
+            if c.args.len() < 2 { fail Fault.of("${c.name} wants a filter and a change") }
+            let change = arg(c, 1)
+            let signs = options_of(change)
+            let operators = !signs.is_empty() && signs[0].0.starts_with("$$") || change is .List { .. }
+            if c.name == "replaceOne" && operators || c.name != "replaceOne" && !operators { fail Fault { text: if operators { "replaceOne wants a whole document" } else { "The change needs an operator" }, hint: if operators { "Use updateOne for {$$set: …}." } else { "Like {$$set: {name: \"Ada\"}}." } } }
+            let one: Vec<(str, Bson)> = [("q", arg(c, 0)), ("u", change), ("multi", .Bool { on: c.name == "updateMany" })]
+            for o in options_of(arg(c, 2)) { one.push((o.0.clone(), o.1.clone())) }
+            let r = d.ask(db, [("update", coll), ("updates", .List { items: [.Doc { fields: one }] })])?
+            got.changed = .Some((r.count("n") ?? 0).to_u64())
+            got.note = "Matched"
+        }
+        "deleteOne" | "deleteMany" => {
+            if c.args.is_empty() { fail Fault { text: "${c.name} wants a filter", hint: "Write {} to mean every document." } }
+            let r = d.ask(db, [("delete", coll), ("deletes", .List { items: [.Doc { fields: [("q", arg(c, 0)), ("limit", .Int { n: if c.name == "deleteOne" { 1 } else { 0 } })] }] })])?
+            got.changed = .Some((r.count("n") ?? 0).to_u64())
+            got.note = "Deleted"
+        }
+        "findOneAndUpdate" | "findOneAndReplace" | "findOneAndDelete" => {
+            let all: Vec<(str, Bson)> = [("findAndModify", coll), ("query", arg(c, 0))]
+            if c.name == "findOneAndDelete" { all.push(("remove", .Bool { on: true })) } else { all.push(("update", arg(c, 1))) }
+            for o in options_of(arg(c, if c.name == "findOneAndDelete" { 1 } else { 2 })) { if o.0 == "returnDocument" { all.push(("new", .Bool { on: o.1 is .Text(s) && s == "after" })) } else { all.push((if o.0 == "projection" { "fields" } else { o.0.clone() }, o.1.clone())) } }
+            let r = d.ask(db, all)?
+            if r.at("value") is .Some(v) { if is_doc(v) { got.rows = docs_to_rows([v]) } }
+            got.note = if got.rows.is_empty() { "Nothing matched" } else { "" }
+        }
+        "createIndex" => {
+            let keys = arg(c, 0)
+            let name: Vec<str> = []
+            for k in options_of(keys) { let way = ""; push_json(mut way, k.1); name.push("${k.0}_${way.replace("\"", "")}") }
+            let one: Vec<(str, Bson)> = [("key", keys)]
+            let named = false
+            for o in options_of(arg(c, 1)) { if o.0 == "name" { named = true }; one.push((o.0.clone(), o.1.clone())) }
+            if !named { one.push(("name", .Text { s: std.text.join(name, "_") })) }
+            let _ = d.ask(db, [("createIndexes", coll), ("indexes", .List { items: [.Doc { fields: one }] })])?
+            got.note = "Created an index"
+        }
+        "dropIndex" | "dropIndexes" => { let _ = d.ask(db, [("dropIndexes", coll), ("index", if c.args.is_empty() { bson_text("*") } else { arg(c, 0) })])?; got.note = "Dropped" }
+        "getIndexes" => { let r = d.ask(db, [("listIndexes", coll)])?; d.walk(r, limit, mut got)? }
+        "stats" => got.rows = docs_to_rows([d.ask(db, [("collStats", coll)])?])
+        "drop" => { let _ = d.ask(db, [("drop", coll)])?; got.note = "Dropped ${line.coll}" }
+        "renameCollection" => {
+            let to = if arg(c, 0) is .Text(s) { s.clone() } else { fail Fault.of("renameCollection wants a new name") }
+            let _ = d.ask("admin", [("renameCollection", .Text { s: "${db}.${line.coll}" }), ("to", .Text { s: "${db}.${to}" })])?
+            got.note = "Renamed to ${to}"
+        }
+        _ => fail Fault { text: ".${c.name}() is not known here", hint: "db.runCommand({…}) can send any command." }
+    }
+}
+
+// ---- What is there ----
+
+pub fn MongoDb.names(mut d: MongoDb) -> Vec<str> needs { Line } fails { Fault } {
+    let r = d.ask("admin", [("listDatabases", .Int { n: 1 }), ("nameOnly", .Bool { on: true }), ("authorizedDatabases", .Bool { on: true })])?
+    let out: Vec<str> = []
+    for x in (r.at("databases") ?? Bson.Null).items() { out.push(x.word("name")) }
+    out
+}
+
+pub fn MongoDb.things(mut d: MongoDb) -> Vec<Thing> needs { Line } fails { Fault } {
+    let db = d.database.clone()
+    let got = Outcome {}
+    // `authorizedCollections` lets people with few rights see what they may.
+    let r = d.ask(db, [("listCollections", .Int { n: 1 }), ("nameOnly", .Bool { on: true }), ("authorizedCollections", .Bool { on: true })])?
+    d.walk(r, 0, mut got)?
+    let out: Vec<Thing> = []
+    let kind = got.rows.column("type") ?? 1
+    for i in 0..got.rows.count() {
+        let name = got.rows.cell(i, 0)
+        if name.starts_with("system.") { continue }
+        out.push(Thing { sort: if got.rows.cell(i, kind) == "view" { .View } else { .Collection }, name })
+    }
+    out.sort_by { a, b => std.Ord.cmp(a.name, b.name) }
+    for i in 0..out.len() {
+        if i >= 200 || out[i].sort is .View { continue }
+        let n = try { d.ask(db, [("count", bson_text(out[i].name))])?.count("n") } catch { f => if f.gone { fail f } else { Option<i64>.None } }
+        if n is .Some(v) { out[i].about = .Some(v.to_u64()) }
+    }
+    out
+}
+
+/// Looks at some documents, since a collection has no columns of its own.
+pub fn MongoDb.shape(mut d: MongoDb, t: Thing) -> Shape needs { Line } fails { Fault } {
+    let db = d.database.clone()
+    let s = Shape { thing: t.clone() }
+    let r = d.ask(db, [("find", bson_text(t.name)), ("limit", .Int { n: 200 }), ("batchSize", .Int { n: 200 })])?
+    let docs = ((r.at("cursor") ?? Bson.Null).at("firstBatch") ?? Bson.Null).items()
+    let rows = docs_to_rows(docs)
+    for c in 0..rows.cols.len() {
+        let there: u64 = 0
+        for x in docs { if x.at(rows.cols[c].name) is .Some(_) { there += 1 } }
+        s.fields.push(Field {
+            name: rows.cols[c].name.clone(), type_name: rows.cols[c].type_name.clone(), kind: rows.cols[c].kind, nullable: rows.cols[c].name != "_id"
+            key: if rows.cols[c].name == "_id" { 1 } else { 0 }, auto: rows.cols[c].name == "_id"
+            note: if there < docs.len() { "in ${there * 100 / docs.len()}% of documents" } else { "" }
+        })
+    }
+    if s.fields.is_empty() { s.fields.push(Field { name: "_id", type_name: "objectId", nullable: false, key: 1, auto: true }) }
+    s.note = if docs.len() >= 200 { "Fields seen in the first 200 documents" } else { "Fields seen in ${docs.len()} documents" }
+    if t.sort is .View { return s }
+    let ix = d.ask(db, [("listIndexes", bson_text(t.name))])?
+    for x in ((ix.at("cursor") ?? Bson.Null).at("firstBatch") ?? Bson.Null).items() {
+        let cols: Vec<str> = []
+        let how = "btree"
+        for k in options_of(x.at("key") ?? Bson.Null) { cols.push(k.0.clone()); if k.1 is .Text(w) { how = w.clone() } }
+        let name = x.word("name")
+        if x.at("expireAfterSeconds") is .Some(_) { how = "expires after ${x.count("expireAfterSeconds") ?? 0} s" }
+        s.indexes.push(Index { primary: name == "_id_", unique: name == "_id_" || x.at("unique") is .Some(.Bool(on)) && on, name, cols, how })
+    }
+    let info = d.ask(db, [("listCollections", .Int { n: 1 }), ("filter", .Doc { fields: [("name", bson_text(t.name))] })])?
+    for x in ((info.at("cursor") ?? Bson.Null).at("firstBatch") ?? Bson.Null).items() {
+        if x.at("options") is .Some(o) { if !options_of(o).is_empty() { let text = ""; push_json(mut text, o); let q = ""; push_json_text(mut q, t.name); s.ddl = "db.createCollection(${q}, ${text})" } }
+    }
+    s
+}
