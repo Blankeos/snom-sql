@@ -56,7 +56,8 @@ pub fn Profile.fresh(e: Engine) -> Profile {
 pub fn Profile.label(p: Profile) -> str {
     if p.name.len() > 0 { return p.name.clone() }
     if p.engine.traits().file { return if p.path.len() > 0 { std.path.file_name(p.path) ?? p.path.clone() } else { p.engine.name() } }
-    if p.database.len() > 0 { return "${p.database} on ${p.host}" }
+    // Redis only numbers its databases, and nearly everybody uses the first.
+    if p.database.len() > 0 && !(p.engine is .Redis && p.database == "0") { return "${p.database} on ${p.host}" }
     if p.host.len() > 0 { return p.host.clone() }
     p.engine.name()
 }
