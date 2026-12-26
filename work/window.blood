@@ -199,6 +199,7 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
     let looked: u64 = 0
     let last_clock: u64 = 0
     loop {
+    let near = ui.Id.none()
         let wait: u64 = if shot.len() > 0 { 4 } else if first || again || watching && cue < start.script.len() { 0 } else if scene.wants_frame() { if watching { 4 } else { 50 } } else if a.awaits() { 12 } else { 250 }
         let n = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 64)
@@ -297,6 +298,15 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
         }
         // What was asked to have the keyboard may only exist now that it has been drawn.
         if a.focus is .Some(id) {
+        // Tab only reaches what can be seen, so a form keeps the field after this one in sight.
+        if scene.focused() != near {
+            near = scene.focused()
+            let form: Option<str> = match a.sheet { .Form { .. } => .Some("form"), .Helper { .. } => .Some("helper"), _ => .None }
+            if form is .Some(key) && scene.rect_of(ui.key("root").child(key).child("frame").child("panel").child("body")) is .Some(band) && scene.rect_of(near) is .Some(r) {
+                let dy = if r.y + r.h + 56.0 > band.y + band.h { r.y + r.h + 56.0 - band.y - band.h } else if r.y - 56.0 < band.y { r.y - 56.0 - band.y } else { 0.0 }
+                if dy != 0.0 { scene.input(mut a, .Wheel { x: band.x + band.w * 0.5, y: band.y + band.h * 0.5, dy, dx: 0.0, precise: true }); touched = true; again = true }
+            }
+        }
             tries += 1
             if scene.focused() == id || tries > 4 { a.focus = .None; tries = 0 } else { scene.input(mut a, .Focus { id }); touched = true; again = true }
         }
