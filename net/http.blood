@@ -48,7 +48,7 @@ pub fn dial_direct(host: str, port: u16, secure: Secure) -> Wire needs { Line } 
             if host == "localhost" || host.starts_with("127.") || host == "::1" { return Wire.dial(host, port, 10000)? }
             let w = Wire.dial(host, port, 10000)?
             errdefer w.close()
-            w.patience_ms = 3000
+            w.patience_ms = 2000
             let done = try { w.secure_mac(false)?; true } catch { f => { if f.text == "Stopped" { fail f }; false } }
             if !done {
                 let old = std.mem.replace(mut w, Wire.dial(host, port, 10000)?)

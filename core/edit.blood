@@ -145,6 +145,7 @@ priv fn watch(mut o: Order, t: Target, rows: Rows, row: u64) {
 
 /// The statements that carry out a draft: removals, then changes, then new rows.
 pub fn Draft.orders(d: Draft, t: Target, rows: Rows) -> Vec<Order> fails { Fault } {
+    if t.engine is .Redis { return d.redis_orders(t, rows)? }
     if t.engine is .Mongo { return d.mongo_orders(t, rows)? }
     let out: Vec<Order> = []
     let path = t.engine.path(t.schema, t.table)

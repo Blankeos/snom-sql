@@ -1,0 +1,27 @@
+namespace snom
+
+test "a command line is cut into words and back" {
+    let w = redis_words("SET  'a b' \"x\\n\\\"\\x41\" plain")?
+    assert w.len() == 4
+    assert std.text.from_utf8_lossy(w[1].view_of()) == "a b"
+    assert std.text.from_utf8_lossy(w[2].view_of()) == "x\n\"A"
+    for t in ["simple", "", "two words", "q\"uo\\te\n", "é雪", "'"] {
+        assert std.text.from_utf8_lossy(redis_words(redis_word(t))?[0].view_of()) == t
+    }
+    let open = try { let _ = redis_words("GET 'x")?; false } catch { Fault { .. } => true }
+    assert open
+}
+
+test "rows that are here are filtered, sorted and paged" {
+    let r = Rows.new([Column { name: "k" }, Column { name: "n", kind: NUMBER }])
+    for one in [("a", "10"), ("b", "9"), ("Ab", "1")] { r.put_str(TEXT, one.0); r.put_str(NUMBER, one.1) }
+    let p = page_of(r, Ask { thing: Thing { name: "x" }, sorts: [By { col: "n", down: true }], limit: 2 })
+    assert p.count() == 2 && p.more && p.cell(0, 1) == "10" && p.cell(1, 1) == "9"
+    let q = page_of(r, Ask { thing: Thing { name: "x" }, filters: [Filter { col: "k", op: .Starts, text: "a" }], limit: 5 })
+    assert q.count() == 2 && !q.more
+}
+
+test "keys belong to the group before their first colon" {
+    assert key_group("user:1:name") == "user"
+    assert key_group("plain") == ""
+}

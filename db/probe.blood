@@ -49,6 +49,7 @@ priv fn probe_all(p: Profile, password: str) needs { Line, std.sys.Stdio } fails
     let t = e.traits()
     if t.sql { probe_sql(mut d, e)? }
     if e is .Mongo { probe_mongo(mut d)? }
+    if e is .Redis { probe_redis(mut d)? }
     d.close()
 }
 
@@ -249,5 +250,84 @@ priv fn probe_mongo(mut d: Db) needs { Line, std.sys.Stdio } fails { Fault } {
     let some = d.run("db.snom_probe.find()", none, 500)?
     expect(some.rows.count() == 500 && some.rows.more, "a limit holds")?
     let _ = d.run("db.snom_probe.drop()", none, 0)?
+    say("  ok cleaned up; databases: ${std.text.join(d.databases()?, ", ")}")
+}
+
+priv fn one_key(name: str) -> Thing { Thing { name: name.clone(), sort: .Key } }
+
+/// Loads a key, changes it, and loads it again.
+priv fn change_key(mut d: Db, name: str, change: Draft) -> Outcome needs { Line, std.sys.Stdio } fails { Fault } {
+    let shape = d.shape(one_key(name))?
+    let page = d.page(Ask { thing: one_key(name) }, shape)?
+    let orders = change.orders(target_of(.Redis, one_key(name), page), page.rows)?
+    for o in orders { say("    ${o.preview(.Redis)}") }
+    let _ = d.apply(orders)?
+    d.page(Ask { thing: one_key(name) }, shape)?
+}
+
+priv fn probe_redis(mut d: Db) needs { Line, std.sys.Stdio } fails { Fault } {
+    let none: Vec<Option<str>> = []
+    let lines: Vec<str> = ["DEL snom:s snom:h snom:l snom:z snom:m snom:x snom:new snom:t2 snom:raw", "SET snom:s \"it's \\\"né\\\" 雪\\n\" EX 500", "HSET snom:h a 1 b 'two words' c 3", "RPUSH snom:l one two three two", "ZADD snom:z 1.5 low 20 high 3 mid", "SADD snom:m red green", "XADD snom:x * a 1 b 2", "SET snom:raw \"\\xff\\x00\""]
+    for line in lines { let _ = d.run(line, none, 0)? }
+    let folder = Thing { name: "" }
+    let grouped = false
+    for t in d.things()? { if t.name == "snom:*" { folder = t.clone() }; if t.name == "snom:h" && t.schema == "snom" { grouped = true } }
+    expect(grouped && folder.name.len() > 0, "keys are grouped")?
+    let shape = d.shape(folder)?
+    let page = d.page(Ask { thing: folder.clone(), sorts: [By { col: "key" }], limit: 3 }, shape)?
+    grid(page)
+    expect(page.rows.count() == 3 && page.rows.more, "a page of keys, and more to come")?
+    expect(d.count(Ask { thing: folder.clone() }, shape)? == 7 && d.count(Ask { thing: folder.clone(), filters: [Filter { col: "type", op: .Is, text: "string" }] }, shape)? == 2, "counting, with a filter")?
+    let s = Draft {}
+    s.tweaks.push(Tweak { row: 0, col: 0, value: .Text { text: "new \"text\"\\ 雪" } })
+    expect(change_key(mut d, "snom:s", s)?.rows.cell(0, 0) == "new \"text\"\\ 雪", "a text is changed")?
+    expect(d.shape(one_key("snom:s"))?.note.contains("expires in"), "and still expires")?
+    let h = Draft {}
+    h.tweaks.push(Tweak { row: 0, col: 1, value: .Text { text: "" } })
+    h.tweaks.push(Tweak { row: 1, col: 0, value: .Text { text: "bee" } })
+    h.toggle_gone(2)
+    h.fresh.push([.Text { text: "d d" }, .Text { text: "4" }])
+    let after = change_key(mut d, "snom:h", h)?
+    grid(after)
+    expect(after.rows.count() == 3, "a hash is changed")?
+    let l = Draft {}
+    l.toggle_gone(1)
+    l.tweaks.push(Tweak { row: 3, col: 1, value: .Text { text: "last" } })
+    l.fresh.push([.Default, .Text { text: "more" }])
+    let list = change_key(mut d, "snom:l", l)?
+    expect(list.rows.count() == 4 && list.rows.cell(1, 1) == "three" && list.rows.cell(2, 1) == "last" && list.rows.cell(3, 1) == "more", "a list loses the right entry")?
+    let z = Draft {}
+    z.tweaks.push(Tweak { row: 0, col: 1, value: .Text { text: "99" } })
+    let scores = change_key(mut d, "snom:z", z)?
+    expect(scores.rows.cell(2, 0) == "low" && scores.rows.cell(2, 1) == "99", "a score is changed")?
+    let m = Draft {}
+    m.toggle_gone(0)
+    expect(change_key(mut d, "snom:m", m)?.rows.count() == 1, "a set loses a member")?
+    grid(change_key(mut d, "snom:x", Draft {})?)
+    let raw_shape = d.shape(one_key("snom:raw"))?
+    expect(d.page(Ask { thing: one_key("snom:raw") }, raw_shape)?.rows.cell(0, 0) == "0xff00", "raw bytes read as hex")?
+    let keys = d.page(Ask { thing: folder.clone(), sorts: [By { col: "key" }] }, shape)?
+    let at_raw: u64 = 0
+    for i in 0..keys.rows.count() { if keys.rows.cell(i, 0) == "snom:raw" { at_raw = i } }
+    let k = Draft {}
+    k.tweaks.push(Tweak { row: at_raw, col: 0, value: .Text { text: "snom:t2" } })
+    k.tweaks.push(Tweak { row: at_raw, col: 2, value: .Text { text: "60" } })
+    k.fresh.push([.Text { text: "snom:new" }, .Default, .Text { text: "30" }, .Text { text: "hi" }])
+    let _ = d.apply(k.orders(target_of(.Redis, folder, keys), keys.rows)?)?
+    expect(d.run("GET snom:new", none, 0)?.rows.cell(0, 0) == "hi" && d.run("TTL snom:t2", none, 0)?.rows.cell(0, 0) == "60", "a key is made, another renamed")?
+    grid(d.run("HGETALL snom:h", none, 2)?)
+    grid(d.run("INFO clients", none, 0)?)
+    let wrong = try { let _ = d.run("HGET snom:s x", none, 0)?; Fault.of("") } catch { f => f }
+    say("    ${wrong.text} [${wrong.code}]")
+    expect(wrong.text.len() > 0 && !wrong.gone, "a mistake is explained and the connection lives")?
+    let slow: Vec<str> = ["BLPOP snom:nothing 20", "EVAL \"while true do end\" 0"]
+    for line in slow {
+        let from = std.sys.Clock.now()
+        let ended = provide { Stop.After(from + 400_000_000) } { try { let _ = d.run(line, none, 10)?; "finished" } catch { f => "${f.text} ${f.hint}" } }
+        let took = (std.sys.Clock.now() - from) / 1_000_000
+        say("    ${line}: ${ended} after ${took} ms")
+        expect(ended.starts_with("Stopped") && took < 6000, "a slow command stops")?
+    }
+    let _ = d.run("DEL snom:s snom:h snom:l snom:z snom:m snom:x snom:new snom:t2", none, 0)?
     say("  ok cleaned up; databases: ${std.text.join(d.databases()?, ", ")}")
 }

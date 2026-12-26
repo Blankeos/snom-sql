@@ -1,0 +1,578 @@
+/// Redis, Valkey and the others that speak RESP.
+///
+/// Keys are grouped by what comes before their first colon. A key opens as a small table that fits its
+/// type, and changes to it are ordinary Redis commands.
+namespace snom
+
+pub enum Resp {
+    Nil
+    Text { raw: Vec<u8> }
+    Whole { n: i64 }
+    Wrong { text: str }
+    List { items: Vec<Resp> }
+    Pairs { items: Vec<Resp> }
+}
+
+pub struct RedisDb {
+    priv w: Wire
+    priv profile: Profile
+    priv password: str
+    priv id: i64 = 0
+    database: u64 = 0
+    version: str = ""
+}
+
+/// How many keys are listed one by one.
+pub const KEYS_SHOWN: u64 = 5000
+/// How much of one key is loaded.
+priv const PARTS: u64 = 100_000
+
+pub fn RedisDb.open(p: Profile, password: str) -> RedisDb needs { Line } fails { Fault } {
+    let w = dial_direct(p.host, p.port, p.secure)?
+    let d = RedisDb { w, profile: p.clone(), password: password.clone(), database: whole(p.database) ?? 0 }
+    errdefer d.close()
+    d.enter()?
+    d
+}
+
+pub fn RedisDb.close(move d: RedisDb) needs { Line } { d.w.close() }
+
+/// Logs in and picks the database.
+priv fn RedisDb.enter(mut d: RedisDb) needs { Line } fails { Fault } {
+    d.w.patience_ms = 15000
+    if d.password.len() > 0 {
+        let args: Vec<str> = ["AUTH"]
+        if d.profile.user.len() > 0 { args.push(d.profile.user.clone()) }
+        args.push(d.password.clone())
+        try { let _ = d.ask(args)? } catch { f => { let g = f.clone(); g.gone = true; fail g } }
+    }
+    try { let _ = d.ask(["SELECT", "${d.database}"])? } catch { f => { let g = f.clone(); g.gone = true; fail g } }
+    let info = try { d.ask(["INFO", "server"])?.text() } catch { f => { if f.gone { fail f }; "" } }
+    for line in info.split("\n") { if line.starts_with("redis_version:") && d.version.len() == 0 { d.version = line[14..].trim().clone() } }
+    d.id = try { if d.ask(["CLIENT", "ID"])? is .Whole(n) { n } else { 0 } } catch { f => { if f.gone { fail f }; 0i64 } }
+    d.w.patience_ms = 0
+}
+
+pub fn Resp.text(r: Resp) -> str {
+    match r {
+        .Nil => ""
+        .Text(raw) => std.text.from_utf8_lossy(raw.view_of())
+        .Whole(n) => "${n}"
+        .Wrong(text) => text.clone()
+        _ => { let s = ""; r.push_json(mut s); s }
+    }
+}
+
+pub fn Resp.items(r: Resp) -> Vec<Resp> { match r { .List(items) => items.clone(), .Pairs(items) => items.clone(), _ => [] } }
+
+priv fn Resp.push_json(r: Resp, mut out: str) {
+    match r {
+        .Nil => out.push("null")
+        .Whole(n) => out.push("${n}")
+        .List(items) => { out.push("["); for i in 0..items.len() { if i > 0 { out.push(",") }; items[i].push_json(mut out) }; out.push("]") }
+        .Pairs(items) => {
+            out.push("{")
+            for i in 0..items.len() / 2 { if i > 0 { out.push(",") }; push_json_text(mut out, items[i * 2].text()); out.push(":"); items[i * 2 + 1].push_json(mut out) }
+            out.push("}")
+        }
+        _ => push_json_text(mut out, r.text())
+    }
+}
+
+/// Whether bytes are proper text.
+pub fn is_text(raw: [u8]) -> bool { try { let _ = std.bytes.Bytes.from_vec(raw.to_vec()).into_str()?; true } catch { std.Malformed { .. } => false } }
+
+priv fn Rows.put_resp(mut r: Rows, v: Resp) {
+    match v {
+        .Nil => r.put_null()
+        .Whole(n) => r.put_str(NUMBER, "${n}")
+        .Text(raw) => if is_text(raw.view_of()) { r.put(TEXT, raw.view_of()) } else { r.put_bytes(raw.view_of()) }
+        .Wrong(text) => r.put_str(TEXT, text)
+        _ => { let s = ""; v.push_json(mut s); r.put_str(JSON, s) }
+    }
+}
+
+/// Sends a command, in the form that can hold any bytes.
+priv fn RedisDb.send(mut d: RedisDb, args: Vec<Vec<u8>>) needs { Line } fails { Fault } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("*${args.len()}\r\n")
+    for a in args { out.push_str("$$${a.len()}\r\n"); out.push_bytes(a.view_of()); out.push_str("\r\n") }
+    d.w.send(out.view_of())?
+}
+
+priv fn RedisDb.line(mut d: RedisDb) -> str needs { Line } fails { Fault } {
+    let seen: u64 = 0
+    while true {
+        let have = d.w.held()
+        while seen + 1 < have {
+            let b = d.w.peek(have)
+            if b[seen] == '\r' && b[seen + 1] == '\n' { let s = std.text.from_utf8_lossy(b[0..seen]); d.w.skip(seen + 2); return s }
+            seen += 1
+        }
+        if have > 1_000_000 { fail Fault.odd("a line that never ends") }
+        d.w.need(have + 1)?
+    }
+    ""
+}
+
+priv fn RedisDb.read(mut d: RedisDb, deep: u64) -> Resp needs { Line } fails { Fault } {
+    if deep > 64 { fail Fault.odd("a reply nested too deeply") }
+    let head = d.line()?
+    if head.len() == 0 { fail Fault.odd("an empty reply") }
+    let c = head.byte(0)
+    let rest = std.text.from_utf8_lossy(bytes_of(head).view_of()[1..])
+    let sized = c == '$' || c == '*' || c == ':' || c == '%' || c == '~' || c == '>' || c == '=' || c == '!' || c == '|'
+    let n: i64 = if sized { try { std.num.parse_i64(rest)? } catch { _ => fail Fault { text: "That address does not speak Redis", gone: true } } } else { 0 }
+    match c {
+        '+' | ',' | '(' => .Text { raw: bytes_of(rest) }
+        '-' => .Wrong { text: rest }
+        ':' => .Whole { n }
+        '_' => .Nil
+        '#' => .Whole { n: if rest == "t" { 1 } else { 0 } }
+        '$' | '=' | '!' => {
+            if n < 0 { return .Nil }
+            if n > 600_000_000 { fail Fault.odd("a value of ${n} bytes") }
+            let raw = d.w.take(n.to_u64() + 2)?
+            raw.truncate(n.to_u64())
+            if c == '!' { .Wrong { text: std.text.from_utf8_lossy(raw.view_of()) } } else { .Text { raw } }
+        }
+        '*' | '~' | '>' | '%' | '|' => {
+            if n < 0 { return .Nil }
+            let pairs = c == '%' || c == '|'
+            let items: Vec<Resp> = []
+            for _ in 0..(if pairs { n * 2 } else { n }) { items.push(d.read(deep + 1)?) }
+            if pairs { .Pairs { items } } else { .List { items } }
+        }
+        _ => fail Fault { text: "That address does not speak Redis", gone: true }
+    }
+}
+
+priv fn redis_fault(text: str) -> Fault {
+    let cut = try { text.find(" ")? } catch { NotFound { .. } => return Fault.of(text) }
+    let code = "${text[..cut]}"
+    let hint = match code {
+        "MOVED" | "ASK" => "This is a cluster, and the key lives on another of its servers. Connect to that one."
+        "NOAUTH" => "This server wants a password."
+        "READONLY" => "This server is a replica. Connect to the primary to make changes."
+        _ => ""
+    }
+    Fault { text: if code == "ERR" { "${text[cut + 1..]}" } else { text.clone() }, code, hint }
+}
+
+pub fn RedisDb.ask(mut d: RedisDb, args: Vec<str>) -> Resp needs { Line } fails { Fault } {
+    let raw: Vec<Vec<u8>> = []
+    for a in args { raw.push(bytes_of(a)) }
+    d.trade(raw)?
+}
+
+priv fn RedisDb.trade(mut d: RedisDb, args: Vec<Vec<u8>>) -> Resp needs { Line } fails { Fault } {
+    d.send(args)?
+    let r = try { d.read(0)? } catch {
+        f => {
+            if f.text != "Stopped" { fail f }
+            // The reply may be half read, so this connection is given up and a new one takes its place.
+            provide { Stop.Never } { d.again()? }
+            fail Fault { text: "Stopped" }
+        }
+    }
+    if r is .Wrong(text) { fail redis_fault(text) }
+    r
+}
+
+priv fn RedisDb.again(mut d: RedisDb) needs { Line } fails { Fault } {
+    let old = std.mem.replace(mut d.w, dial_direct(d.profile.host, d.profile.port, d.profile.secure)?)
+    old.close()
+    // A script runs on without its caller, and blocks everyone, logins too. This ends it when it has
+    // changed nothing; the reply does not matter.
+    d.w.patience_ms = 8000
+    let password = d.password.clone()
+    if password.len() > 0 { try { let _ = d.ask(["AUTH", if d.profile.user.len() > 0 { d.profile.user.clone() } else { "default" }, password])? } catch { f => if f.gone { fail f } } }
+    try { let _ = d.ask(["SCRIPT", "KILL"])? } catch { f => if f.gone { fail f } }
+    // Killing takes a moment to be noticed.
+    let tries: u64 = 0
+    while true {
+        let busy = try { d.enter()?; false } catch { f => { if f.code != "BUSY" || tries > 20 { fail f }; true } }
+        if !busy { return }
+        tries += 1
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+/// Sends many commands at once, and reads their replies.
+priv fn RedisDb.many(mut d: RedisDb, all: Vec<Vec<str>>) -> Vec<Resp> needs { Line } fails { Fault } {
+    let out: Vec<Resp> = []
+    let from: u64 = 0
+    while from < all.len() {
+        let end = std.num.min<u64>(from + 500, all.len())
+        for i in from..end { let raw: Vec<Vec<u8>> = []; for a in all[i] { raw.push(bytes_of(a)) }; d.send(raw)? }
+        for _ in from..end { out.push(d.read(0)?) }
+        from = end
+    }
+    out
+}
+
+// ---- Commands as text ----
+
+/// Cuts a line into words, with the quotes of `redis-cli`.
+pub fn redis_words(line: str) -> Vec<Vec<u8>> fails { Fault } {
+    let out: Vec<Vec<u8>> = []
+    let b: [u8] = line
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r' { i += 1; continue }
+        let one: Vec<u8> = []
+        let quote: u8 = 0
+        let start = i
+        while i < b.len() {
+            let c = b[i]
+            if quote == 0 {
+                if c == ' ' || c == '\t' || c == '\n' || c == '\r' { break }
+                if c == '"' || c == '\'' { quote = c; i += 1; continue }
+                one.push(c); i += 1; continue
+            }
+            if c == quote { quote = 0; i += 1; continue }
+            if c == '\\' && i + 1 < b.len() {
+                let e = b[i + 1]
+                if quote == '\'' { if e == '\'' { one.push(e); i += 2; continue }; one.push(c); i += 1; continue }
+                if e == 'x' && i + 3 < b.len() {
+                    let v: Option<Vec<u8>> = try { .Some(std.enc.hex_decode_vec(std.text.from_utf8_lossy(b[i + 2..i + 4]))?) } catch { std.Malformed { .. } => .None }
+                    if v is .Some(raw) { one.push(raw[0]); i += 4; continue }
+                }
+                one.push(match e { 'n' => '\n', 'r' => '\r', 't' => '\t', 'b' => 8u8, 'a' => 7u8, x => x })
+                i += 2
+                continue
+            }
+            one.push(c)
+            i += 1
+        }
+        if quote != 0 { fail Fault { text: "A quote is never closed", at: start + 1 } }
+        out.push(one)
+    }
+    out
+}
+
+/// A word written so that `redis_words` reads it back.
+pub fn redis_word(text: str) -> str {
+    let plain = text.len() > 0
+    let b: [u8] = text
+    for c in b { if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == ':' || c == '_' || c == '-' || c == '.' || c == '/' || c == '@') { plain = false } }
+    if plain { return text.clone() }
+    "\"${text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r")}\""
+}
+
+/// A cell as a word. Raw bytes, shown as `0x…`, go back as bytes.
+priv fn redis_cell(kind: u8, text: str) -> str {
+    if kind != BYTES || !text.starts_with("0x") { return redis_word(text) }
+    let out = "\""
+    let i: u64 = 2
+    while i + 2 <= text.len() { out.push("\\x${text[i..i + 2]}"); i += 2 }
+    out.push("\"")
+    out
+}
+
+/// How a reply is laid out: single values, a numbered list, or pairs side by side.
+priv fn redis_lay(words: Vec<str>, r: Resp, limit: u64, mut got: Outcome) {
+    let first = words[0].clone()
+    let items = r.items()
+    let scores = words.contains("withscores") || first == "zscan"
+    let pairs = r is .Pairs { .. } || first == "hgetall" || first == "config" || scores || first == "hscan"
+    if first == "scan" || first == "sscan" || first == "hscan" || first == "zscan" {
+        got.note = "Next cursor ${if items.is_empty() { "0" } else { items[0].text() }}"
+        let inner: Vec<Resp> = if items.len() > 1 { items[1].items() } else { [] }
+        items = inner
+    }
+    if !(r is .List { .. } | .Pairs { .. }) {
+        let text = r.text()
+        // INFO answers with lines of name:value.
+        if first == "info" {
+            got.rows = Rows.new([Column { name: "name" }, Column { name: "value" }])
+            for line in text.split("\n") {
+                let colon = try { line.find(":")? } catch { NotFound { .. } => continue }
+                if line.starts_with("#") { continue }
+                got.rows.put_str(TEXT, "${line[..colon]}")
+                got.rows.put_str(TEXT, "${line[colon + 1..].trim()}")
+            }
+            return
+        }
+        if r is .Text { .. } && text == "OK" { got.note = "OK"; return }
+        got.rows = Rows.new([Column { name: "value" }])
+        got.rows.put_resp(r)
+        return
+    }
+    if pairs {
+        got.rows = Rows.new([Column { name: if scores { "member" } else { "field" } }, Column { name: if scores { "score" } else { "value" }, kind: if scores { NUMBER } else { TEXT } }])
+        for i in 0..items.len() / 2 { if limit > 0 && i >= limit { got.rows.more = true; break }; got.rows.put_resp(items[i * 2]); got.rows.put_resp(items[i * 2 + 1]) }
+        return
+    }
+    got.rows = Rows.new([Column { name: "#", kind: NUMBER }, Column { name: "value" }])
+    for i in 0..items.len() { if limit > 0 && i >= limit { got.rows.more = true; break }; got.rows.put_str(NUMBER, "${i + 1}"); got.rows.put_resp(items[i]) }
+}
+
+pub fn RedisDb.run(mut d: RedisDb, line: str, limit: u64) -> Outcome needs { Line } fails { Fault } {
+    let words = redis_words(line)?
+    let got = Outcome { sql: line.clone() }
+    if words.is_empty() { return got }
+    let low: Vec<str> = []
+    for w in words { low.push(std.text.ascii_lower_str(std.text.from_utf8_lossy(w.view_of())).clone()) }
+    match low[0] {
+        "subscribe" | "psubscribe" | "ssubscribe" | "monitor" | "sync" | "psync" | "hello" | "quit" | "reset" => fail Fault { text: "${low[0]} would take over this connection", hint: "Use redis-cli for it." }
+        _ => {}
+    }
+    let r = d.trade(words)?
+    if low[0] == "select" && low.len() > 1 { d.database = whole(low[1]) ?? d.database }
+    // These answer with how much they changed.
+    match low[0] {
+        "del" | "unlink" | "hdel" | "srem" | "zrem" | "lrem" | "expire" | "persist" | "renamenx" | "xdel" | "sadd" | "json.del" => if r is .Whole(n) { got.changed = .Some(n.to_u64()); got.note = "Done"; return got }
+        _ => {}
+    }
+    redis_lay(low, r, limit, mut got)
+    got
+}
+
+// ---- Keys as tables ----
+
+priv fn RedisDb.keys(mut d: RedisDb, pattern: str, most: u64) -> (Vec<str>, bool) needs { Line } fails { Fault } {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let cursor = "0"
+    while true {
+        let r = d.ask(["SCAN", cursor.clone(), "MATCH", pattern.clone(), "COUNT", "1000"])?.items()
+        if r.len() != 2 { fail Fault.odd("an answer to SCAN") }
+        cursor = r[0].text()
+        // SCAN may give a key twice.
+        for k in r[1].items() { let t = k.text(); if seen.insert(t.clone()) { out.push(t) } }
+        if cursor == "0" { return (out, false) }
+        if out.len() >= most { return (out, true) }
+    }
+    (out, false)
+}
+
+/// `user:1:name` belongs to `user`.
+pub fn key_group(key: str) -> str { let i = try { key.find(":")? } catch { NotFound { .. } => return "" }; key[..i].clone() }
+
+/// Escapes what a pattern would read as a sign.
+priv fn glob_text(text: str) -> str { text.replace("\\", "\\\\").replace("*", "\\*").replace("?", "\\?").replace("[", "\\[") }
+
+pub fn RedisDb.things(mut d: RedisDb) -> Vec<Thing> needs { Line } fails { Fault } {
+    let size: u64 = if d.ask(["DBSIZE"])? is .Whole(n) { n.to_u64() } else { 0 }
+    let out: Vec<Thing> = [Thing { name: "*", sort: .Collection, about: .Some(size) }]
+    let (keys, cut) = d.keys("*", KEYS_SHOWN)?
+    keys.sort_by { a, b => std.Ord.cmp(a, b) }
+    let groups: Vec<(str, u64)> = []
+    let places: Map<str, u64> = Map.new()
+    for k in keys {
+        let g = key_group(k)
+        if g.len() == 0 { continue }
+        let at = places.get(g) ?? groups.len()
+        if at < groups.len() { groups[at].1 += 1 } else { let _ = places.insert(g.clone(), at); groups.push((g, 1)) }
+    }
+    for g in groups { if g.1 > 1 { out.push(Thing { schema: g.0.clone(), name: "${glob_text(g.0)}:*", sort: .Collection, about: if cut { .None } else { .Some(g.1) } }) } }
+    for i in 0..std.num.min<u64>(keys.len(), KEYS_SHOWN) { out.push(Thing { schema: key_group(keys[i]), name: keys[i].clone(), sort: .Key }) }
+    out
+}
+
+priv fn redis_columns(sort: str) -> Vec<Column> {
+    match sort {
+        "hash" => [Column { name: "field" }, Column { name: "value" }]
+        "list" => [Column { name: "index", kind: NUMBER }, Column { name: "value" }]
+        "set" => [Column { name: "member" }]
+        "zset" => [Column { name: "member" }, Column { name: "score", kind: NUMBER }]
+        "stream" => [Column { name: "id" }, Column { name: "fields", kind: JSON }]
+        "keys" => [Column { name: "key" }, Column { name: "type" }, Column { name: "ttl", kind: NUMBER }, Column { name: "value" }]
+        "ReJSON-RL" => [Column { name: "json", kind: JSON }]
+        _ => [Column { name: "value" }]
+    }
+}
+
+pub fn RedisDb.shape(mut d: RedisDb, t: Thing) -> Shape needs { Line } fails { Fault } {
+    let s = Shape { thing: t.clone() }
+    let sort = if t.sort is .Collection { "keys" } else { d.ask(["TYPE", t.name.clone()])?.text() }
+    if sort == "none" { fail Fault { text: "${t.name} is gone", hint: "It expired, or someone removed it." } }
+    let first = true
+    for c in redis_columns(sort) {
+        let key: u64 = if first && sort != "string" && sort != "ReJSON-RL" { 1 } else { 0 }
+        s.fields.push(Field { name: c.name.clone(), type_name: sort.clone(), kind: c.kind, nullable: false, key, auto: sort == "list" && first })
+        first = false
+    }
+    if sort == "keys" { s.note = "Keys that match ${t.name}"; return s }
+    let ttl: i64 = if d.ask(["TTL", t.name.clone()])? is .Whole(n) { n } else { -1 }
+    let size = try { if d.ask(["MEMORY", "USAGE", t.name.clone()])? is .Whole(n) { ", ${n} bytes" } else { "" } } catch { f => { if f.gone { fail f }; "" } }
+    s.note = "${sort}${size}${if ttl >= 0 { ", expires in ${ttl} s" } else { "" }}"
+    s
+}
+
+/// Everything in one key, or every key that matches.
+priv fn RedisDb.load(mut d: RedisDb, t: Thing, sort: str, most: u64) -> Rows needs { Line } fails { Fault } {
+    let rows = Rows.new(redis_columns(sort))
+    let k = t.name.clone()
+    match sort {
+        "keys" => {
+            let (keys, cut) = d.keys(t.name, most)?
+            keys.sort_by { a, b => std.Ord.cmp(a, b) }
+            let asks: Vec<Vec<str>> = []
+            for key in keys { asks.push(["TYPE", key.clone()]); asks.push(["TTL", key.clone()]) }
+            let facts = d.many(asks)?
+            let looks: Vec<Vec<str>> = []
+            for i in 0..keys.len() { if facts[i * 2].text() == "string" { looks.push(["GETRANGE", keys[i].clone(), "0", "300"]) } else { looks.push(redis_size(facts[i * 2].text(), keys[i])) } }
+            let values = d.many(looks)?
+            for i in 0..keys.len() {
+                let ty = facts[i * 2].text()
+                rows.put_str(TEXT, keys[i]); rows.put_str(TEXT, ty)
+                let left: i64 = if facts[i * 2 + 1] is .Whole(n) { n } else { -1 }
+                if left >= 0 { rows.put_str(NUMBER, "${left}") } else { rows.put_null() }
+                if ty == "string" { rows.put_resp(values[i]) } else { rows.put_str(TEXT, "(${values[i].text()})") }
+            }
+            rows.more = cut
+        }
+        "hash" => for x in d.ask(["HGETALL", k])?.items() { rows.put_resp(x) }
+        "list" => { let i: u64 = 0; for x in d.ask(["LRANGE", k, "0", "${PARTS - 1}"])?.items() { rows.put_str(NUMBER, "${i}"); rows.put_resp(x); i += 1 } }
+        "set" => for x in d.ask(["SMEMBERS", k])?.items() { rows.put_resp(x) }
+        "zset" => { let i: u64 = 0; for x in d.ask(["ZRANGE", k, "0", "${PARTS - 1}", "WITHSCORES"])?.items() { if i % 2 == 1 { rows.put_str(NUMBER, x.text()) } else { rows.put_resp(x) }; i += 1 } }
+        "stream" => for x in d.ask(["XRANGE", k, "-", "+", "COUNT", "${PARTS}"])?.items() {
+            let two = x.items()
+            if two.len() != 2 { continue }
+            rows.put_resp(two[0])
+            let s = ""
+            Resp.Pairs { items: two[1].items() }.push_json(mut s)
+            rows.put_str(JSON, s)
+        }
+        "string" => rows.put_resp(d.ask(["GET", k])?)
+        "ReJSON-RL" => rows.put_str(JSON, d.ask(["JSON.GET", k])?.text())
+        "none" => {}
+        _ => fail Fault { text: "Keys of type ${sort} cannot be shown", hint: "Its commands still work in the editor." }
+    }
+    rows
+}
+
+priv fn redis_size(sort: str, key: str) -> Vec<str> {
+    let word = match sort { "hash" => "HLEN", "list" => "LLEN", "set" => "SCARD", "zset" => "ZCARD", "stream" => "XLEN", _ => "EXISTS" }
+    [word, key.clone()]
+}
+
+pub fn RedisDb.page(mut d: RedisDb, a: Ask) -> Outcome needs { Line } fails { Fault } {
+    if a.where.trim().len() > 0 { fail Fault { text: "Redis has no conditions", hint: "Use the column filters instead." } }
+    let sort = if a.thing.sort is .Collection { "keys" } else { d.ask(["TYPE", a.thing.name.clone()])?.text() }
+    let bare = a.filters.is_empty() && a.sorts.is_empty()
+    let got = Outcome { sql: if sort == "keys" { "SCAN 0 MATCH ${redis_word(a.thing.name)}" } else { "" } }
+    if sort == "list" && bare {
+        got.sql = "LRANGE ${redis_word(a.thing.name)} ${a.offset} ${a.offset + a.limit}"
+        got.rows = Rows.new(redis_columns(sort))
+        let i = a.offset
+        for x in d.ask(["LRANGE", a.thing.name.clone(), "${a.offset}", "${a.offset + a.limit}"])?.items() { got.rows.put_str(NUMBER, "${i}"); got.rows.put_resp(x); i += 1 }
+        got.rows.more = got.rows.count() > a.limit
+        got.rows.cut(a.limit)
+        return got
+    }
+    // SCAN gives keys in no order, so pages line up only when all of them are gathered first.
+    let all = d.load(a.thing, sort, PARTS)?
+    got.rows = page_of(all, a)
+    if all.more { got.note = "Looked at the first ${PARTS} keys only" }
+    got
+}
+
+pub fn RedisDb.count(mut d: RedisDb, a: Ask) -> u64 needs { Line } fails { Fault } {
+    let sort = if a.thing.sort is .Collection { "keys" } else { d.ask(["TYPE", a.thing.name.clone()])?.text() }
+    if a.filters.is_empty() {
+        if sort == "keys" && a.thing.name == "*" { return if d.ask(["DBSIZE"])? is .Whole(n) { n.to_u64() } else { 0 } }
+        if sort != "keys" && sort != "string" && sort != "ReJSON-RL" { return if d.ask(redis_size(sort, a.thing.name))? is .Whole(n) { n.to_u64() } else { 0 } }
+    }
+    rows_passing(d.load(a.thing, sort, PARTS)?, a.filters).len()
+}
+
+/// The databases with something in them, and the one in use.
+pub fn RedisDb.names(mut d: RedisDb) -> Vec<str> needs { Line } fails { Fault } {
+    let out: Vec<u64> = [d.database]
+    for line in d.ask(["INFO", "keyspace"])?.text().split("\n") {
+        if !line.starts_with("db") { continue }
+        let colon = try { line.find(":")? } catch { NotFound { .. } => continue }
+        if whole("${line[2..colon]}") is .Some(n) { if !out.contains(n) { out.push(n) } }
+    }
+    out.sort_by { a, b => std.Ord.cmp(a, b) }
+    let names: Vec<str> = []
+    for n in out { names.push("${n}") }
+    names
+}
+
+// ---- Changes ----
+
+/// Marks list entries that are about to go. Lists only lose entries by value.
+priv const GONE: str = "__snom_sql_removed__"
+
+/// The commands that carry out a draft. Which kind of key it is shows in its columns.
+pub fn Draft.redis_orders(d: Draft, t: Target, rows: Rows) -> Vec<Order> fails { Fault } {
+    let out: Vec<Order> = []
+    let key = redis_word(t.table)
+    let sort = if t.cols.is_empty() { "" } else { t.cols[0].name.clone() }
+    let two = if t.cols.len() > 1 { t.cols[1].name.clone() } else { "" }
+    let touched: Vec<u64> = []
+    for x in d.tweaks { if !touched.contains(x.row) && !d.gone.contains(x.row) { touched.push(x.row) } }
+    for g in d.gone {
+        let name = redis_cell(rows.kind(g, 0), rows.cell(g, 0))
+        let sql = match sort {
+            "field" => "HDEL ${key} ${name}"
+            "member" => if two == "score" { "ZREM ${key} ${name}" } else { "SREM ${key} ${name}" }
+            "id" => "XDEL ${key} ${name}"
+            "key" => "DEL ${name}"
+            "index" => "LSET ${key} ${name} ${GONE}"
+            _ => "DEL ${key}"
+        }
+        out.push(Order { sql, single: sort != "index" })
+    }
+    for r in touched {
+        let was = redis_cell(rows.kind(r, 0), rows.cell(r, 0))
+        let now = redis_new(d, rows, r, 0)?
+        match sort {
+            "field" => {
+                // The new one is written before the old one goes, so stopping in between loses nothing.
+                out.push(Order { sql: "HSET ${key} ${now} ${redis_new(d, rows, r, 1)?}" })
+                if now != was { out.push(Order { sql: "HDEL ${key} ${was}", single: true }) }
+            }
+            "member" => {
+                if two == "score" {
+                    out.push(Order { sql: "ZADD ${key} ${redis_new(d, rows, r, 1)?} ${now}" })
+                    if now != was { out.push(Order { sql: "ZREM ${key} ${was}", single: true }) }
+                } else { out.push(Order { sql: "SADD ${key} ${now}" }); out.push(Order { sql: "SREM ${key} ${was}", single: true }) }
+            }
+            "index" => { if now != was { fail Fault { text: "An entry's place in a list cannot be edited" } }; out.push(Order { sql: "LSET ${key} ${was} ${redis_new(d, rows, r, 1)?}" }) }
+            "value" => out.push(Order { sql: "SET ${key} ${now} KEEPTTL" })
+            "json" => out.push(Order { sql: "JSON.SET ${key} $$ ${now}" })
+            "key" => {
+                if d.find(r, 1) is .Some(_) { fail Fault { text: "A key's type cannot be edited" } }
+                if d.find(r, 3) is .Some(_) {
+                    if rows.cell(r, 1) != "string" { fail Fault { text: "Open ${rows.cell(r, 0)} to change what is in it" } }
+                    if rows.cell(r, 3).len() > 300 { fail Fault { text: "Only the start of ${rows.cell(r, 0)} is shown here", hint: "Open the key to change it." } }
+                    out.push(Order { sql: "SET ${was} ${redis_new(d, rows, r, 3)?} KEEPTTL" })
+                }
+                if d.find(r, 2) is .Some(v) { out.push(Order { sql: match v { .Text { text } => "EXPIRE ${was} ${redis_word(text)}", _ => "PERSIST ${was}" }, single: true }) }
+                if now != was { out.push(Order { sql: "RENAMENX ${was} ${now}", single: true }) }
+            }
+            _ => fail Fault { text: "Entries of a stream cannot be edited", hint: "They can be removed." }
+        }
+    }
+    if sort == "index" && !d.gone.is_empty() { out.push(Order { sql: "LREM ${key} 0 ${GONE}" }) }
+    for row in d.fresh {
+        let words: Vec<str> = []
+        for v in row { words.push(match v { .Text { text } => redis_word(text), _ => "" }) }
+        while words.len() < 4 { words.push("") }
+        let lacks = if sort == "index" { words[1].len() == 0 } else { words[0].len() == 0 && sort != "id" }
+        if lacks { fail Fault { text: "A new row needs its ${if sort == "index" { "value" } else { sort }}" } }
+        let second = if words[1].len() == 0 { "\"\"" } else { words[1].clone() }
+        let sql = match sort {
+            "field" => "HSET ${key} ${words[0]} ${second}"
+            "member" => if two == "score" { "ZADD ${key} ${if words[1].len() == 0 { "0" } else { words[1].clone() }} ${words[0]}" } else { "SADD ${key} ${words[0]}" }
+            "index" => "RPUSH ${key} ${words[1]}"
+            "key" => "SET ${words[0]} ${if words[3].len() == 0 { "\"\"" } else { words[3].clone() }}${if words[2].len() > 0 { " EX ${words[2]}" } else { "" }} NX"
+            _ => fail Fault { text: "New rows do not fit this key" }
+        }
+        out.push(Order { sql })
+    }
+    out
+}
+
+/// A cell as it will be: changed, or as it was.
+priv fn redis_new(d: Draft, rows: Rows, row: u64, col: u64) -> str fails { Fault } {
+    if d.find(row, col) is .Some(v) {
+        return match v { .Text { text } => redis_cell(rows.kind(row, col), text), _ => fail Fault { text: "Redis has no NULL", hint: "Remove the row, or leave the text empty." } }
+    }
+    redis_cell(rows.kind(row, col), rows.cell(row, col))
+}
