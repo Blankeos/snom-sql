@@ -166,9 +166,9 @@ pub fn read_url(pasted: str) -> Option<Pasted> {
         place = where
         if cut_at(who, ":") is .Some((u, pw)) { p.user = percent_decode(u); password = percent_decode(pw) } else { p.user = percent_decode(who) }
     }
-    if scheme == "mongodb+srv" { p.host = place; p.set_option("srv", "1"); p.port = 27017 }
+    if scheme == "mongodb+srv" { p.host = place.clone(); p.set_option("srv", "1"); p.port = 27017 }
     // Several hosts are a replica set. Keep them all; the driver finds the primary.
-    else if place.contains(",") { p.host = place }
+    else if place.contains(",") { p.host = place.clone() }
     else if place.starts_with("[") {
         if cut_at(place, "]") is .Some((h, after)) {
             p.host = h[1..h.len()].clone()
@@ -178,7 +178,7 @@ pub fn read_url(pasted: str) -> Option<Pasted> {
     else if cut_last(place, ":") is .Some((h, port)) {
         p.host = h
         p.port = (std.num.parse_u64(port) ?? p.port.to_u64()).to_u16()
-    } else if place.len() > 0 { p.host = place }
+    } else if place.len() > 0 { p.host = place.clone() }
     p.host = percent_decode(p.host)
     p.secure = secure_from(mut p, tls_word)
     for key in ["user", "username", "databaseName", "database", "password"] {
