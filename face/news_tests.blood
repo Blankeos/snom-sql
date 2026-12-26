@@ -1,0 +1,7 @@
+namespace snom
+
+test "what belongs together stands together" {
+    let names = ""
+    for t in by_schema([Thing { schema: "b", name: "1" }, Thing { name: "2" }, Thing { schema: "a", name: "3" }, Thing { schema: "b", name: "4" }, Thing { name: "5" }]) { names.push(t.name) }
+    assert names == "14325"
+}

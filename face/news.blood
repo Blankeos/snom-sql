@@ -20,7 +20,7 @@ pub fn App.hear_note(mut a: App, move n: Note) {
         }
         .Shut { fault } => { a.sessions[at].link = .Down; a.sessions[at].fault = .Some(fault); for i in 0..a.sessions[at].tabs.len() { a.sessions[at].tabs[i].running = false } }
         .Things { things } => {
-            a.sessions[at].things = things
+            a.sessions[at].things = by_schema(things)
             if !a.sessions[at].listed && a.sessions[at].profile.engine is .Redis {
                 for t in a.sessions[at].things { if t.schema.len() > 0 { let _ = a.sessions[at].shut.insert(t.schema.clone()) } }
             }
@@ -166,6 +166,22 @@ priv fn App.hear_page(mut a: App, at: u64, to: Ticket, ask: Ask, move got: Outco
     a.sessions[at].tabs[i].grid.limit(n)
     if n > 0 && a.sessions[at].tabs[i].grid.row >= n { a.sessions[at].tabs[i].grid.go(n.to_i64() - 1, a.sessions[at].tabs[i].grid.col.to_i64(), false, n) }
     if n == 0 { a.sessions[at].tabs[i].grid.row = 0; a.sessions[at].tabs[i].grid.to_row = 0 }
+}
+
+/// What belongs together stands together, in the order the schemas first came. What belongs nowhere comes last.
+pub fn by_schema(things: Vec<Thing>) -> Vec<Thing> {
+    let place: Map<str, u64> = Map.new()
+    let order: Vec<(u64, u64)> = []
+    for i in 0..things.len() {
+        let s = things[i].schema.clone()
+        let n: u64 = if s.len() == 0 { 1 << 40 } else if place.get_view(s) is .Some(x) { x.to_owned() } else { place.len() }
+        if s.len() > 0 { place.insert(s, n) }
+        order.push((n, i))
+    }
+    order.sort_by { a, b => if a.0 != b.0 { if a.0 < b.0 { .Less } else { .Greater } } else if a.1 < b.1 { .Less } else { .Greater } }
+    let out: Vec<Thing> = []
+    for o in order { out.push(things[o.1].clone()) }
+    out
 }
 
 /// Whether a statement changes what tables there are.
