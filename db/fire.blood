@@ -341,8 +341,20 @@ priv fn FireDb.login(mut d: FireDb, p: Profile, password: str) needs { Line } fa
     let _ = d.num()?
     let _ = d.text()?
     if data.len() < 4 {
-        // Not the first choice of the server. It names the one it wants, and there is only one more.
-        fail Fault { text: "The user name or password is wrong", hint: if plugin.len() > 0 { "The server asked for the login “${plugin}”." } else { "" }, gone: true }
+        // Firebird 3 has only the older SRP, and asks for the same half again under that name.
+        if plugin != "Srp" && plugin != "Srp256" { fail Fault { text: "The server wants a login method this app does not know", hint: plugin, gone: true } }
+        out = []
+        put_be(mut out, 92, 4)
+        put_fire(mut out, hex)
+        put_fire(mut out, plugin)
+        put_fire(mut out, "Srp256,Srp")
+        put_fire(mut out, "")
+        d.send(out.view_of())?
+        op = d.op()?
+        if op == 9 { let _ = d.rest_of_reply()? }
+        if op != 92 { fail Fault.odd("message ${op} while logging in") }
+        data = d.text()?
+        for _ in 0..3u64 { let _ = d.text()? }
     }
     let b = data.view_of()
     let at: u64 = 0
