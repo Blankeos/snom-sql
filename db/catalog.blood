@@ -160,6 +160,8 @@ priv fn Db.pg_shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault }
     for i in 0..out.rows.count() { add_to_bond(mut s.bonds, out.rows.cell(i, 0), out.rows.cell(i, 1), out.rows.cell(i, 2), out.rows.cell(i, 3), out.rows.cell(i, 4)) }
     let back = d.run("${keys} JOIN pg_catalog.pg_attribute b ON b.attrelid = c.conrelid AND b.attnum = k.n JOIN pg_catalog.pg_class r ON r.oid = c.conrelid JOIN pg_catalog.pg_namespace n ON n.oid = r.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = c.confkey[k.ord] WHERE c.contype = 'f' AND c.confrelid = ${me} ORDER BY n.nspname, r.relname, c.conname, k.ord", [], 0)?
     for i in 0..back.rows.count() { add_to_bond(mut s.inbound, back.rows.cell(i, 0), back.rows.cell(i, 1), back.rows.cell(i, 2), back.rows.cell(i, 3), back.rows.cell(i, 4)) }
+    // It has families, storing columns and more that the catalogue above does not show.
+    if e is .Cockroach { s.ddl = d.run("SHOW CREATE TABLE ${e.path(t.schema, t.name)}", [], 1)?.rows.cell(0, 1) }
     s
 }
 

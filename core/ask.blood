@@ -107,7 +107,14 @@ pub fn Ask.order(a: Ask, e: Engine, fields: Vec<Field>, keys: Vec<str>) -> Order
         .Surreal => tail = " LIMIT ${take} START ${a.offset}"
         _ => tail = if a.offset > 0 { " LIMIT ${take} OFFSET ${a.offset}" } else { " LIMIT ${take}" }
     }
-    let sql = "SELECT ${top}* FROM ${path}"
+    let what = "*"
+    // CockroachDB's own row number is the key of a table without one, and `*` leaves it out.
+    if e is .Cockroach && fields.any({ f => f.name == "rowid" }) {
+        let all: Vec<str> = []
+        for f in fields { all.push(e.ident(f.name)) }
+        what = std.text.join(all, ", ")
+    }
+    let sql = "SELECT ${top}${what} FROM ${path}"
     if where.len() > 0 { sql = "${sql} WHERE ${where}" }
     if !sorts.is_empty() { sql = "${sql} ORDER BY ${std.text.join(sorts, ", ")}" }
     if speech is .Cql && where.len() > 0 { tail = "${tail} ALLOW FILTERING" }
