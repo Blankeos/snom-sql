@@ -1,0 +1,264 @@
+/// A small HTTP/1.1 client: one server, one connection that is kept open, one request at a time.
+///
+/// Bodies arrive in parts, so a long result can be shown as it comes, cut off at a limit, or stopped.
+namespace snom
+
+/// The first part of an answer.
+pub struct Head {
+    status: u64
+    fields: Vec<(str, str)> = []
+}
+
+/// A header's value. Names compare without case. Empty when it is not there.
+pub fn Head.field(h: Head, name: str) -> str {
+    for f in h.fields { if std.text.eq_ignore_ascii_case(f.0, name) { return f.1.clone() } }
+    ""
+}
+
+@derive(Copy, Eq, Show)
+priv enum Body {
+    None
+    /// This many bytes are still to come.
+    Sized { left: u64 }
+    /// In chunks. `left` belongs to the one being read; `first` says none has been read yet.
+    Chunks { left: u64, first: bool }
+    /// Until the server closes.
+    Rest
+}
+
+pub struct Web {
+    priv w: Wire
+    host: str
+    port: u16
+    priv secure: Secure
+    priv body: Body = .None
+    /// The connection is spent. The next request dials again.
+    priv spent: bool = false
+    priv used_at: u64 = 0
+    /// How long the server keeps an idle connection.
+    priv idle_ns: u64 = 4_000_000_000
+}
+
+/// Connects to a server that expects TLS from the first byte.
+pub fn dial_direct(host: str, port: u16, secure: Secure) -> Wire needs { Line } fails { Fault } {
+    match secure {
+        .Off => Wire.dial(host, port, 10000)?
+        .Try => {
+            // Nothing in these protocols says whether TLS is there, so it is tried first, briefly.
+            if host == "localhost" || host.starts_with("127.") || host == "::1" { return Wire.dial(host, port, 10000)? }
+            let w = Wire.dial(host, port, 10000)?
+            errdefer w.close()
+            w.patience_ms = 3000
+            let done = try { w.secure_mac(false)?; true } catch { f => { if f.text == "Stopped" { fail f }; false } }
+            if !done {
+                let old = std.mem.replace(mut w, Wire.dial(host, port, 10000)?)
+                old.close()
+            }
+            w.patience_ms = 0
+            w
+        }
+        .On => {
+            let w = Wire.dial(host, port, 10000)?
+            errdefer w.close()
+            w.patience_ms = 15000
+            w.secure_mac(false)?
+            w.patience_ms = 0
+            w
+        }
+        .Check => {
+            let w = Wire.dial(host, port, 10000)?
+            errdefer w.close()
+            w.patience_ms = 15000
+            let done = try { w.secure(.Check)?; true } catch { f => { if f.text == "Stopped" { fail f }; false } }
+            if !done {
+                // Not TLS 1.3, or a certificate only this Mac trusts. The Mac decides.
+                let old = std.mem.replace(mut w, Wire.dial(host, port, 10000)?)
+                old.close()
+                w.patience_ms = 15000
+                w.secure_mac(true)?
+            }
+            w.patience_ms = 0
+            w
+        }
+    }
+}
+
+pub fn Web.open(host: str, port: u16, secure: Secure) -> Web needs { Line } fails { Fault } {
+    let w = dial_direct(host, port, secure)?
+    Web { w, host: host.clone(), port, secure, used_at: std.sys.Clock.now() }
+}
+
+pub fn Web.close(move web: Web) needs { Line } { web.w.close() }
+
+/// Gives up on the answer that is still arriving. Closing the connection tells the server.
+pub fn Web.abandon(mut web: Web) { web.spent = true; web.body = .None }
+
+/// Sends a request and reads the head of its answer. What is left of the answer before it is dropped.
+pub fn Web.ask(mut web: Web, method: str, target: str, fields: Vec<(str, str)>, body: [u8]) -> Head needs { Line } fails { Fault } {
+    if !(web.body is .None) { web.spent = true }
+    if web.spent || !web.w.is_open() || std.sys.Clock.now() - web.used_at > web.idle_ns {
+        let old = std.mem.replace(mut web.w, dial_direct(web.host, web.port, web.secure)?)
+        old.close()
+        web.spent = false
+    }
+    web.body = .None
+    let out = std.bytes.Bytes.new()
+    let usual: u16 = if web.w.secured { 443 } else { 80 }
+    let name = if web.host.contains(":") { "[${web.host}]" } else { web.host.clone() }
+    let port = if web.port == usual { "" } else { ":${web.port}" }
+    out.push_str("${method} ${target} HTTP/1.1\r\nHost: ${name}${port}\r\nUser-Agent: snom-sql\r\nAccept-Encoding: identity\r\n")
+    for f in fields {
+        // A line break in a value would start a header of its own.
+        out.push_str("${f.0}: ${f.1.replace("\r", "").replace("\n", "")}\r\n")
+    }
+    if body.len() > 0 || method == "POST" || method == "PUT" { out.push_str("Content-Length: ${body.len()}\r\n") }
+    out.push_str("\r\n")
+    out.push_bytes(body)
+    let h = try { web.send_and_read(out.view_of())? } catch { f => { web.spent = true; fail f } }
+    web.used_at = std.sys.Clock.now()
+    let alive = h.field("Keep-Alive")
+    if after_mark(alive, "timeout=") is .Some(t) { web.idle_ns = std.num.max<u64>((whole(t) ?? 5), 1) * 800_000_000 }
+    if std.text.ascii_lower_str(h.field("Connection")) == "close" { web.spent = true }
+    if method == "HEAD" || h.status == 204 || h.status == 304 { web.body = .None }
+    else if std.text.ascii_lower_str(h.field("Transfer-Encoding")).contains("chunked") { web.body = .Chunks { left: 0, first: true } }
+    else if whole(h.field("Content-Length")) is .Some(n) { web.body = if n == 0 { .None } else { .Sized { left: n } } }
+    else { web.body = .Rest; web.spent = true }
+    h
+}
+
+priv fn Web.send_and_read(mut web: Web, bytes: [u8]) -> Head needs { Line } fails { Fault } {
+    web.w.send(bytes)?
+    while true {
+        let end = head_end(web.w.peek(web.w.held()))
+        if end == 0 {
+            if web.w.held() > 262144 { fail Fault.odd("headers that never end") }
+            if web.w.fill()? == 0 { fail Fault.lost("The server closed the connection") }
+            continue
+        }
+        let h = read_head(std.text.from_utf8_lossy(web.w.peek(end)))?
+        web.w.skip(end)
+        // 100 Continue and its kind come before the real answer.
+        if h.status >= 200 { return h }
+    }
+    fail Fault.odd("no answer")
+}
+
+/// Where the headers stop, after the empty line. 0 when it has not arrived.
+pub fn head_end(b: [u8]) -> u64 {
+    let i: u64 = 3
+    while i < b.len() {
+        if b[i] == '\n' && b[i - 1] == '\r' && b[i - 2] == '\n' && b[i - 3] == '\r' { return i + 1 }
+        i += 1
+    }
+    0
+}
+
+pub fn read_head(text: str) -> Head fails { Fault } {
+    let lines = text.split("\r\n")
+    if lines.is_empty() || !lines[0].starts_with("HTTP/1.") || lines[0].len() < 12 { fail Fault { text: "That address is not an HTTP server", gone: true } }
+    let h = Head { status: whole(lines[0][9..12].clone()) ?? 0 }
+    if h.status == 0 { fail Fault.odd("no status") }
+    for i in 1..lines.len() {
+        let colon = try { lines[i].find(":")? } catch { NotFound { .. } => continue }
+        h.fields.push((lines[i][..colon].trim().clone(), lines[i][colon + 1..].trim().clone()))
+    }
+    h
+}
+
+/// The word after `mark`, up to a comma, a semicolon or a space.
+priv fn after_mark(text: str, mark: str) -> Option<str> {
+    let at = try { text.find(mark)? } catch { NotFound { .. } => return .None }
+    let i = at + mark.len()
+    let end = i
+    while end < text.len() && text.byte(end) != ',' && text.byte(end) != ';' && text.byte(end) != ' ' { end += 1 }
+    .Some(text[i..end].clone())
+}
+
+/// Adds the next part of the body to `out`. False when there is no more.
+pub fn Web.more(mut web: Web, mut out: std.bytes.Bytes) -> bool needs { Line } fails { Fault } {
+    try { web.step(mut out)? } catch { f => { web.spent = true; web.body = .None; fail f } }
+}
+
+priv fn Web.step(mut web: Web, mut out: std.bytes.Bytes) -> bool needs { Line } fails { Fault } {
+    let now = web.body
+    match now {
+        .None => return false
+        .Rest => {
+            if web.w.held() == 0 && web.w.fill()? == 0 { web.body = .None; return false }
+            let n = web.w.held()
+            out.push_bytes(web.w.peek(n))
+            web.w.skip(n)
+        }
+        .Sized { left } => {
+            if web.w.held() == 0 { web.w.need(1)? }
+            let n = std.num.min<u64>(left, web.w.held())
+            out.push_bytes(web.w.peek(n))
+            web.w.skip(n)
+            web.body = if n == left { .None } else { .Sized { left: left - n } }
+        }
+        .Chunks { left, first } => {
+            let rest = left
+            if rest == 0 {
+                if !first { let _ = web.line()? }
+                let size = web.line()?
+                rest = chunk_size(size)?
+                if rest == 0 {
+                    while web.line()?.len() > 0 {}
+                    web.body = .None
+                    return false
+                }
+            }
+            if web.w.held() == 0 { web.w.need(1)? }
+            let n = std.num.min<u64>(rest, web.w.held())
+            out.push_bytes(web.w.peek(n))
+            web.w.skip(n)
+            web.body = .Chunks { left: rest - n, first: false }
+        }
+    }
+    web.used_at = std.sys.Clock.now()
+    true
+}
+
+/// `1a;name=x` is 26.
+pub fn chunk_size(text: str) -> u64 fails { Fault } {
+    let n: u64 = 0
+    let seen = false
+    let b: [u8] = text
+    for c in b {
+        let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 } else { break }
+        if n > 0xFFFFFFFFFF { fail Fault.odd("a chunk that is too long") }
+        n = n * 16 + d
+        seen = true
+    }
+    if !seen { fail Fault.odd("a chunk without a size") }
+    n
+}
+
+priv fn Web.line(mut web: Web) -> str needs { Line } fails { Fault } {
+    let seen: u64 = 0
+    while true {
+        let have = web.w.held()
+        while seen + 1 < have {
+            let b = web.w.peek(have)
+            if b[seen] == '\r' && b[seen + 1] == '\n' {
+                let text = std.text.from_utf8_lossy(b[0..seen])
+                web.w.skip(seen + 2)
+                return text
+            }
+            seen += 1
+        }
+        if have > 65536 { fail Fault.odd("a line that never ends") }
+        web.w.need(have + 1)?
+    }
+    ""
+}
+
+/// The rest of the body, in one piece.
+pub fn Web.all(mut web: Web) -> std.bytes.Bytes needs { Line } fails { Fault } {
+    let out = std.bytes.Bytes.new()
+    while web.more(mut out)? {}
+    out
+}
+
+/// `Basic` and the user and password, for engines that sign in that way.
+pub fn basic(user: str, password: str) -> str { "Basic ${std.enc.base64_str("${user}:${password}", .Standard)}" }

@@ -12,6 +12,9 @@ pub struct Order {
     args: Vec<Option<str>> = []
     /// It must change exactly one row, or everything is undone.
     single: bool = false
+    /// Counts the rows it would touch, for engines that do not say afterwards. It must give 1.
+    guard: str = ""
+    guard_args: Vec<Option<str>> = []
 }
 
 @derive(Eq, Show)
@@ -132,6 +135,14 @@ priv fn where_row(t: Target, rows: Rows, row: u64, mut args: Vec<Option<str>>) -
     std.text.join(parts, " AND ")
 }
 
+/// ClickHouse's sorting key may repeat, so the rows are counted before one is changed.
+priv fn watch(mut o: Order, t: Target, rows: Rows, row: u64) {
+    let args: Vec<Option<str>> = []
+    let where = where_row(t, rows, row, mut args)
+    o.guard = "SELECT count(*) FROM ${t.engine.path(t.schema, t.table)} WHERE ${where}"
+    o.guard_args = args
+}
+
 /// The statements that carry out a draft: removals, then changes, then new rows.
 pub fn Draft.orders(d: Draft, t: Target, rows: Rows) -> Vec<Order> fails { Fault } {
     let out: Vec<Order> = []
@@ -143,7 +154,9 @@ pub fn Draft.orders(d: Draft, t: Target, rows: Rows) -> Vec<Order> fails { Fault
     for g in d.gone {
         let args: Vec<Option<str>> = []
         let where = where_row(t, rows, g, mut args)
-        out.push(Order { sql: if alter { "ALTER TABLE ${path} DELETE WHERE ${where}" } else { "DELETE FROM ${path} WHERE ${where}" }, args, single: true })
+        let o = Order { sql: if alter { "ALTER TABLE ${path} DELETE WHERE ${where}" } else { "DELETE FROM ${path} WHERE ${where}" }, args, single: true }
+        if alter { watch(mut o, t, rows, g) }
+        out.push(o)
     }
     let done: Vec<u64> = []
     for tweak in d.tweaks {
@@ -166,7 +179,9 @@ pub fn Draft.orders(d: Draft, t: Target, rows: Rows) -> Vec<Order> fails { Fault
         }
         let where = where_row(t, rows, row, mut args)
         let set = std.text.join(sets, ", ")
-        out.push(Order { sql: if alter { "ALTER TABLE ${path} UPDATE ${set} WHERE ${where}" } else { "UPDATE ${path} SET ${set} WHERE ${where}" }, args, single: true })
+        let o = Order { sql: if alter { "ALTER TABLE ${path} UPDATE ${set} WHERE ${where}" } else { "UPDATE ${path} SET ${set} WHERE ${where}" }, args, single: true }
+        if alter { watch(mut o, t, rows, row) }
+        out.push(o)
     }
     for row in d.fresh {
         let args: Vec<Option<str>> = []

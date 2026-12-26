@@ -1,0 +1,25 @@
+namespace snom
+
+test "a tab-separated line becomes cells" {
+    let rows = Rows.new([Column { name: "a" }, Column { name: "b", kind: NUMBER }, Column { name: "c" }])
+    click_row("one\\ttwo\\\\\\n\t5\t\\N", mut rows)
+    click_row("\t\\N\t\\\\N", mut rows)
+    assert rows.count() == 2
+    assert rows.cell(0, 0) == "one\ttwo\\\n"
+    assert rows.kind(0, 1) == NUMBER
+    assert rows.is_null(0, 2)
+    assert !rows.is_null(1, 0) && rows.cell(1, 0) == ""
+    assert rows.cell(1, 2) == "\\N"
+}
+
+test "an error says its code, its place and nothing else" {
+    let f = click_fault("Code: 62. DB::Exception: Syntax error: failed at position 8 (nope): nope. Expected one of: x. (SYNTAX_ERROR) (version 25.8.1 (official build))\n", "SELECT  nope", 400)
+    assert f.code == "62"
+    assert f.at == 8
+    assert f.text == "Syntax error: failed at position 8 (nope): nope. Expected one of: x. (SYNTAX_ERROR)"
+}
+
+test "SET is understood" {
+    assert click_setting("SET max_threads = 4, output_format_json_quote_64bit_integers='no'") == [("max_threads", "4"), ("output_format_json_quote_64bit_integers", "no")]
+    assert click_setting("SELECT 1").is_empty()
+}

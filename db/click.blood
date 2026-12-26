@@ -1,0 +1,263 @@
+/// ClickHouse, over its HTTP interface.
+///
+/// Each request stands alone, so what `USE` and `SET` would change is kept here and sent along.
+namespace snom
+
+pub struct ClickDb {
+    priv web: Web
+    priv user: str
+    priv password: str
+    database: str
+    /// `SET` made these.
+    priv settings: Vec<(str, str)> = []
+    priv secure: Secure
+}
+
+pub fn ClickDb.open(p: Profile, password: str) -> ClickDb needs { Line } fails { Fault } {
+    let web = Web.open(p.host, p.port, p.secure)?
+    let user = if p.user.len() > 0 { p.user.clone() } else { "default" }
+    let d = ClickDb { web, user, password: password.clone(), database: p.database.clone(), secure: p.secure }
+    errdefer d.close()
+    let _ = d.run("SELECT 1", [], 1)?
+    d
+}
+
+pub fn ClickDb.close(move d: ClickDb) needs { Line } { d.web.close() }
+
+priv fn ClickDb.fields(d: ClickDb) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("X-ClickHouse-User", d.user.clone()), ("X-ClickHouse-Format", "TabSeparatedWithNamesAndTypes")]
+    if d.password.len() > 0 { out.push(("X-ClickHouse-Key", d.password.clone())) }
+    out
+}
+
+/// `SET name = value`, or nothing.
+pub fn click_setting(sql: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if first_word(sql) != "set" { return out }
+    let words: Vec<str> = []
+    for p in lex(sql, .ClickHouse) { if !(p.part is .Space | .Note) { words.push(sql[p.at..p.end].clone()) } }
+    let i: u64 = 1
+    while i + 2 < words.len() && words[i + 1] == "=" {
+        let v = words[i + 2].clone()
+        i += 3
+        if v == "-" && i < words.len() { v = "-${words[i]}"; i += 1 }
+        if v.len() >= 2 && v.starts_with("'") { v = "${v[1..v.len() - 1]}".replace("''", "'").clone() }
+        out.push((words[i - 3 + 0].clone(), v))
+        if i < words.len() && words[i] == "," { i += 1 } else { break }
+    }
+    out
+}
+
+pub fn ClickDb.run(mut d: ClickDb, sql: str, args: Vec<Option<str>>, limit: u64) -> Outcome needs { Line } fails { Fault } {
+    let got = Outcome { sql: sql.clone() }
+    let first = first_word(sql)
+    if first.len() == 0 { return got }
+    let text = if args.is_empty() { sql.clone() } else { Order { sql: sql.clone(), args: args.clone() }.preview(.ClickHouse) }
+    let sets = click_setting(sql)
+    let id = std.enc.hex_str((try { std.sys.Random.bytes(12)? } catch { _ => fail Fault.lost("No random numbers") }).view_of())
+    let target = "/?query_id=${id}"
+    if d.database.len() > 0 { target = "${target}&database=${percent_encode(d.database)}" }
+    for s in d.settings { target = "${target}&${percent_encode(s.0)}=${percent_encode(s.1)}" }
+    // A setting is tried on a harmless question first, so a wrong one is refused here.
+    if !sets.is_empty() { for s in sets { target = "${target}&${percent_encode(s.0)}=${percent_encode(s.1)}" }; text = "SELECT 1" }
+    // Changes are finished when the server answers, not some time later.
+    if first == "alter" || first == "delete" || first == "update" { target = "${target}&mutations_sync=1" }
+    let head = try { d.web.ask("POST", target, d.fields(), text)? } catch { f => { if f.text == "Stopped" { d.kill(id) ?? (); fail Fault { text: "Stopped" } }; fail f } }
+    if head.status != 200 {
+        let why = d.web.all()?
+        fail click_fault(std.text.from_utf8_lossy(why.view_of()), sql, head.status)
+    }
+    let ours = head.field("X-ClickHouse-Format")
+    let plain = ours.len() > 0 && ours != "TabSeparatedWithNamesAndTypes"
+    let part = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let names: Vec<str> = []
+    let state: u64 = if plain { 2 } else { 0 }
+    if plain { got.rows = Rows.new([Column { name: ours.clone(), type_name: "" }]) }
+    let stopped = false
+    let full = false
+    while !full {
+        let go_on = try { d.web.more(mut part)? } catch { f => { if f.text != "Stopped" { fail f }; stopped = true; false } }
+        if stopped { break }
+        let b: [u8] = part.view_of()
+        while true {
+            let end = at
+            while end < b.len() && b[end] != '\n' { end += 1 }
+            if end >= b.len() && (go_on || end == at) { break }
+            let line = b[at..end]
+            if click_broke(line) { fail click_fault(std.text.from_utf8_lossy(b[at..]), sql, 200) }
+            if state == 0 { names = tabs(line); state = 1 }
+            else if state == 1 {
+                let types = tabs(line)
+                let cols: Vec<Column> = []
+                for i in 0..names.len() { let ty = if i < types.len() { types[i].clone() } else { "" }; cols.push(Column { name: names[i].clone(), kind: kind_of_type(ty), type_name: ty }) }
+                got.rows = Rows.new(move cols)
+                state = 2
+            }
+            else if limit > 0 && got.rows.count() >= limit { got.rows.more = true; full = true; break }
+            else if plain { got.rows.put(TEXT, line) }
+            else { click_row(line, mut got.rows) }
+            at = std.num.min<u64>(end + 1, b.len())
+        }
+        if !go_on { break }
+        if at > 1_000_000 { let rest = part.view_of()[at..].to_vec(); part.clear(); part.push_bytes(rest); at = 0 }
+    }
+    if stopped || full {
+        d.web.abandon()
+        d.kill(id) ?? ()
+        if stopped { fail Fault { text: "Stopped" } }
+    }
+    if !sets.is_empty() {
+        got.rows = Rows {}
+        for s in sets { d.settings.retain { x => x.0 != s.0 }; d.settings.push((s.0.clone(), s.1.clone())) }
+        got.note = "Set for this connection"
+    }
+    if first == "use" {
+        for p in lex(sql, .ClickHouse) { if p.part is .Word | .Name { let w = sql[p.at..p.end].clone(); d.database = w.replace("`", "").replace("\"", "") } }
+        got.note = "Using ${d.database}"
+    }
+    if got.rows.cols.is_empty() && got.note.len() == 0 {
+        got.note = "Done"
+        if first == "insert" { got.changed = click_written(head.field("X-ClickHouse-Summary")) }
+    }
+    got
+}
+
+/// Tells the server, over a new connection, to give up on a query.
+priv fn ClickDb.kill(d: ClickDb, id: str) needs { Line } fails { Fault } {
+    provide { Stop.Never } {
+        let web = Web.open(d.web.host, d.web.port, d.secure)?
+        errdefer web.close()
+        let _ = web.ask("POST", "/", d.fields(), "KILL QUERY WHERE query_id = '${id}' ASYNC")?
+        let _ = web.all()?
+        web.close()
+    }
+}
+
+/// `{"read_rows":"0","written_rows":"3",…}`
+priv fn click_written(summary: str) -> Option<u64> {
+    let v = try { std.json.Value.parse(summary)? } catch { _ => return .None }
+    if v.get_view("written_rows") is .Some(n) { return whole(n.as_str() ?? "") }
+    .None
+}
+
+pub fn begins(b: [u8], word: [u8]) -> bool { b.len() >= word.len() && b[0..word.len()] == word }
+
+/// Whether the server stopped in the middle and wrote why into the rows.
+priv fn click_broke(line: [u8]) -> bool {
+    if begins(line, "Code:") { return std.text.from_utf8_lossy(line).contains("DB::Exception") }
+    begins(line, "__exception__")
+}
+
+/// `Code: 47. DB::Exception: Unknown identifier `x`… (UNKNOWN_IDENTIFIER) (version 25.8)`
+pub fn click_fault(raw: str, sql: str, status: u64) -> Fault {
+    let text = raw.trim().clone()
+    if text.starts_with("__exception__") {
+        let at = try { text.find("Code:")? } catch { NotFound { .. } => 0 }
+        text = "${text[at..]}"
+        let end = try { text.find("\n__exception__")? } catch { NotFound { .. } => text.len() }
+        text = "${text[..end]}"
+    }
+    let f = Fault { text: if text.len() > 0 { text.clone() } else { "The server answered with status ${status}" } }
+    if !text.starts_with("Code: ") { return f }
+    let dot = try { text.find(".")? } catch { NotFound { .. } => return f }
+    f.code = "${text[6..dot]}"
+    let at = try { text.find("DB::Exception: ")? } catch { NotFound { .. } => return f }
+    let rest = "${text[at + 15..]}"
+    let end = try { std.text.rfind(rest, " (version ")? } catch { NotFound { .. } => rest.len() }
+    f.text = "${rest[..end]}"
+    // Syntax errors say where: `(position 8)`, in bytes from 1.
+    let pos = try { rest.find("position ")? } catch { NotFound { .. } => return f }
+    let i = pos + 9
+    let j = i
+    while j < rest.len() && rest.byte(j) >= '0' && rest.byte(j) <= '9' { j += 1 }
+    f.at = std.num.min<u64>(whole("${rest[i..j]}") ?? 0, sql.len())
+    f
+}
+
+/// The cells of a line, with their escapes undone.
+pub fn tabs(line: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..line.len() + 1 {
+        if i < line.len() && line[i] != '\t' { continue }
+        let one = std.bytes.Bytes.new()
+        unescape(line[from..i], mut one)
+        out.push(std.text.from_utf8_lossy(one.view_of()))
+        from = i + 1
+    }
+    out
+}
+
+priv fn unescape(b: [u8], mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' && i + 1 < b.len() {
+            i += 1
+            c = match b[i] { 'n' => '\n', 't' => '\t', 'r' => '\r', 'b' => 8u8, 'f' => 12u8, '0' => 0u8, 'a' => 7u8, 'v' => 11u8, 'e' => 27u8, x => x }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+}
+
+/// One line of tab-separated cells, straight into the grid.
+pub fn click_row(line: [u8], mut rows: Rows) {
+    let from: u64 = 0
+    let col: u64 = 0
+    let slashes = false
+    for i in 0..line.len() + 1 {
+        if i < line.len() && line[i] != '\t' { if line[i] == '\\' { slashes = true }; continue }
+        if col >= rows.cols.len() { break }
+        let cell = line[from..i]
+        let kind = rows.cols[col].kind
+        if cell.len() == 2 && cell[0] == '\\' && cell[1] == 'N' { rows.put_null() }
+        else if !slashes { rows.put(kind, cell) }
+        else { unescape(cell, mut rows.text); rows.put(kind, cell[0..0]) }
+        from = i + 1
+        col += 1
+        slashes = false
+    }
+    while col < rows.cols.len() { rows.put_null(); col += 1 }
+}
+
+pub fn Db.click_things(mut d: Db) -> Vec<Thing> needs { Line } fails { Fault } {
+    let r = d.run("SELECT name, engine, total_rows FROM system.tables WHERE database = currentDatabase() AND NOT is_temporary AND name NOT LIKE '.inner%' ORDER BY name", [], 0)?
+    let out: Vec<Thing> = []
+    for i in 0..r.rows.count() {
+        let how = r.rows.cell(i, 1)
+        out.push(Thing { name: r.rows.cell(i, 0), sort: if how == "View" { .View } else if how == "MaterializedView" { .Stored } else { .Table }, about: whole(r.rows.cell(i, 2)) })
+    }
+    out
+}
+
+pub fn Db.click_shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault } {
+    let s = Shape { thing: t.clone() }
+    let me = "database = currentDatabase() AND table = ${d.engine.literal(t.name)}"
+    let c = d.run("SELECT name, type, default_kind, default_expression, comment, is_in_sorting_key FROM system.columns WHERE ${me} ORDER BY position", [], 0)?
+    for i in 0..c.rows.count() {
+        let ty = c.rows.cell(i, 1)
+        let how = c.rows.cell(i, 2)
+        s.fields.push(Field {
+            name: c.rows.cell(i, 0), kind: kind_of_type(ty), nullable: ty.starts_with("Nullable(") || ty.contains("(Nullable("),
+            auto: how == "MATERIALIZED" || how == "ALIAS", default: c.rows.cell(i, 3), note: c.rows.cell(i, 4), type_name: ty,
+        })
+    }
+    let k = d.run("SELECT engine, sorting_key, primary_key, partition_key, create_table_query FROM system.tables WHERE database = currentDatabase() AND name = ${d.engine.literal(t.name)}", [], 1)?
+    if k.rows.count() == 1 {
+        let sorted: Vec<str> = []
+        let n: u64 = 0
+        for part in k.rows.cell(0, 1).split(",") {
+            let name = part.trim().replace("`", "")
+            for j in 0..s.fields.len() { if s.fields[j].name == name { n += 1; s.fields[j].key = n; sorted.push(name.clone()) } }
+        }
+        if !sorted.is_empty() { s.indexes.push(Index { name: "sorting key", cols: sorted, primary: true, how: "sorted, not unique" }) }
+        s.ddl = k.rows.cell(0, 4)
+        s.note = k.rows.cell(0, 0)
+        if k.rows.cell(0, 3).len() > 0 { s.note = "${s.note}, partitioned by ${k.rows.cell(0, 3)}" }
+    }
+    let x = d.run("SELECT name, expr, type FROM system.data_skipping_indices WHERE ${me}", [], 0)?
+    for i in 0..x.rows.count() { s.indexes.push(Index { name: x.rows.cell(i, 0), cols: [x.rows.cell(i, 1)], how: x.rows.cell(i, 2) }) }
+    s
+}

@@ -1,0 +1,29 @@
+namespace snom
+
+test "an answer's head is read, whatever the case of its names" {
+    let text = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\ncontent-length:  12 \r\nX-A: b:c\r\n\r\n"
+    assert head_end(text) == text.len()
+    assert head_end(text[0..text.len() - 1]) == 0
+    let h = read_head(text)?
+    assert h.status == 200
+    assert h.field("Content-Length") == "12"
+    assert h.field("x-a") == "b:c"
+    assert h.field("nothing") == ""
+}
+
+test "something else than HTTP is refused" {
+    let bad = try { let _ = read_head("SSH-2.0-OpenSSH_9.6\r\n\r\n")?; false } catch { Fault { .. } => true }
+    assert bad
+}
+
+test "chunk sizes are hex and may carry notes" {
+    assert chunk_size("1a")? == 26
+    assert chunk_size("FF;name=x")? == 255
+    assert chunk_size("0")? == 0
+    let bad = try { let _ = chunk_size("zz")?; false } catch { Fault { .. } => true }
+    assert bad
+}
+
+test "signing in with a name and password" {
+    assert basic("Aladdin", "open sesame") == "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
+}
