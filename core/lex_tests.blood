@@ -82,3 +82,10 @@ test "every line is a Redis command" {
     assert danger_of("SET a 1", .Redis) is .Writes
     assert danger_of("FLUSHALL", .Redis) is .Destroys
 }
+
+test "a redis command is one word and its keys are whole" {
+    let text = "HGETALL user:2\nSET a 12"
+    let got = ""
+    for p in lex(text, .Redis) { if !(p.part is .Space) { got.push("${p.part}:${text[p.at..p.end]} ") } }
+    assert got == "Part.Keyword:HGETALL Part.Word:user:2 Part.Keyword:SET Part.Word:a Part.Number:12 "
+}

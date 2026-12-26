@@ -85,6 +85,13 @@ pub fn lex(text: str, engine: Engine) -> Vec<Piece> {
         if blank(c) {
             while i < b.len() && blank(b[i]) { i += 1 }
             part = .Space
+        } else if speech is .Redis && c != '"' && c != '\'' {
+            // Keys may hold any sign, so only spaces divide. The first word of a line is the command.
+            let number = true
+            while i < b.len() && !blank(b[i]) { if !(digit(b[i]) || b[i] == '.' || b[i] == '-') { number = false }; i += 1 }
+            let k = from
+            while k > 0 && b[k - 1] == ' ' { k -= 1 }
+            part = if c == '#' && (k == 0 || b[k - 1] == '\n') { .Note } else if k == 0 || b[k - 1] == '\n' { .Keyword } else if number { .Number } else { .Word }
         } else if c == '-' && next == '-' || c == '#' && speech is .MySql | .Big || c == '/' && next == '/' && speech is .Mongo | .Surreal {
             i = line_end(b, i)
             part = .Note
