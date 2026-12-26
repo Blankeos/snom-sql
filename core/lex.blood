@@ -1,0 +1,258 @@
+/// Reads SQL just well enough to colour it, cut it into statements and tell what a statement would do.
+namespace snom
+
+@derive(Copy, Eq, Show)
+pub enum Part { Space, Word, Keyword, Number, Text, Name, Note, Mark, Slot }
+
+/// A piece of a text, from byte `at` up to `end`.
+@derive(Copy, Eq, Show)
+pub struct Piece { part: Part, at: u64, end: u64 }
+
+priv const WORDS: str = " select from where and or not null is in as on join left right full outer inner cross natural using group by order having limit offset fetch first next rows row only union all except intersect distinct insert into values update set delete create table view index unique primary key foreign references constraint default check drop alter add column rename to truncate begin commit rollback transaction savepoint release start work if exists case when then else end between like ilike rlike regexp similar escape any some asc desc nulls last with recursive returning materialized temporary temp schema database use show describe explain analyze vacuum pragma grant revoke call do declare function procedure trigger language returns return execute exec for each before after instead of over partition window filter within lateral cast collate interval true false current_date current_time current_timestamp cascade restrict replace merge matched top output go engine partitioned cluster autoincrement auto_increment identity generated always stored virtual conflict ignore nothing extension type enum domain sequence owned owner comment copy lock kill set reset prepare deallocate attach detach sample final prewhere settings format array struct map keyspace allow filtering ttl unnest qualify pivot unpivot tablesample ordinality "
+
+pub fn is_keyword(word: str) -> bool {
+    if word.len() == 0 || word.len() > 20 { return false }
+    WORDS.contains(" ${std.text.ascii_lower_str(word)} ")
+}
+
+priv fn letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 128 }
+priv fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn blank(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+/// Where a quoted run that started at `at` ends. A doubled quote stays inside.
+priv fn quoted_end(b: [u8], at: u64, close: u8, slashes: bool) -> u64 {
+    let i = at + 1
+    while i < b.len() {
+        if slashes && b[i] == '\\' { i += 2; continue }
+        if b[i] == close {
+            if i + 1 < b.len() && b[i + 1] == close { i += 2; continue }
+            return i + 1
+        }
+        i += 1
+    }
+    b.len()
+}
+
+priv fn line_end(b: [u8], at: u64) -> u64 {
+    let i = at
+    while i < b.len() && b[i] != '\n' { i += 1 }
+    i
+}
+
+/// Where a `/* */` that starts at `at` ends. They nest in standard SQL.
+priv fn note_end(b: [u8], at: u64) -> u64 {
+    let deep: u64 = 0
+    let i = at
+    while i + 1 < b.len() {
+        if b[i] == '/' && b[i + 1] == '*' { deep += 1; i += 2; continue }
+        if b[i] == '*' && b[i + 1] == '/' {
+            deep -= 1
+            i += 2
+            if deep == 0 { return i }
+            continue
+        }
+        i += 1
+    }
+    b.len()
+}
+
+/// `$tag$ … $tag$`, as Postgres writes function bodies. Returns `at` when it is not one.
+priv fn dollar_end(b: [u8], at: u64) -> u64 {
+    let i = at + 1
+    while i < b.len() && (letter(b[i]) || (i > at + 1 && digit(b[i]))) { i += 1 }
+    if i >= b.len() || b[i] != '$' { return at }
+    let tag = b[at..i + 1]
+    let j = i + 1
+    while j + tag.len() <= b.len() {
+        if b[j] == '$' && b[j..j + tag.len()] == tag { return j + tag.len() }
+        j += 1
+    }
+    b.len()
+}
+
+/// Cuts `text` into pieces that cover all of it.
+pub fn lex(text: str, engine: Engine) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let b: [u8] = text
+    let speech = engine.traits().speech
+    let slashes = speech is .MySql | .Click | .Big | .Snow | .Surreal
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let from = i
+        let next: u8 = if i + 1 < b.len() { b[i + 1] } else { 0 }
+        let part: Part = .Mark
+        if blank(c) {
+            while i < b.len() && blank(b[i]) { i += 1 }
+            part = .Space
+        } else if c == '-' && next == '-' || c == '#' && speech is .MySql | .Big || c == '/' && next == '/' && speech is .Mongo | .Surreal {
+            i = line_end(b, i)
+            part = .Note
+        } else if c == '/' && next == '*' {
+            i = note_end(b, i)
+            part = .Note
+        } else if c == '\'' {
+            i = quoted_end(b, i, '\'', slashes || speech is .Mongo)
+            part = .Text
+        } else if c == '"' {
+            i = quoted_end(b, i, '"', slashes || speech is .Mongo)
+            part = if speech is .MySql | .Mongo | .Big | .Surreal | .Redis { .Text } else { .Name }
+        } else if c == '`' {
+            i = quoted_end(b, i, '`', false)
+            part = .Name
+        } else if c == '[' && speech is .Tds {
+            i = quoted_end(b, i, ']', false)
+            part = .Name
+        } else if c == '$' && speech is .Pg | .Duck | .Snow && dollar_end(b, i) > i {
+            i = dollar_end(b, i)
+            part = .Text
+        } else if (c == '$' || c == ':' || c == '@') && (letter(next) || digit(next)) && !(i > 0 && b[i - 1] == ':') {
+            i += 1
+            while i < b.len() && (letter(b[i]) || digit(b[i])) { i += 1 }
+            part = .Slot
+        } else if digit(c) || c == '.' && digit(next) {
+            i += 1
+            while i < b.len() && (digit(b[i]) || letter(b[i]) || b[i] == '.' || ((b[i] == '+' || b[i] == '-') && (b[i - 1] == 'e' || b[i - 1] == 'E'))) { i += 1 }
+            part = .Number
+        } else if letter(c) {
+            while i < b.len() && (letter(b[i]) || digit(b[i]) || b[i] == '$') { i += 1 }
+            part = if is_keyword(text[from..i]) { .Keyword } else { .Word }
+        } else {
+            i += 1
+        }
+        if i > b.len() { i = b.len() }
+        out.push(Piece { part, at: from, end: i })
+    }
+    out
+}
+
+/// A piece's text in lower case.
+pub fn lower_part(text: str, p: Piece) -> str {
+    let out = ""
+    let i = p.at
+    while i < p.end { let b = text.byte(i); if b < 128 { out.push_byte(std.text.ascii_lower(b)) } else { return text[p.at..p.end].clone() }; i += 1 }
+    out
+}
+
+/// One statement in a longer text, without the space around it.
+@derive(Copy, Eq, Show)
+pub struct Span { at: u64, end: u64 }
+
+/// Where each statement starts and stops. Semicolons inside texts, notes and bodies do not count.
+pub fn statements(text: str, engine: Engine) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let speech = engine.traits().speech
+    let from: Option<u64> = .None
+    let last: u64 = 0
+    // Inside the body of a trigger or a procedure, semicolons belong to it.
+    let body = false
+    let deep: u64 = 0
+    let words: u64 = 0
+    let create = false
+    for p in lex(text, engine) {
+        if p.part is .Space { continue }
+        if p.part is .Note && from is .None { continue }
+        let word: str = if p.part is .Keyword | .Word { lower_part(text, p) } else { "" }
+        // SQL Server's batches end with GO on its own line.
+        if speech is .Tds && word == "go" && alone_on_line(text, p) {
+            if from is .Some(f) { out.push(Span { at: f, end: last }) }
+            from = .None
+            words = 0; create = false; body = false; deep = 0
+            continue
+        }
+        if p.part is .Mark && text[p.at..p.end] == ";" && !(body && deep > 0) && !(speech is .Tds && body) {
+            if from is .Some(f) { out.push(Span { at: f, end: last }) }
+            from = .None
+            words = 0; create = false; body = false; deep = 0
+            continue
+        }
+        if from is .None { from = .Some(p.at) }
+        if word.len() > 0 {
+            words += 1
+            if words == 1 && (word == "create" || word == "alter") { create = true }
+            if create && words <= 8 && (word == "trigger" || word == "procedure" || word == "function" || word == "package") { body = !(speech is .Pg) }
+            if body {
+                if word == "begin" || word == "case" { deep += 1 }
+                if word == "end" && deep > 0 { deep -= 1 }
+            }
+        }
+        if !(p.part is .Note) { last = p.end }
+    }
+    if from is .Some(f) { if last > f { out.push(Span { at: f, end: last }) } }
+    out
+}
+
+priv fn alone_on_line(text: str, p: Piece) -> bool {
+    let b: [u8] = text
+    let i = p.at
+    while i > 0 && b[i - 1] != '\n' { if !blank(b[i - 1]) { return false }; i -= 1 }
+    let j = p.end
+    while j < b.len() && b[j] != '\n' { if !blank(b[j]) { return false }; j += 1 }
+    true
+}
+
+/// The statement the caret is in, or the one just before it.
+pub fn statement_at(text: str, engine: Engine, caret: u64) -> Option<Span> {
+    let best: Option<Span> = .None
+    for s in statements(text, engine) {
+        if s.at > caret { break }
+        best = .Some(s)
+    }
+    if best is .None {
+        let all = statements(text, engine)
+        if !all.is_empty() { return .Some(all[0]) }
+    }
+    best
+}
+
+/// What running a statement would do to the data.
+@derive(Copy, Eq, Show)
+pub enum Danger {
+    /// It only reads.
+    None
+    /// It changes something.
+    Writes
+    /// It throws away a lot at once: `DROP`, `TRUNCATE`, or `DELETE` and `UPDATE` without `WHERE`.
+    Destroys
+}
+
+pub fn danger_of(sql: str, engine: Engine) -> Danger {
+    let words: Vec<str> = []
+    let deep: u64 = 0
+    // Only words outside brackets decide, so a WHERE in a subquery does not make a DELETE safe.
+    let outer: Vec<str> = []
+    for p in lex(sql, engine) {
+        if p.part is .Mark {
+            let m = sql[p.at..p.end]
+            if m == "(" { deep += 1 }
+            if m == ")" && deep > 0 { deep -= 1 }
+        }
+        if p.part is .Keyword | .Word {
+            let w = lower_part(sql, p)
+            if deep == 0 { outer.push(w.clone()) }
+            words.push(w)
+        }
+    }
+    if words.is_empty() { return .None }
+    let first = words[0].clone()
+    let bounded = outer.contains("where") || outer.contains("limit")
+    match first {
+        "drop" | "truncate" | "flushall" | "flushdb" => .Destroys
+        "delete" | "update" | "remove" => if bounded { .Writes } else { .Destroys }
+        "alter" => if words.contains("drop") { .Destroys } else { .Writes }
+        "select" | "values" | "table" => if words.contains("into") && !(engine is .MySql) || changes(words) { .Writes } else { .None }
+        "show" | "describe" | "desc" | "list" | "info" | "use" | "help" => .None
+        "explain" => if words.contains("analyze") && (changes(words)) { .Writes } else { .None }
+        "with" => {
+            if !changes(words) { return .None }
+            if (words.contains("delete") || words.contains("update")) && !words.contains("where") { .Destroys } else { .Writes }
+        }
+        "pragma" => if sql.contains("=") { .Writes } else { .None }
+        "begin" | "start" | "commit" | "end" | "rollback" | "savepoint" | "release" => .None
+        _ => .Writes
+    }
+}
+
+priv fn changes(words: Vec<str>) -> bool {
+    words.any { w => w == "insert" || w == "update" || w == "delete" || w == "merge" || w == "drop" || w == "truncate" || w == "alter" || w == "create" }
+}

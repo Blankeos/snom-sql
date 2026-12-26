@@ -1,0 +1,60 @@
+namespace snom
+
+priv fn cut(sql: str, e: Engine) -> Vec<str> { statements(sql, e).map { s => sql[s.at..s.end] } }
+
+test "pieces cover the whole text, in order" {
+    let sql = "select 'it''s', \"né\" -- hi\nfrom t where a >= 1.5e-3 /* x /* y */ z */;"
+    let at: u64 = 0
+    for p in lex(sql, .Postgres) { assert p.at == at; at = p.end }
+    assert at == sql.len()
+}
+
+test "statements split on semicolons that count" {
+    assert cut("select 1; select ';'; -- a;b\nselect 3", .Postgres) == ["select 1", "select ';'", "select 3"]
+    assert cut("  ;; ", .Postgres).is_empty()
+}
+
+test "a Postgres function body is one statement" {
+    let sql = "create function f() returns int as $$$$ begin; return 1; end $$$$ language plpgsql; select 2"
+    assert cut(sql, .Postgres).len() == 2
+}
+
+test "a SQLite trigger is one statement" {
+    let sql = "create trigger t after insert on a begin update b set n = case when 1 then 2 else 3 end; delete from c; end; select 1"
+    assert cut(sql, .Sqlite).len() == 2
+}
+
+test "GO cuts SQL Server batches" {
+    assert cut("select 1\nGO\nselect 2\ngo\n", .SqlServer) == ["select 1", "select 2"]
+}
+
+test "a backslash escapes in MySQL and not in Postgres" {
+    assert cut("select 'a\\'; b'; select 2", .MySql).len() == 2
+    assert cut("select 'a\\'; select 2", .Postgres).len() == 2
+}
+
+test "the caret picks its statement" {
+    let sql = "select 1;\nselect 2;\nselect 3"
+    let .Some(s) = statement_at(sql, .Postgres, 12) else { assert false; return }
+    assert sql[s.at..s.end] == "select 2"
+}
+
+test "danger is told apart" {
+    assert danger_of("select * from t", .Postgres) == .None
+    assert danger_of("delete from t where id = 1", .Postgres) == .Writes
+    assert danger_of("delete from t", .Postgres) == .Destroys
+    assert danger_of("update t set a = (select b from c where d = 1)", .Postgres) == .Destroys
+    assert danger_of("/* where */ delete from t", .Postgres) == .Destroys
+    assert danger_of("DROP TABLE t", .Postgres) == .Destroys
+    assert danger_of("with x as (delete from t returning *) select * from x", .Postgres) == .Destroys
+    assert danger_of("explain analyze delete from t where a = 1", .Postgres) == .Writes
+    assert danger_of("insert into t values (1)", .Postgres) == .Writes
+    assert danger_of("select 'drop table t'", .Postgres) == .None
+}
+
+test "unfinished quotes and notes do not run off the end" {
+    for sql in ["'abc", "\"abc", "/* abc", "$$tag$$ abc", "`x", "--", "'\\"] {
+        let ps = lex(sql, .MySql)
+        assert ps[ps.len() - 1].end == sql.len()
+    }
+}
