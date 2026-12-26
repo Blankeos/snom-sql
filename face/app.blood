@@ -163,7 +163,7 @@ pub fn App.query_tab(mut a: App, text: str, title: str) {
 
 /// Ids of the parts that take the keyboard.
 pub fn editor_id() -> ui.Id { ui.key("root").child("face").child("main").child("query").child("editor") }
-pub fn grid_id(kind: TabKind) -> ui.Id { ui.key("root").child("face").child("main").child(if kind is .Table { "table" } else { "query" }).child("grid") }
+pub fn grid_id(kind: TabKind) -> ui.Id { ui.key("root").child("face").child("main").child(if kind is .Table { "table" } else { "query" }).child("grid-at").child("grid") }
 pub fn cell_id(kind: TabKind) -> ui.Id { grid_id(kind).child("under").child("window").child("typing").child("cell") }
 
 pub fn App.pick_tab(mut a: App, i: u64) {

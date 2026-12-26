@@ -34,10 +34,11 @@ pub fn Tab.measure(mut t: Tab, letter: f32) {
     let out: Vec<f32> = []
     let n = t.results[t.at].rows.width()
     for c in 0..n {
-        let name = t.results[t.at].rows.cols[c].name.len() + 3
-        let most = std.num.max<u64>(name, std.num.min<u64>(t.results[t.at].rows.cols[c].type_name.len(), 14))
+        let most: u64 = 0
         for r in 0..std.num.min<u64>(t.results[t.at].rows.count(), 60) { most = std.num.max<u64>(most, t.results[t.at].rows.bytes(r, c).len) }
-        out.push(std.num.clamp<f32>(most.to_f32() * letter + 20.0, 64.0, 320.0))
+        // The head has the name, then its type in smaller letters.
+        let head = t.results[t.at].rows.cols[c].name.len().to_f32() * 7.6 + std.num.min<u64>(short_type(t.results[t.at].rows.cols[c].type_name).len(), 13).to_f32() * 7.2 + 44.0
+        out.push(std.num.clamp<f32>(std.num.max<f32>(most.to_f32() * letter + 20.0, head), 64.0, 320.0))
     }
     t.grid.widths = out
 }
@@ -335,11 +336,9 @@ pub fn draw_grid(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, h: f32) {
                                         if on && many { bg = ui.Color.over_srgb(bg, l.accent, 0.16) }
                                         let ink = if mark is .Gone { l.faint } else { l.kind(kind) }
                                         let right = kind == NUMBER
-                                        let st = v.style(ui.Style {
-                                            font: if right { mono_right(size) } else { mono(size) }, color: .Some(ink), bg: .Some(bg), pad: ui.Insets.xy(9.0, pad), skip_text_measure: true,
-                                            border_w: if here { 1.5 } else { 0.0 }, border: if here { .Some(l.accent) } else { .None },
-                                        })
-                                        item_box(mut v, c, one_line(text, std.num.max<f32>((cw - 18.0) / letter, 1.0).to_u64()), cw, ROW - 1.0, st)
+                                        let st = v.style(ui.Style { font: if right { mono_right(size) } else { mono(size) }, color: .Some(ink), pad: ui.Insets.xy(9.0, pad), skip_text_measure: true })
+                                        let ground = v.style(ui.Style { bg: .Some(bg), border_w: if here { 1.5 } else { 0.0 }, border: if here { .Some(l.accent) } else { .None } })
+                                        cell_box(mut v, c, one_line(text, std.num.max<f32>((cw - 18.0) / letter, 1.0).to_u64()), cw, ROW - 1.0, ground, st)
                                     }
                                 }
                             }
@@ -353,7 +352,12 @@ pub fn draw_grid(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, h: f32) {
                         let fw = std.num.max<f32>(g.widths[g.col], 160.0)
                         v.col("typing", ui.Box { h: .Fill, pad: ui.Insets { left: std.num.max<f32>(fx, 0.0), top: std.num.max<f32>(fy, 0.0), right: 0.0, bottom: 0.0 } }) { mut v =>
                             let st = ui.Style { bg: .Some(if l.dark { ui.Color.over_srgb(l.card, l.ink, 0.08) } else { l.card }), color: .Some(l.ink), caret_ink: .Some(l.accent), font: mono(size), pad: ui.Insets.xy(8.0, pad - 0.5), radius: 3.0, border_w: 1.5, border: .Some(l.accent), shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: 0.22 }
-                            v.field("cell", "Value", text, ui.FieldSpec { w: .Fixed { pt: fw }, h: .Fixed { pt: ROW }, style: v.style(st) }) { move s => .CellText(s) }
+                            if text.len() == 0 { st.color = .Some(l.faint) }
+                            v.field("cell", "Empty text", text, ui.FieldSpec { w: .Fixed { pt: fw }, h: .Fixed { pt: ROW }, style: v.style(st) }) { move s => .CellText(s) }
+                            v.on_key(.Enter, ui.Mods {}, .CellDone(1, 0))
+                            v.on_key(.Enter, ui.Mods { shift: true }, .CellDone(-1, 0))
+                            v.on_key(.Tab, ui.Mods {}, .CellDone(0, 1))
+                            v.on_key(.Tab, ui.Mods { shift: true }, .CellDone(0, -1))
                         }
                     }
                 }
@@ -399,6 +403,11 @@ pub fn item_box(mut v: ui.View<Msg>, ix: u64, text: str, w: f32, h: f32, style: 
     v.stack_ix(ix, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v => v.text_box("t", text, .Fixed { pt: w }, .Fixed { pt: h }, style) }
 }
 
+/// The same with something painted behind it, which text alone cannot have.
+priv fn cell_box(mut v: ui.View<Msg>, ix: u64, text: str, w: f32, h: f32, ground: ui.StyleId, style: ui.StyleId) {
+    v.stack_ix(ix, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: ground }) { mut v => v.text_box("t", text, .Fixed { pt: w }, .Fixed { pt: h }, style) }
+}
+
 priv fn grid_head(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, c0: u64, c1: u64, dx: f32, across: f32) {
     let l: view Look = a.look
     v.row("head", ui.Box { h: .Fixed { pt: HEAD }, w: .Fixed { pt: w }, style: v.style(ui.Style { bg: .Some(l.card) }) }) { mut v =>
@@ -441,7 +450,7 @@ pub fn short_type(t: str) -> str {
 }
 
 priv fn grid_bars(mut v: ui.View<Msg>, l: Look, g: Grid, rows: u64, w: f32, h: f32) {
-    let st = v.style(ui.Style { bg: .Some(ui.Color.with_alpha(l.ink, 0.20)), hover_bg: .Some(ui.Color.with_alpha(l.ink, 0.36)), radius: 3.0 })
+    let st = v.style(ui.Style { bg: .Some(ui.Color.with_alpha(l.ink, if l.dark { 0.07 } else { 0.22 })), hover_bg: .Some(ui.Color.with_alpha(l.ink, if l.dark { 0.16 } else { 0.40 })), radius: 3.0 })
     let room = (h - HEAD).to_f64()
     let tall = rows.to_f64() * 26.0 + 14.0
     if tall > room {
