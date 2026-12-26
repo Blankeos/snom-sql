@@ -41,9 +41,13 @@ pub fn App.hear_note(mut a: App, move n: Note) {
             a.store.remember(Past { sql: got.sql.clone(), conn: a.sessions[at].profile.id, when: a.today, ms: got.took_ns / 1_000_000, rows: got.rows.count() })
             a.need(.SavePast)
             let changes = got.rows.width() == 0 && !(danger_of(got.sql, a.sessions[at].profile.engine) is .None)
+            let n = a.sessions[at].tabs[i].results.len()
+            // One statement can give several results, like a stored procedure.
+            let more: Vec<Outcome> = []
+            for r in got.rest { more.push(Outcome { rows: r.clone(), sql: got.sql.clone() }) }
             a.sessions[at].tabs[i].results.push(got)
-            // The last one with rows is the one to look at.
-            let n = a.sessions[at].tabs[i].results.len() - 1
+            for m in move more { a.sessions[at].tabs[i].results.push(m) }
+            // The last statement with rows is the one to look at.
             if a.sessions[at].tabs[i].results[n].rows.width() > 0 || n == 0 {
                 a.sessions[at].tabs[i].at = n
                 a.sessions[at].tabs[i].grid = Grid { w: a.sessions[at].tabs[i].grid.w, h: a.sessions[at].tabs[i].grid.h }
