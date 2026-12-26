@@ -126,6 +126,20 @@ priv fn cql_fault(b: [u8], sql: str) -> Fault fails { Fault } {
 
 /// Runs one statement. `limit` 0 means every row.
 pub fn CqlDb.run(mut d: CqlDb, sql: str, args: Vec<Option<str>>, limit: u64) -> Outcome needs { Line } fails { Fault } {
+    try { d.go(sql, args, limit)? } catch {
+        f => {
+            if !f.text.contains("not yet supported with tablets") { fail f }
+            if !sql.ends_with(" IF EXISTS") {
+                f.hint = "This ScyllaDB cannot check whether the row is there already. To replace it anyway, write the INSERT in the editor."
+                fail f
+            }
+            // Older ScyllaDB cannot make changes conditional on such tables. The row was here a moment ago.
+            d.go("${sql[0..sql.len() - 10]}", args, limit)?
+        }
+    }
+}
+
+priv fn CqlDb.go(mut d: CqlDb, sql: str, args: Vec<Option<str>>, limit: u64) -> Outcome needs { Line } fails { Fault } {
     let got = Outcome { sql: sql.clone() }
     let id: Vec<u8> = []
     let slots: Vec<CqlType> = []

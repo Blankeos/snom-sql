@@ -165,7 +165,7 @@ pub fn look(url: str, name: str) -> u8 needs { Line, std.sys.Stdio } {
             for b in s.inbound { say("  <- ${b}") }
             say(s.ddl)
             // A filter with a value takes the path of prepared statements.
-            if d.engine.traits().sql && !s.fields.is_empty() { grid(d.page(Ask { thing: t.clone(), filters: [Filter { col: s.fields[0].name.clone(), op: .HasNot, text: "no such text" }], limit: 5 }, s)?) }
+            if d.engine.ops().contains(.HasNot) && d.engine.traits().sql && !s.fields.is_empty() { grid(d.page(Ask { thing: t.clone(), filters: [Filter { col: s.fields[0].name.clone(), op: .HasNot, text: "no such text" }], limit: 5 }, s)?) }
         }
         d.close()
         0

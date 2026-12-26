@@ -74,7 +74,11 @@ priv fn Db.hello(mut d: Db) -> str needs { Line } fails { Fault } {
         .Redis => "Redis ${d.redis[0].version}"
         .Mongo => "MongoDB ${d.mongo[0].version}"
         .Click => "ClickHouse ${d.word("SELECT version()")?}"
-        .Cql => "${d.engine.name()} ${d.word("SELECT release_version FROM system.local")?}"
+        .Cql => {
+            let own = if d.engine is .Scylla { try { d.word("SELECT version FROM system.versions")? } catch { Fault { .. } => "" } } else { "" }
+            if cut_at(own, "-") is .Some((v, _)) { return "ScyllaDB ${v}" }
+            "${d.engine.name()} ${d.word("SELECT release_version FROM system.local")?}"
+        }
         .Sqlite => "SQLite ${d.word("SELECT sqlite_version()")?}"
         _ => ""
     }
