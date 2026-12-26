@@ -1,0 +1,254 @@
+/// DynamoDB's values. On the wire each one is wrapped in its type, `{"N": "1.50"}`. In the grid, and typed by a
+/// person, they are JSON with two additions: `<<1, 2>>` is a set and `b"00ff"` is bytes.
+namespace snom
+
+priv fn attr(name: str, text: str) -> str {
+    let out = "{\"${name}\":"
+    push_json_text(mut out, text)
+    out.push("}")
+    out
+}
+
+priv fn hex_attr(hex: str) -> Option<str> {
+    try { .Some(attr("B", std.enc.base64_str(std.enc.hex_decode_vec(hex)?.view_of(), .Standard))) } catch { _ => .None }
+}
+
+/// Shows the wrapped value at `v`. `inside` writes it so that it can be read back.
+pub fn dynamo_show(b: [u8], v: Bit, inside: bool, mut out: str) -> Seen fails { Fault } {
+    let one = skim_fields(b, v)?
+    if one.len() != 1 { fail Fault.odd("a value without a type") }
+    let at = one[0].1
+    match one[0].0 {
+        "S" => { if inside { push_json_text(mut out, skim_text(b, at)) } else { out.push(skim_text(b, at)) }; Seen { ty: "string", kind: TEXT } }
+        "N" => { out.push(skim_text(b, at)); Seen { ty: "number", kind: NUMBER } }
+        "BOOL" => { out.push(skim_text(b, at)); Seen { ty: "boolean", kind: BOOL } }
+        "NULL" => { if inside { out.push("null") }; Seen { ty: "null", kind: NULL } }
+        "B" => { let hex = std.enc.hex_str(base64_bytes(skim_text(b, at)).view_of()); out.push(if inside { "b\"${hex}\"" } else { "0x${hex}" }); Seen { ty: "binary", kind: BYTES } }
+        "L" => {
+            out.push("[")
+            let n: u64 = 0
+            for x in skim_list(b, at)? { if n > 0 { out.push(", ") }; n += 1; let _ = dynamo_show(b, x, true, mut out)? }
+            out.push("]")
+            Seen { ty: "list", kind: JSON }
+        }
+        "M" => {
+            out.push("{")
+            let n: u64 = 0
+            for x in skim_fields(b, at)? { if n > 0 { out.push(", ") }; n += 1; push_json_text(mut out, x.0); out.push(": "); let _ = dynamo_show(b, x.1, true, mut out)? }
+            out.push("}")
+            Seen { ty: "map", kind: JSON }
+        }
+        "SS" | "NS" | "BS" => {
+            let sort = one[0].0.clone()
+            out.push("<<")
+            let n: u64 = 0
+            for x in skim_list(b, at)? {
+                if n > 0 { out.push(", ") }
+                n += 1
+                let text = skim_text(b, x)
+                if sort == "SS" { push_json_text(mut out, text) } else if sort == "NS" { out.push(text) } else { out.push("b\"${std.enc.hex_str(base64_bytes(text).view_of())}\"") }
+            }
+            out.push(">>")
+            Seen { ty: if sort == "SS" { "string set" } else if sort == "NS" { "number set" } else { "binary set" }, kind: JSON }
+        }
+        _ => fail Fault.odd("a value of type ${one[0].0}")
+    }
+}
+
+/// Reads what a person typed as a nested value, and wraps it.
+pub fn dynamo_read(text: str) -> str fails { Fault } {
+    let b: [u8] = text
+    let at: u64 = 0
+    let v = dynamo_value(b, mut at, 0)?
+    dynamo_blank(b, mut at)
+    if at < b.len() { fail Fault { text: "Something is left over after the value", at: at + 1 } }
+    v
+}
+
+priv fn dynamo_blank(b: [u8], mut at: u64) { while at < b.len() && (b[at] == ' ' || b[at] == '\n' || b[at] == '\t' || b[at] == '\r') { at += 1 } }
+
+/// Steps over a comma. True when the closing sign comes instead.
+priv fn dynamo_next(b: [u8], mut at: u64, close: str, first: bool) -> bool fails { Fault } {
+    dynamo_blank(b, mut at)
+    if begins(b[at..], close) { at += close.len(); return true }
+    if !first {
+        if at >= b.len() || b[at] != ',' { fail Fault { text: "A comma is missing here", at: at + 1 } }
+        at += 1
+        dynamo_blank(b, mut at)
+    }
+    false
+}
+
+priv fn dynamo_value(b: [u8], mut at: u64, deep: u64) -> str fails { Fault } {
+    if deep > 32 { fail Fault.of("Nested deeper than DynamoDB allows") }
+    dynamo_blank(b, mut at)
+    if at >= b.len() { fail Fault { text: "A value is missing here", at } }
+    let c = b[at]
+    if c == '"' || c == 'b' && at + 1 < b.len() && b[at + 1] == '"' {
+        let from = if c == '"' { at } else { at + 1 }
+        let end = skim_end(b, from)?
+        at = end
+        let words = skim_text(b, Bit { from, to: end })
+        if c == '"' { return attr("S", words) }
+        return hex_attr(words) ?? fail Fault { text: "Bytes are written in hex, two signs each", at: from + 1 }
+    }
+    if c == '{' {
+        at += 1
+        let parts: Vec<str> = []
+        while !dynamo_next(b, mut at, "}", parts.is_empty())? {
+            if at >= b.len() || b[at] != '"' { fail Fault { text: "A name in quotes is missing here", at: at + 1 } }
+            let end = skim_end(b, at)?
+            let one = ""
+            push_json_text(mut one, skim_text(b, Bit { from: at, to: end }))
+            at = end
+            dynamo_blank(b, mut at)
+            if at >= b.len() || b[at] != ':' { fail Fault { text: "A colon is missing here", at: at + 1 } }
+            at += 1
+            parts.push("${one}:${dynamo_value(b, mut at, deep + 1)?}")
+        }
+        return "{\"M\":{${std.text.join(parts, ",")}}}"
+    }
+    if c == '[' {
+        at += 1
+        let parts: Vec<str> = []
+        while !dynamo_next(b, mut at, "]", parts.is_empty())? { parts.push(dynamo_value(b, mut at, deep + 1)?) }
+        return "{\"L\":[${std.text.join(parts, ",")}]}"
+    }
+    if begins(b[at..], "<<") {
+        at += 2
+        let parts: Vec<str> = []
+        let sort = ""
+        while !dynamo_next(b, mut at, ">>", parts.is_empty())? {
+            let from = at
+            let one = dynamo_value(b, mut at, deep + 1)?
+            let v = skim_fields(one, skim(one)?)?
+            let own = v[0].0.clone()
+            if own != "S" && own != "N" && own != "B" || sort.len() > 0 && own != sort { fail Fault { text: "A set holds only texts, only numbers or only bytes", at: from + 1 } }
+            sort = own
+            parts.push(one[v[0].1.from..v[0].1.to].clone())
+        }
+        if parts.is_empty() { fail Fault { text: "A set cannot be empty", at } }
+        return "{\"${sort}S\":[${std.text.join(parts, ",")}]}"
+    }
+    for w in ["true", "false"] { if begins(b[at..], w) { at += w.len(); return "{\"BOOL\":${w}}" } }
+    if begins(b[at..], "null") { at += 4; return "{\"NULL\":true}" }
+    let end = at
+    while end < b.len() && (b[end] >= '0' && b[end] <= '9' || b[end] == '-' || b[end] == '+' || b[end] == '.' || b[end] == 'e' || b[end] == 'E') { end += 1 }
+    let number = std.text.from_utf8_lossy(b[at..end])
+    if !json_number(number) { fail Fault { text: "This is not a value", at: at + 1 } }
+    at = end
+    attr("N", number)
+}
+
+/// What a person typed into a cell or a filter, wrapped. The column's type decides; without one, its looks do.
+pub fn dynamo_attr(ty: str, kind: u8, text: str) -> str {
+    match ty {
+        "string" => return attr("S", text)
+        // A wrong number goes as it is, so that the server can say what is wrong with it.
+        "number" => return attr("N", text.trim())
+        "binary" => if !text.starts_with("0x") { return attr("B", std.enc.base64_str(text, .Standard)) }
+        _ => {}
+    }
+    if (kind == BYTES || ty == "binary") && text.starts_with("0x") { if hex_attr(text[2..]) is .Some(v) { return v } }
+    if (kind == NUMBER || ty == "" || ty == "null") && json_number(text) { return attr("N", text) }
+    if (kind == BOOL || ty == "" || ty == "null") && (text == "true" || text == "false") { return "{\"BOOL\":${text}}" }
+    let t = text.trim()
+    if t.starts_with("{") || t.starts_with("[") || t.starts_with("<<") { return try { dynamo_read(text)? } catch { Fault { .. } => attr("S", text) } }
+    attr("S", text)
+}
+
+/// A wrapped value as PartiQL writes it, for reading only.
+pub fn dynamo_literal(wrapped: str) -> str {
+    let out = ""
+    try {
+        let v = skim(wrapped)?
+        let one = skim_fields(wrapped, v)?
+        if one.len() == 1 && one[0].0 == "S" { return Engine.Dynamo.literal(skim_text(wrapped, one[0].1)) }
+        let _ = dynamo_show(wrapped, v, true, mut out)?
+    } catch { Fault { .. } => return wrapped.clone() }
+    out
+}
+
+/// The filters as a condition. Texts compare letter for letter: DynamoDB knows no other way.
+pub fn dynamo_condition(a: Ask, fields: Vec<Field>, mut args: Vec<Option<str>>) -> str {
+    let parts: Vec<str> = []
+    for f in a.filters {
+        let name = Engine.Dynamo.ident(f.col)
+        let ty = type_in(fields, f.col)
+        let kind = kind_in(fields, f.col)
+        let math = match f.op { .Is => "=", .Not => "<>", .Less => "<", .LessIs => "<=", .More => ">", .MoreIs => ">=", _ => "" }
+        if math.len() > 0 { args.push(.Some(dynamo_attr(ty, kind, f.text))); parts.push("${name} ${math} ?"); continue }
+        match f.op {
+            .Null => parts.push("(${name} IS MISSING OR ${name} IS NULL)")
+            .NotNull => parts.push("(${name} IS NOT MISSING AND ${name} IS NOT NULL)")
+            .In => {
+                let slots: Vec<str> = []
+                for one in f.text.split(",") { if one.trim().len() > 0 { args.push(.Some(dynamo_attr(ty, kind, one.trim()))); slots.push("?") } }
+                parts.push(if slots.is_empty() { "${name} IS MISSING AND ${name} IS NOT MISSING" } else { "${name} IN [${std.text.join(slots, ", ")}]" })
+            }
+            _ => {
+                args.push(.Some(attr("S", f.text)))
+                parts.push(match f.op { .Starts => "begins_with(${name}, ?)", .HasNot => "NOT contains(${name}, ?)", _ => "contains(${name}, ?)" })
+            }
+        }
+    }
+    if a.where.trim().len() > 0 { parts.push("(${a.where.trim()})") }
+    std.text.join(parts, " AND ")
+}
+
+/// The changes of a draft. Each names its item by the whole key.
+pub fn Draft.dynamo_orders(d: Draft, t: Target, rows: Rows) -> Vec<Order> fails { Fault } {
+    let out: Vec<Order> = []
+    let path = Engine.Dynamo.ident(t.table)
+    if t.keys.is_empty() && !(d.tweaks.is_empty() && d.gone.is_empty()) { fail Fault { text: "The key of ${t.table} is not in view", hint: "Without it, two items cannot be told apart." } }
+    for g in d.gone {
+        let args: Vec<Option<str>> = []
+        let where = dynamo_key(t, rows, g, mut args)
+        // Removing what is gone already passes in silence; there is no way to ask for more.
+        out.push(Order { sql: "DELETE FROM ${path} WHERE ${where}", args, single: true })
+    }
+    let done: Vec<u64> = []
+    for tweak in d.tweaks {
+        let row = tweak.row
+        if done.contains(row) || d.gone.contains(row) { continue }
+        done.push(row)
+        let args: Vec<Option<str>> = []
+        let sets = ""
+        let away = ""
+        for other in d.tweaks {
+            if other.row != row { continue }
+            let c = t.cols[other.col].clone()
+            if t.keys.contains(other.col) { fail Fault { text: "${c.name} is part of the key, and a key stays for life", hint: "Add a new item and remove this one instead." } }
+            match other.value {
+                .Null => { sets.push(" SET ${Engine.Dynamo.ident(c.name)} = ?"); args.push(.Some("{\"NULL\":true}")) }
+                .Default => away.push(" REMOVE ${Engine.Dynamo.ident(c.name)}")
+                .Text { text } => { sets.push(" SET ${Engine.Dynamo.ident(c.name)} = ?"); args.push(.Some(dynamo_attr(c.type_name, if c.type_name == "mixed" { rows.kind(row, other.col) } else { c.kind }, text))) }
+            }
+        }
+        let where = dynamo_key(t, rows, row, mut args)
+        out.push(Order { sql: "UPDATE ${path}${sets}${away} WHERE ${where}", args, single: true })
+    }
+    for row in d.fresh {
+        let args: Vec<Option<str>> = []
+        let parts: Vec<str> = []
+        for i in 0..row.len() {
+            let name = Engine.Dynamo.literal(t.cols[i].name)
+            match row[i] {
+                .Default => {}
+                .Null => { parts.push("${name}: ?"); args.push(.Some("{\"NULL\":true}")) }
+                .Text { text } => { parts.push("${name}: ?"); args.push(.Some(dynamo_attr(t.cols[i].type_name, t.cols[i].kind, text))) }
+            }
+        }
+        out.push(Order { sql: "INSERT INTO ${path} VALUE {${std.text.join(parts, ", ")}}", args })
+    }
+    out
+}
+
+priv fn dynamo_key(t: Target, rows: Rows, row: u64, mut args: Vec<Option<str>>) -> str {
+    let parts: Vec<str> = []
+    for k in t.keys {
+        parts.push("${Engine.Dynamo.ident(t.cols[k].name)} = ?")
+        args.push(.Some(dynamo_attr(t.cols[k].type_name, t.cols[k].kind, rows.cell(row, k))))
+    }
+    std.text.join(parts, " AND ")
+}

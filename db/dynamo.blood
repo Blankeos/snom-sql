@@ -1,0 +1,347 @@
+/// DynamoDB, over its JSON protocol. SQL goes as PartiQL; `Operation {…}` calls anything else by its own name.
+///
+/// Reading is billed by what is looked at, not by what comes back, so nothing here reads a whole table unasked.
+namespace snom
+
+pub struct DynamoDb {
+    priv web: Web
+    priv signer: Signer
+}
+
+/// Sorting happens here, so a table must fit.
+priv const DYNAMO_SORT: u64 = 10000
+/// Counting reads everything. Above this many bytes, the server's own estimate has to do.
+priv const DYNAMO_COUNT: u64 = 8_000_000
+
+pub fn DynamoDb.open(p: Profile, password: str) -> DynamoDb needs { Line } fails { Fault } {
+    let place = if p.database.len() > 0 { p.database.clone() } else { "us-east-1" }
+    let host = if p.host.len() > 0 { p.host.clone() } else if place.starts_with("cn-") { "dynamodb.${place}.amazonaws.com.cn" } else { "dynamodb.${place}.amazonaws.com" }
+    // Temporary keys have a third part. It goes behind the secret, after a space.
+    let (secret, token) = if cut_at(password.trim(), " ") is .Some((a, b)) { (a, b.trim().clone()) } else { (password.trim().clone(), "") }
+    let web = Web.open(host, if p.port == 0 { 443 } else { p.port }, p.secure)?
+    let d = DynamoDb { web, signer: Signer { key: p.user.clone(), secret, token, place, service: "dynamodb" } }
+    errdefer d.close()
+    let _ = d.ask("ListTables", "{\"Limit\":1}", "")?
+    d
+}
+
+pub fn DynamoDb.close(move d: DynamoDb) needs { Line } { d.web.close() }
+
+/// One call. Being asked to slow down is answered by slowing down, a few times.
+priv fn DynamoDb.ask(mut d: DynamoDb, what: str, body: str, sql: str) -> std.bytes.Bytes needs { Line } fails { Fault } {
+    let wait: i64 = 50
+    while true {
+        let when = date_text(std.sys.Clock.wall().ns / 1_000_000)
+        let stamp = "${when[0..19]}Z".replace("-", "").replace(":", "")
+        let fields = d.signer.sign(d.web.host_field(), stamp, [("Content-Type", "application/x-amz-json-1.0"), ("X-Amz-Target", "DynamoDB_20120810.${what}")], body)
+        let (status, raw) = try { let h = d.web.ask("POST", "/", fields, body)?; (h.status, d.web.all()?) } catch { f => { if f.text == "Stopped" { fail Fault { text: "Stopped" } }; fail f } }
+        if status == 200 { return raw }
+        let f = dynamo_fault(std.text.from_utf8_lossy(raw.view_of()), status, sql)
+        let busy = f.code == "ProvisionedThroughputExceededException" || f.code == "ThrottlingException" || status >= 500
+        if !busy || wait > 1000 { fail f }
+        std.sys.Clock.sleep(std.time.millis(wait))
+        wait = wait * 2
+    }
+    fail Fault.odd("no answer")
+}
+
+/// `{"__type": "com.amazonaws.dynamodb.v20120810#DuplicateItem", "Message": "…"}`
+pub fn dynamo_fault(body: str, status: u64, sql: str) -> Fault {
+    let f = web_fault(status, body, "")
+    try {
+        let all = skim(body)?
+        let ty = skim_word(body, all, "__type")?
+        f.code = if cut_last(ty, "#") is .Some((_, own)) { own } else { ty }
+        for name in ["message", "Message"] { let m = skim_word(body, all, name)?; if m.len() > 0 { f.text = m } }
+        // Why a transaction failed is in a list, with a line for each of its statements.
+        if skim_field(body, all, "CancellationReasons")? is .Some(list) {
+            for r in skim_list(body, list)? { let code = skim_word(body, r, "Code")?; if code.len() > 0 && code != "None" { f.code = code; let m = skim_word(body, r, "Message")?; if m.len() > 0 { f.text = m }; break } }
+        }
+    } catch { Fault { .. } => () }
+    // `Unexpected path component at 1:8:5`: line, letter, length.
+    if sql.len() > 0 { if cut_last(f.text, " at ") is .Some((_, place)) { let at = place.split(":"); if at.len() == 3 { if whole(at[0]) is .Some(line) { f.at = place_in(sql, line, whole(at[1]) ?? 1) } } } }
+    match f.code {
+        "UnrecognizedClientException" | "InvalidSignatureException" | "IncompleteSignatureException" | "InvalidClientTokenId" | "MissingAuthenticationToken" => { f.gone = true; f.hint = "The user is an access key, the password its secret. A session token goes behind the secret, after a space." }
+        "ExpiredTokenException" => { f.gone = true; f.hint = "These temporary keys have run out." }
+        "AccessDeniedException" => f.gone = false
+        _ => {}
+    }
+    f
+}
+
+/// `DescribeTable {"TableName": "x"}` as its two halves.
+pub fn dynamo_call(sql: str) -> Option<(str, str)> {
+    let t = sql.trim().clone()
+    let i: u64 = 0
+    while i < t.len() && (t.byte(i) >= 'a' && t.byte(i) <= 'z' || t.byte(i) >= 'A' && t.byte(i) <= 'Z') { i += 1 }
+    if i < 4 || !(t.byte(0) >= 'A' && t.byte(0) <= 'Z') || !(t.byte(1) >= 'a') { return .None }
+    let rest = t[i..].trim().clone()
+    if rest.len() > 0 && !rest.starts_with("{") || rest.len() == 0 && i < 10 { return .None }
+    .Some((t[0..i].clone(), if rest.len() > 0 { rest } else { "{}" }))
+}
+
+pub fn dynamo_body(sql: str, args: Vec<Option<str>>, take: u64, next: str) -> str {
+    let s = "{\"Statement\":"
+    push_json_text(mut s, sql)
+    if !args.is_empty() {
+        s.push(",\"Parameters\":[")
+        for i in 0..args.len() { if i > 0 { s.push(",") }; s.push(args[i] ?? "{\"NULL\":true}") }
+        s.push("]")
+    }
+    if take > 0 { s.push(",\"Limit\":${take}") }
+    if next.len() > 0 { s.push(",\"NextToken\":"); push_json_text(mut s, next) }
+    s.push("}")
+    s
+}
+
+pub fn DynamoDb.run(mut d: DynamoDb, sql: str, args: Vec<Option<str>>, limit: u64) -> Outcome needs { Line } fails { Fault } {
+    let got = Outcome { sql: sql.clone() }
+    let first = first_word(sql)
+    if first.len() == 0 { return got }
+    if dynamo_call(sql) is .Some((what, body)) {
+        let raw = d.ask(what, body, "")?
+        got.rows = dynamo_answer(raw.view_of())?
+        if got.rows.cols.is_empty() { got.note = "Done" }
+        return got
+    }
+    // What is read is paid for, so without a filter no more is asked for than is shown.
+    let bare = first == "select" && !std.text.ascii_lower_str(sql).contains("where")
+    let pages: Vec<std.bytes.Bytes> = []
+    let held: u64 = 0
+    let next = ""
+    while true {
+        let raw = d.ask("ExecuteStatement", dynamo_body(sql, args, if bare && limit > 0 { std.num.min<u64>(limit + 1 - held, 1000) } else { 0 }, next), sql)?
+        let b: [u8] = raw.view_of()
+        let all = skim(b)?
+        next = skim_word(b, all, "NextToken")?
+        if skim_field(b, all, "Items")? is .Some(list) { let n = skim_list(b, list)?.len(); held += n; if n > 0 { pages.push(move raw) } }
+        if next.len() == 0 || limit > 0 && held > limit { break }
+    }
+    if first == "select" { got.rows = dynamo_rows(pages, limit)?; got.rows.more = got.rows.more || next.len() > 0 && limit > 0 && held > limit } else {
+        got.note = "Done"
+        got.changed = .Some(1)
+        if held > 0 { got.rows = dynamo_rows(pages, limit)? }
+    }
+    got
+}
+
+/// Items as rows, with a column for every name that turns up, in the order of the alphabet.
+pub fn dynamo_rows(pages: Vec<std.bytes.Bytes>, limit: u64) -> Rows fails { Fault } {
+    let cols: Vec<Column> = []
+    let where = Map.new<str, u64>()
+    let take = if limit > 0 { limit } else { 0xFFFFFFFFFFFF }
+    let n: u64 = 0
+    for raw in pages {
+        let b: [u8] = raw.view_of()
+        let .Some(list) = skim_field(b, skim(b)?, "Items")? else { continue }
+        for item in skim_list(b, list)? {
+            if n >= take { break }
+            n += 1
+            for f in skim_fields(b, item)? {
+                let seen = dynamo_seen(b, f.1)?
+                if where.get_view(f.0) is .Some(i) {
+                    let c = i.clone()
+                    if seen.kind == NULL || cols[c].type_name == seen.ty { continue }
+                    if cols[c].type_name == "null" { cols[c].type_name = seen.ty.clone(); cols[c].kind = seen.kind; continue }
+                    if cols[c].kind != seen.kind { cols[c].kind = TEXT }
+                    cols[c].type_name = "mixed"
+                } else {
+                    let _ = where.insert(f.0.clone(), cols.len())
+                    cols.push(Column { name: f.0.clone(), type_name: seen.ty.clone(), kind: if seen.kind == NULL { TEXT } else { seen.kind } })
+                }
+            }
+        }
+    }
+    cols.sort_by { a, b => std.Ord.cmp(a.name, b.name) }
+    let at = Map.new<str, u64>()
+    for i in 0..cols.len() { let _ = at.insert(cols[i].name.clone(), i) }
+    let width = cols.len()
+    let rows = Rows.new(move cols)
+    let left = take
+    for raw in pages {
+        let b: [u8] = raw.view_of()
+        let .Some(list) = skim_field(b, skim(b)?, "Items")? else { continue }
+        for item in skim_list(b, list)? {
+            if left == 0 { rows.more = true; break }
+            left -= 1
+            let found: Vec<Option<Bit>> = std.Vec.filled<Option<Bit>>(width, .None)
+            for f in skim_fields(b, item)? { if at.get_view(f.0) is .Some(i) { found[i.clone()] = .Some(f.1) } }
+            for v in found {
+                let .Some(bit) = v else { rows.put_null(); continue }
+                let s = ""
+                let seen = dynamo_show(b, bit, false, mut s)?
+                if seen.kind == NULL { rows.put_null() } else { rows.put_str(seen.kind, s) }
+            }
+        }
+    }
+    rows
+}
+
+/// Only the type, without building the text.
+priv fn dynamo_seen(b: [u8], v: Bit) -> Seen fails { Fault } {
+    let i = v.from + 1
+    while i < v.to && b[i] != '"' { i += 1 }
+    let name = skim_text(b, Bit { from: i, to: skim_end(b, i)? })
+    match name {
+        "S" => Seen { ty: "string", kind: TEXT }, "N" => Seen { ty: "number", kind: NUMBER }, "BOOL" => Seen { ty: "boolean", kind: BOOL }, "NULL" => Seen { ty: "null", kind: NULL }
+        "B" => Seen { ty: "binary", kind: BYTES }, "L" => Seen { ty: "list", kind: JSON }, "M" => Seen { ty: "map", kind: JSON }
+        "SS" => Seen { ty: "string set", kind: JSON }, "NS" => Seen { ty: "number set", kind: JSON }, "BS" => Seen { ty: "binary set", kind: JSON }
+        _ => fail Fault.odd("a value of type ${name}")
+    }
+}
+
+/// An operation's own answer: its items when it has some, or else one row with what it says.
+priv fn dynamo_answer(b: [u8]) -> Rows fails { Fault } {
+    let all = skim(b)?
+    let fields = skim_fields(b, all)?
+    for f in fields {
+        if f.0 == "Items" { let one = std.bytes.Bytes.new(); one.push_bytes(b); return dynamo_rows([one], 0)? }
+        if f.0 == "Item" { let one = std.bytes.Bytes.new(); one.push_str("{\"Items\":["); one.push_bytes(b[f.1.from..f.1.to]); one.push_str("]}"); return dynamo_rows([one], 0)? }
+        if f.0 == "TableNames" {
+            let rows = Rows.new([Column { name: "table", type_name: "string" }])
+            for x in skim_list(b, f.1)? { skim_put(b, x, TEXT, mut rows) }
+            return rows
+        }
+    }
+    let cols: Vec<Column> = []
+    let cells: Vec<Bit> = []
+    let inner = if fields.len() == 1 && b[fields[0].1.from] == '{' { skim_fields(b, fields[0].1)? } else { fields }
+    for f in inner { cols.push(Column { name: f.0.clone(), kind: if b[f.1.from] == '{' || b[f.1.from] == '[' { JSON } else { TEXT } }); cells.push(f.1) }
+    if cols.is_empty() { return Rows {} }
+    let rows = Rows.new(move cols)
+    for c in cells { skim_put(b, c, TEXT, mut rows) }
+    rows
+}
+
+/// DynamoDB skips nothing and sorts nothing across a table, so a page is cut out here.
+pub fn DynamoDb.page(mut d: DynamoDb, a: Ask, shape: Shape) -> Outcome needs { Line } fails { Fault } {
+    let args: Vec<Option<str>> = []
+    let sql = "SELECT * FROM ${Engine.Dynamo.ident(a.thing.name)}"
+    let where = dynamo_condition(a, shape.fields, mut args)
+    if where.len() > 0 { sql = "${sql} WHERE ${where}" }
+    let got = d.run(sql, args, if a.sorts.is_empty() { a.offset + a.limit } else { DYNAMO_SORT })?
+    if a.sorts.is_empty() {
+        got.rows.drop_first(a.offset)
+        // The key first, then the rest.
+        got.rows = dynamo_lead(got.rows, shape.keys())
+        return got
+    }
+    if got.rows.more { fail Fault { text: "This table is too long to sort", hint: "DynamoDB sorts only within one partition. Sorting here stops at ${DYNAMO_SORT} items; add a filter first." } }
+    got.rows = dynamo_lead(page_of(got.rows, Ask { thing: a.thing.clone(), sorts: a.sorts.clone(), offset: a.offset, limit: a.limit }), shape.keys())
+    got
+}
+
+/// The same rows with some columns in front.
+pub fn dynamo_lead(r: Rows, first: Vec<str>) -> Rows {
+    let way: Vec<u64> = []
+    for name in first { if r.column(name) is .Some(c) { way.push(c) } }
+    for c in 0..r.width() { if !way.contains(c) { way.push(c) } }
+    let cols: Vec<Column> = []
+    for c in way { cols.push(r.cols[c].clone()) }
+    let out = Rows.new(move cols)
+    for i in 0..r.count() { for c in way { out.put(r.kind(i, c), r.bytes(i, c)) } }
+    out.more = r.more
+    out
+}
+
+/// The table's size in bytes and items, as the server last wrote them down.
+priv fn DynamoDb.size(mut d: DynamoDb, name: str) -> (u64, u64) needs { Line } fails { Fault } {
+    let raw = d.describe(name)?
+    let b: [u8] = raw.view_of()
+    let .Some(t) = skim_field(b, skim(b)?, "Table")? else { return (0, 0) }
+    (whole(skim_word(b, t, "TableSizeBytes")?) ?? 0, whole(skim_word(b, t, "ItemCount")?) ?? 0)
+}
+
+priv fn DynamoDb.describe(mut d: DynamoDb, name: str) -> std.bytes.Bytes needs { Line } fails { Fault } {
+    let q = ""
+    push_json_text(mut q, name)
+    d.ask("DescribeTable", "{\"TableName\":${q}}", "")?
+}
+
+pub fn DynamoDb.count(mut d: DynamoDb, a: Ask, shape: Shape) -> u64 needs { Line } fails { Fault } {
+    let (bytes, items) = d.size(a.thing.name)?
+    let args: Vec<Option<str>> = []
+    let where = dynamo_condition(a, shape.fields, mut args)
+    if bytes > DYNAMO_COUNT {
+        if where.len() == 0 { return items }
+        fail Fault { text: "Counting would read the whole table", hint: "Amazon charges for every byte of it, so it is left out here." }
+    }
+    let keys = shape.keys()
+    if keys.is_empty() { fail Fault.of("This table has no key") }
+    let sql = "SELECT ${Engine.Dynamo.ident(keys[0])} FROM ${Engine.Dynamo.ident(a.thing.name)}"
+    if where.len() > 0 { sql = "${sql} WHERE ${where}" }
+    d.run(sql, args, 0)?.rows.count()
+}
+
+/// Runs orders as one. DynamoDB takes a hundred at a time, and never half of them.
+pub fn DynamoDb.apply(mut d: DynamoDb, orders: Vec<Order>) -> u64 needs { Line } fails { Fault } {
+    if orders.is_empty() { return 0 }
+    if orders.len() > 100 { fail Fault { text: "That is ${orders.len()} changes at once", hint: "DynamoDB takes 100 at a time. Apply some of them first." } }
+    let s = "{\"TransactStatements\":["
+    for i in 0..orders.len() { if i > 0 { s.push(",") }; s.push(dynamo_body(orders[i].sql, orders[i].args, 0, "")) }
+    s.push("]}")
+    let _ = try { d.ask("ExecuteTransaction", s, "")? } catch { f => {
+        if f.code == "ConditionalCheckFailed" { fail Fault { text: "A row changed or disappeared since it was loaded", hint: "It was not saved. Reload the table and try again.", code: f.code } }
+        fail f
+    } }
+    orders.len()
+}
+
+pub fn DynamoDb.things(mut d: DynamoDb) -> Vec<Thing> needs { Line } fails { Fault } {
+    let out: Vec<Thing> = []
+    let from = ""
+    while true {
+        let body = if from.len() == 0 { "{}" } else { let q = ""; push_json_text(mut q, from); "{\"ExclusiveStartTableName\":${q}}" }
+        let raw = d.ask("ListTables", body, "")?
+        let b: [u8] = raw.view_of()
+        let all = skim(b)?
+        if skim_field(b, all, "TableNames")? is .Some(list) { for x in skim_list(b, list)? { out.push(Thing { name: skim_text(b, x) }) } }
+        from = skim_word(b, all, "LastEvaluatedTableName")?
+        if from.len() == 0 { break }
+    }
+    out
+}
+
+pub fn DynamoDb.shape(mut d: DynamoDb, t: Thing) -> Shape needs { Line } fails { Fault } {
+    let s = Shape { thing: t.clone() }
+    let raw = d.describe(t.name)?
+    let b: [u8] = raw.view_of()
+    let .Some(table) = skim_field(b, skim(b)?, "Table")? else { fail Fault.odd("a table without a description") }
+    let types: Vec<(str, str)> = []
+    if skim_field(b, table, "AttributeDefinitions")? is .Some(list) { for x in skim_list(b, list)? { types.push((skim_word(b, x, "AttributeName")?, match skim_word(b, x, "AttributeType")? { "N" => "number", "B" => "binary", _ => "string" })) } }
+    let keys = dynamo_keys(b, table)?
+    for i in 0..keys.len() {
+        let ty = "string"
+        for x in types { if x.0 == keys[i] { ty = x.1.clone() } }
+        s.fields.push(Field { name: keys[i].clone(), type_name: ty.clone(), kind: if ty == "number" { NUMBER } else if ty == "binary" { BYTES } else { TEXT }, nullable: false, key: i + 1, note: if i == 0 { "partition key" } else { "sort key" } })
+    }
+    s.indexes.push(Index { name: "key", cols: keys, unique: true, primary: true, how: "partition, sort" })
+    let made: Vec<str> = []
+    for part in ["TableName", "KeySchema", "AttributeDefinitions"] { if skim_field(b, table, part)? is .Some(v) { made.push("\"${part}\": ${std.text.from_utf8_lossy(b[v.from..v.to])}") } }
+    for part in ["GlobalSecondaryIndexes", "LocalSecondaryIndexes"] {
+        let .Some(list) = skim_field(b, table, part)? else { continue }
+        let each: Vec<str> = []
+        for x in skim_list(b, list)? {
+            s.indexes.push(Index { name: skim_word(b, x, "IndexName")?, cols: dynamo_keys(b, x)?, how: if part.starts_with("G") { "global" } else { "local" } })
+            let bits: Vec<str> = []
+            for name in ["IndexName", "KeySchema", "Projection"] { if skim_field(b, x, name)? is .Some(v) { bits.push("\"${name}\": ${std.text.from_utf8_lossy(b[v.from..v.to])}") } }
+            each.push("{${std.text.join(bits, ", ")}}")
+        }
+        if !each.is_empty() { made.push("\"${part}\": [${std.text.join(each, ", ")}]") }
+    }
+    made.push("\"BillingMode\": \"PAY_PER_REQUEST\"")
+    s.ddl = "CreateTable {\n  ${std.text.join(made, ",\n  ")}\n}"
+    // Only keys are declared. The first items say what else there is.
+    let some = d.run("SELECT * FROM ${Engine.Dynamo.ident(t.name)}", [], 50)?
+    for c in some.rows.cols { if s.field(c.name) is .None { s.fields.push(Field { name: c.name.clone(), type_name: if c.type_name == "null" { "" } else { c.type_name.clone() }, kind: c.kind }) } }
+    s
+}
+
+/// The names in a `KeySchema`, partition first.
+priv fn dynamo_keys(b: [u8], v: Bit) -> Vec<str> fails { Fault } {
+    let out: Vec<str> = []
+    if skim_field(b, v, "KeySchema")? is .Some(list) {
+        for kind in ["HASH", "RANGE"] { for x in skim_list(b, list)? { if skim_word(b, x, "KeyType")? == kind { out.push(skim_word(b, x, "AttributeName")?) } } }
+    }
+    out
+}

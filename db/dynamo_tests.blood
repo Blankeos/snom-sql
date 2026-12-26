@@ -1,0 +1,35 @@
+namespace snom
+
+test "operations and PartiQL are told apart" {
+    assert dynamo_call("Scan {\"TableName\": \"t\"}") == .Some(("Scan", "{\"TableName\": \"t\"}"))
+    assert dynamo_call(" ListTables ") == .Some(("ListTables", "{}"))
+    assert dynamo_call("SELECT * FROM t") is .None
+    assert dynamo_call("Select * from t") is .None
+    assert danger_of("DeleteTable {\"TableName\": \"t\"}", .Dynamo) is .Destroys
+    assert danger_of("DescribeTable {\"TableName\": \"t\"}", .Dynamo) is .None
+}
+
+test "refusals keep Amazon's own words" {
+    let f = dynamo_fault("{\"__type\":\"com.amazonaws.dynamodb.v20120810#TransactionCanceledException\",\"CancellationReasons\":[{\"Code\":\"None\"},{\"Code\":\"DuplicateItem\",\"Message\":\"taken\"}],\"Message\":\"cancelled\"}", 400, "")
+    assert f.code == "DuplicateItem"
+    assert f.text == "taken"
+    let g = dynamo_fault("{\"__type\":\"com.amazon.coral.service#UnrecognizedClientException\",\"message\":\"The security token included in the request is invalid.\"}", 400, "")
+    assert g.gone
+    assert g.hint.len() > 0
+}
+
+test "items of any shape share one table" {
+    let one = std.bytes.Bytes.new()
+    one.push_str("{\"Items\":[{\"b\":{\"N\":\"1\"},\"a\":{\"S\":\"x\"}},{\"b\":{\"S\":\"y\"},\"c\":{\"NULL\":true}},{\"a\":{\"S\":\"z\"}}]}")
+    let r = dynamo_rows([one], 2)?
+    assert r.count() == 2
+    assert r.more
+    assert r.cols[1].type_name == "mixed"
+    assert r.cell(0, 0) == "x"
+    assert r.is_null(1, 2)
+    assert dynamo_lead(r, ["b"]).cell(0, 0) == "1"
+}
+
+test "a statement and what goes in its slots" {
+    assert dynamo_body("SELECT ?", [.Some("{\"S\":\"a\"}"), .None], 5, "t") == "{\"Statement\":\"SELECT ?\",\"Parameters\":[{\"S\":\"a\"},{\"NULL\":true}],\"Limit\":5,\"NextToken\":\"t\"}"
+}

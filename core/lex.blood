@@ -280,9 +280,13 @@ pub fn danger_of(sql: str, engine: Engine) -> Danger {
     }
     if words.is_empty() { return .None }
     let first = words[0].clone()
+    if engine is .Dynamo && (first.starts_with("describe") || first.starts_with("list")) { return .None }
     let bounded = outer.contains("where") || outer.contains("limit")
     match first {
         "drop" | "truncate" | "flushall" | "flushdb" => .Destroys
+        // DynamoDB's own operations.
+        "deletetable" | "deletebackup" => .Destroys
+        "scan" | "query" | "getitem" | "batchgetitem" | "transactgetitems" => .None
         "delete" | "update" | "remove" => if bounded { .Writes } else { .Destroys }
         "alter" => if words.contains("drop") { .Destroys } else { .Writes }
         "select" | "values" | "table" => if words.contains("into") && !(engine is .MySql) || changes(words) { .Writes } else { .None }

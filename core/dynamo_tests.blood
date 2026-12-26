@@ -1,0 +1,47 @@
+namespace snom
+
+priv fn round(text: str) -> str fails { Fault } {
+    let w = dynamo_read(text)?
+    let out = ""
+    let _ = dynamo_show(w, skim(w)?, true, mut out)?
+    out
+}
+
+test "values are wrapped and come back the same" {
+    assert dynamo_read("{\"a\": [1.50, null, true, \"x\"], \"s\": <<1, 2>>}")? == "{\"M\":{\"a\":{\"L\":[{\"N\":\"1.50\"},{\"NULL\":true},{\"BOOL\":true},{\"S\":\"x\"}]},\"s\":{\"NS\":[\"1\",\"2\"]}}}"
+    for t in ["{\"a\": [1.50, null, true, \"x\\\"\"]}", "<<\"b\", \"a\">>", "<<b\"00ff\">>", "[]", "{}", "b\"00ff\"", "[[1], {\"b\": <<1>>}]", "-1.5e10"] { assert round(t)? == t }
+}
+
+test "what is not a value is refused" {
+    for bad in ["", "[1", "{a: 1}", "<<>>", "<<1, \"a\">>", "b\"0\"", "nope", "1 2", "[1 2]", "{\"a\" 1}"] {
+        let refused = try { let _ = dynamo_read(bad)?; false } catch { Fault { .. } => true }
+        assert refused
+    }
+}
+
+test "the column's type decides what a text is" {
+    assert dynamo_attr("string", TEXT, "5") == "{\"S\":\"5\"}"
+    assert dynamo_attr("number", NUMBER, "9007199254740993") == "{\"N\":\"9007199254740993\"}"
+    assert dynamo_attr("", TEXT, "5") == "{\"N\":\"5\"}"
+    assert dynamo_attr("", TEXT, "true") == "{\"BOOL\":true}"
+    assert dynamo_attr("binary", BYTES, "0x00ff") == "{\"B\":\"AP8=\"}"
+    assert dynamo_attr("list", JSON, "[1") == "{\"S\":\"[1\"}"
+}
+
+test "previews read as PartiQL" {
+    let o = Order { sql: "UPDATE \"t\" SET \"a\" = ? WHERE \"id\" = ?", args: [.Some("{\"L\":[{\"N\":\"1\"}]}"), .Some("{\"S\":\"it's\"}")] }
+    assert o.preview(.Dynamo) == "UPDATE \"t\" SET \"a\" = [1] WHERE \"id\" = 'it''s'"
+}
+
+test "a key cannot be changed" {
+    let t = Target { engine: .Dynamo, schema: "", table: "t", cols: [Column { name: "id", type_name: "string" }, Column { name: "n", type_name: "number", kind: NUMBER }], keys: [0] }
+    let rows = Rows.new([Column { name: "id" }, Column { name: "n", kind: NUMBER }])
+    rows.put_str(TEXT, "a")
+    rows.put_str(NUMBER, "1")
+    let d = Draft {}
+    d.set(rows, 0, 1, .Default)
+    assert d.orders(t, rows)?[0].sql == "UPDATE \"t\" REMOVE \"n\" WHERE \"id\" = ?"
+    d.set(rows, 0, 0, .Text { text: "b" })
+    let refused = try { let _ = d.orders(t, rows)?; false } catch { Fault { .. } => true }
+    assert refused
+}

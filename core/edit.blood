@@ -148,6 +148,7 @@ priv fn watch(mut o: Order, t: Target, rows: Rows, row: u64) {
 pub fn Draft.orders(d: Draft, t: Target, rows: Rows) -> Vec<Order> fails { Fault } {
     if t.engine is .Redis { return d.redis_orders(t, rows)? }
     if t.engine is .Mongo { return d.mongo_orders(t, rows)? }
+    if t.engine is .Dynamo { return d.dynamo_orders(t, rows)? }
     if t.engine is .Surreal { return d.surreal_orders(t, rows)? }
     let out: Vec<Order> = []
     let path = t.engine.path(t.schema, t.table)
@@ -222,7 +223,7 @@ pub fn Order.preview(o: Order, e: Engine) -> str {
         let is_slot = p.part is .Slot || p.part is .Mark && piece == "?"
         if !is_slot { out.push(piece); continue }
         if n < o.args.len() {
-            match o.args[n] { .Some(v) => out.push(e.literal(v)), .None => out.push("NULL") }
+            match o.args[n] { .Some(v) => out.push(if e is .Dynamo { dynamo_literal(v) } else { e.literal(v) }), .None => out.push("NULL") }
             n += 1
         }
     }

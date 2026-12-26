@@ -277,3 +277,65 @@ priv fn probe_surreal(mut d: Db) needs { Line, std.sys.Stdio } fails { Fault } {
     let _ = d.run("REMOVE TABLE snom_probe", none, 0)?
     say("  ok cleaned up; ${std.text.join(d.databases()?, ", ")}")
 }
+
+priv fn probe_dynamo(mut d: Db) needs { Line, std.sys.Stdio } fails { Fault } {
+    let none: Vec<Option<str>> = []
+    try { let _ = d.run("DeleteTable {\"TableName\": \"snom_probe\"}", none, 0)? } catch { f => if f.gone { fail f } }
+    let _ = d.run("CreateTable {\"TableName\": \"snom_probe\", \"KeySchema\": [{\"AttributeName\": \"who\", \"KeyType\": \"HASH\"}, {\"AttributeName\": \"n\", \"KeyType\": \"RANGE\"}], \"AttributeDefinitions\": [{\"AttributeName\": \"who\", \"AttributeType\": \"S\"}, {\"AttributeName\": \"n\", \"AttributeType\": \"N\"}, {\"AttributeName\": \"name\", \"AttributeType\": \"S\"}], \"GlobalSecondaryIndexes\": [{\"IndexName\": \"by_name\", \"KeySchema\": [{\"AttributeName\": \"name\", \"KeyType\": \"HASH\"}], \"Projection\": {\"ProjectionType\": \"ALL\"}}], \"BillingMode\": \"PAY_PER_REQUEST\"}", none, 0)?
+    say("  ok made a table")
+    let _ = d.run("INSERT INTO \"snom_probe\" VALUE {'who': 'a', 'n': 9007199254740993, 'name': 'it''s \"né\" 雪 $$1', 'price': 12345678.0123456789, 'tags': ['a', {'b': 1}], 'set': <<'x', 'y'>>, 'ok': true}", none, 0)?
+    let _ = d.run("INSERT INTO \"snom_probe\" VALUE {'who': 'a', 'n': 2, 'name': 'two', 'gone': NULL}", none, 0)?
+    let _ = d.run("INSERT INTO \"snom_probe\" VALUE {'who': 'b', 'n': 3, 'name': 'three', 'price': 'free'}", none, 0)?
+    let seen: Option<Thing> = .None
+    for x in d.things()? { if x.name == "snom_probe" { seen = .Some(x.clone()) } }
+    let .Some(thing) = seen else { fail Fault.of("the new table is not in the list") }
+    let shape = d.shape(thing)?
+    let kinds: Vec<str> = []
+    for f in shape.fields { kinds.push("${f.name} ${f.type_name}${if f.key > 0 { " key" } else { "" }}") }
+    say("  ok shape: ${std.text.join(kinds, ", ")}; ${shape.indexes.len()} indexes\n${shape.ddl}")
+    let page = d.page(Ask { thing: thing.clone(), sorts: [By { col: "n", down: true }], limit: 2 }, shape)?
+    grid(page)
+    expect(page.rows.count() == 2 && page.rows.more && page.rows.cell(0, 1) == "9007199254740993", "a page of two, sorted here")?
+    let first = d.page(Ask { thing: thing.clone(), limit: 2 }, shape)?
+    let next = d.page(Ask { thing: thing.clone(), limit: 2, offset: 2 }, shape)?
+    expect(first.rows.count() == 2 && first.rows.more && next.rows.count() == 1 && !next.rows.more, "pages without an order")?
+    let tries: Vec<(Filter, u64)> = [
+        (Filter { col: "name", op: .Has, text: "né\" 雪 $$" }, 1), (Filter { col: "name", op: .Has, text: "'" }, 1), (Filter { col: "name", op: .Starts, text: "t" }, 2), (Filter { col: "name", op: .HasNot, text: "t" }, 0)
+        (Filter { col: "n", op: .More, text: "2" }, 2), (Filter { col: "n", op: .In, text: "2, 3" }, 2), (Filter { col: "n", op: .Is, text: "9007199254740993" }, 1), (Filter { col: "ok", op: .Is, text: "true" }, 1)
+        (Filter { col: "ok", op: .Null }, 2), (Filter { col: "gone", op: .Null }, 3), (Filter { col: "ok", op: .NotNull }, 1), (Filter { col: "set", op: .Is, text: "<<\"y\", \"x\">>" }, 1), (Filter { col: "tags", op: .Is, text: "[\"a\", {\"b\": 1}]" }, 1), (Filter { col: "who", op: .Not, text: "a" }, 1)
+    ]
+    for one in tries {
+        let ask = Ask { thing: thing.clone(), filters: [Filter { col: one.0.col.clone(), op: one.0.op, text: one.0.text.clone() }] }
+        let n = d.page(ask, shape)?.rows.count()
+        let m = d.count(ask, shape)?
+        expect(n == one.1 && m == n, "${one.0.col} ${one.0.op.word()} ${one.0.text}: ${n}")?
+    }
+    let all = d.page(Ask { thing: thing.clone(), sorts: [By { col: "n" }] }, shape)?
+    let target = target_of(.Dynamo, thing, all)
+    target.keys = [0, 1]
+    let change = Draft {}
+    change.set(all.rows, 0, at_col(all, "name"), .Text { text: "it's" })
+    change.set(all.rows, 0, at_col(all, "set"), .Text { text: "<<b\"00ff\">>" })
+    change.set(all.rows, 0, at_col(all, "gone"), .Default)
+    change.toggle_gone(1)
+    change.set(all.rows, 2, at_col(all, "tags"), .Text { text: "{\"z\": [1.50, null, <<1, 2>>]}" })
+    let fresh: Vec<Value> = []
+    for c in target.cols { fresh.push(match c.name { "who" => .Text { text: "c" }, "n" => .Text { text: "7" }, "name" => .Text { text: "new" }, _ => Value.Default }) }
+    change.fresh.push(move fresh)
+    let orders = change.orders(target, all.rows)?
+    for o in orders { say("    ${o.preview(.Dynamo)}") }
+    let _ = d.apply(orders)?
+    let after = d.page(Ask { thing: thing.clone(), sorts: [By { col: "n" }] }, shape)?
+    grid(after)
+    expect(after.rows.count() == 3 && after.rows.cell(0, at_col(after, "name")) == "it's" && after.rows.cell(0, at_col(after, "set")) == "<<b\"00ff\">>" && after.rows.cell(2, at_col(after, "tags")) == "{\"z\": [1.50, null, <<1, 2>>]}", "changed, removed and added")?
+    let refused = try { let _ = d.apply(orders)?; false } catch { f => { say("    ${f.text}"); true } }
+    expect(refused && d.count(Ask { thing: thing.clone() }, shape)? == 3, "a half-done change is undone")?
+    let twice = try { let _ = d.run("INSERT INTO \"snom_probe\" VALUE {'who': 'c', 'n': 7}", none, 0)?; Fault.of("") } catch { f => f }
+    expect(twice.text.len() > 0, "a key that is taken: ${twice.text} [${twice.code}]")?
+    let wrong = try { let _ = d.run("SELECT count(*) FROM \"snom_probe\"", none, 10)?; Fault.of("") } catch { f => f }
+    expect(wrong.text.len() > 0 && !wrong.gone, "a mistake: ${wrong.text} [${wrong.code}] at ${wrong.at}")?
+    let some = d.run("SELECT * FROM \"snom_probe\"", none, 2)?
+    expect(some.rows.count() == 2 && some.rows.more, "a limit")?
+    let _ = d.run("DeleteTable {\"TableName\": \"snom_probe\"}", none, 0)?
+    say("  ok cleaned up")
+}

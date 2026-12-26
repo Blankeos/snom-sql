@@ -90,6 +90,13 @@ pub fn Web.open(host: str, port: u16, secure: Secure) -> Web needs { Line } fail
 
 pub fn Web.close(move web: Web) needs { Line } { web.w.close() }
 
+/// The server's name as the `Host` header has it. Signatures cover it.
+pub fn Web.host_field(web: Web) -> str {
+    let usual: u16 = if web.w.secured { 443 } else { 80 }
+    let name = if web.host.contains(":") { "[${web.host}]" } else { web.host.clone() }
+    if web.port == usual { name } else { "${name}:${web.port}" }
+}
+
 /// Whether TLS hides what is said.
 pub fn Web.is_secret(web: Web) -> bool { web.w.secured }
 
@@ -106,10 +113,7 @@ pub fn Web.ask(mut web: Web, method: str, target: str, fields: Vec<(str, str)>, 
     }
     web.body = .None
     let out = std.bytes.Bytes.new()
-    let usual: u16 = if web.w.secured { 443 } else { 80 }
-    let name = if web.host.contains(":") { "[${web.host}]" } else { web.host.clone() }
-    let port = if web.port == usual { "" } else { ":${web.port}" }
-    out.push_str("${method} ${target} HTTP/1.1\r\nHost: ${name}${port}\r\nUser-Agent: snom-sql\r\nAccept-Encoding: identity\r\n")
+    out.push_str("${method} ${target} HTTP/1.1\r\nHost: ${web.host_field()}\r\nUser-Agent: snom-sql\r\nAccept-Encoding: identity\r\n")
     for f in fields {
         // A line break in a value would start a header of its own.
         out.push_str("${f.0}: ${f.1.replace("\r", "").replace("\n", "")}\r\n")

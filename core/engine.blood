@@ -77,7 +77,7 @@ pub fn Engine.traits(e: Engine) -> Traits {
         .Oracle => Traits { id: "oracle", name: "Oracle", speech: .Oracle, port: 1521, mark: "Or", tint: 0xC25548, schemas: true, databases: false, user: "system", database: "FREEPDB1" }
         .Trino => Traits { id: "trino", name: "Trino", speech: .Trino, port: 8080, mark: "Tr", tint: 0xB55AA0, web: true, schemas: true, edits: false, transactions: false, alters: false, user: "trino" }
         .Surreal => Traits { id: "surrealdb", name: "SurrealDB", speech: .Surreal, port: 8000, mark: "Su", tint: 0xC44F9B, web: true, transactions: true, alters: false, user: "root", database: "test/test" }
-        .Dynamo => Traits { id: "dynamodb", name: "DynamoDB", speech: .Dynamo, port: 443, mark: "Dy", tint: 0x5673C8, web: true, databases: false, transactions: false, alters: false, database: "us-east-1" }
+        .Dynamo => Traits { id: "dynamodb", name: "DynamoDB", speech: .Dynamo, port: 443, mark: "Dy", tint: 0x5673C8, web: true, databases: false, transactions: true, alters: false, database: "us-east-1" }
         .Snowflake => Traits { id: "snowflake", name: "Snowflake", speech: .Snow, port: 443, mark: "Sf", tint: 0x4DAAD0, web: true, schemas: true, transactions: false }
         .BigQuery => Traits { id: "bigquery", name: "BigQuery", speech: .Big, port: 443, mark: "Bq", tint: 0x5B87D6, web: true, schemas: true, databases: false, transactions: false }
     }

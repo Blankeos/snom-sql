@@ -110,6 +110,7 @@ pub fn ops() -> Vec<Op> { [.Is, .Not, .Has, .HasNot, .Starts, .Ends, .Less, .Les
 /// The filters an engine can carry out.
 pub fn Engine.ops(e: Engine) -> Vec<Op> {
     if e.traits().speech is .Cql { return [.Is, .Less, .LessIs, .More, .MoreIs, .In] }
+    if e is .Dynamo { return [.Is, .Not, .Has, .HasNot, .Starts, .Less, .LessIs, .More, .MoreIs, .In, .Null, .NotNull] }
     ops()
 }
 
