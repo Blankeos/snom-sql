@@ -95,6 +95,8 @@ pub fn App.hear_msg(mut a: App, msg: Msg) {
         .Split(y) => if has { let f = a.frame(); a.sessions[s].tabs[i].split = std.num.clamp<f32>((y - f.y) / (f.h - BAR - FOOT), 0.12, 0.88) }
         .SideDrag(x) => { a.store.settings.side = std.num.clamp<f64>(x.to_f64(), 180.0, 520.0); a.need(.SaveSettings) }
         .Do(x) => { a.menu = .None; a.pal = .None; a.act(x) }
+        .Ask(x) => a.ask_msg(x)
+        .Fix => a.ask_fix()
         .Escape => a.escape()
         .Enter => a.enter()
         .SaveKey => if has { if a.sheet is .Value { .. } { a.hear_msg(.SaveValue) } else if !(a.sheet is .None) { a.enter() } else if a.sessions[s].tabs[i].kind is .Table { a.review() } else { a.act(.Save) } }
@@ -137,7 +139,7 @@ pub fn App.hear_msg(mut a: App, msg: Msg) {
         .FormEngine(e) => { a.menu = .None; a.form_engine(e) }
         .FormSecure(x) => a.with_form { mut f => f.profile.secure = x }
         .FormStage(x) => a.with_form { mut f => f.profile.stage = x }
-        .FormFlag(x) => a.with_form { mut f => match x { .Show => f.show = !f.show, .ReadOnly => f.profile.read_only = !f.profile.read_only, .Tunnel => { f.profile.tunnel.on = !f.profile.tunnel.on; f.more = true }, .More => f.more = !f.more } }
+        .FormFlag(x) => a.with_form { mut f => match x { .Show => f.show = !f.show, .ReadOnly => f.profile.read_only = !f.profile.read_only, .Tunnel => { f.profile.tunnel.on = !f.profile.tunnel.on; f.more = true }, .More => f.more = !f.more, .Asks => f.profile.asks = if f.profile.may_ask() { .No } else { .Yes } } }
         .FormTest => { a.with_form { mut f => { f.testing = true; f.tried = .None; f.fault = .None } }; a.need(.Test) }
         .FormSave => { let _ = a.save_form() }
         .FormGo => { let id = a.save_form(); if id > 0 { a.need(.Connect { id }) } }
@@ -189,7 +191,7 @@ pub fn App.hear_msg(mut a: App, msg: Msg) {
         .Close(n) => a.close_tab(n, false)
         .Move(_, _) => {}
         .RunHere => a.run_here()
-        .RunAll => a.run_all()
+        .RunAll => if a.proposing() { a.ask_take(true) } else { a.run_all() }
         .Stop => if has { a.stop_tab(i) }
         .Format2 => a.act(.Format)
         .Result(n) => if has && n <= a.sessions[s].tabs[i].results.len() { a.sessions[s].tabs[i].at = n; a.sessions[s].tabs[i].grid = Grid { w: a.sessions[s].tabs[i].grid.w }; a.sessions[s].tabs[i].measure(a.letter()) }
@@ -361,6 +363,11 @@ pub fn App.edit_in(mut a: App, e: ui.InputEvent) {
         return
     }
     if !a.has_tab() { return }
+    if a.proposing() {
+        // A proposal can be looked over, not typed in.
+        if e.kind is .Wheel { .. } && a.asking is .Some(x) { let t = x.view.clone(); let _ = t.edit_event(e, false, a.engine(), size, letter, a.now); a.ask_view(move t) }
+        return
+    }
     let s = a.here
     let i = a.sessions[s].tab
     let engine = a.engine()
@@ -460,6 +467,7 @@ pub fn App.escape(mut a: App) {
     if !a.has_tab() { if a.home && !a.sessions.is_empty() { a.home = false }; return }
     let s = a.here
     let i = a.sessions[s].tab
+    if a.asking_here() { a.ask_drop(); return }
     if a.sessions[s].tabs[i].hints is .Some(_) { a.sessions[s].tabs[i].hints = .None; return }
     if a.sessions[s].tabs[i].grid.typing is .Some(_) { a.end_cell(false, 0, 0); return }
     if a.sessions[s].tabs[i].find is .Some(_) { a.sessions[s].tabs[i].find = .None; a.focus = .Some(editor_id()); return }
@@ -478,8 +486,9 @@ pub fn App.enter(mut a: App) {
         .Value { .. } => a.save_value()
         .SaveQuery { .. } => a.keep_query()
         .Alter { .. } => a.alter_do()
-        .Settings | .Keys => a.sheet = .None
-        .None => if a.has_tab() { if a.sessions[a.here].tabs[a.sessions[a.here].tab].kind is .Query { a.run_here() } else if a.sessions[a.here].tabs[a.sessions[a.here].tab].grid.typing is .Some(_) { a.end_cell(true, 0, 0) } else { a.review() } }
+        .Settings | .Keys | .AskSent => a.sheet = .None
+        .Helper { .. } => a.ask_msg(.Done)
+        .None => if a.proposing() { a.ask_take(false) } else if a.has_tab() { if a.sessions[a.here].tabs[a.sessions[a.here].tab].kind is .Query { a.run_here() } else if a.sessions[a.here].tabs[a.sessions[a.here].tab].grid.typing is .Some(_) { a.end_cell(true, 0, 0) } else { a.review() } }
     }
 }
 

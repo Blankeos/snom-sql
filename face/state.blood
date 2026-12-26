@@ -71,6 +71,8 @@ pub struct Tab {
     wrong: Option<Span> = .None
     /// The caret, plus one, where hints wait for columns to arrive.
     hoping: u64 = 0
+    /// What happens to each line, when this shows a change and not a script.
+    marks: Vec<LineHow> = []
     find: Option<str> = .None
     took_ns: u64 = 0
     split: f32 = 0.42
@@ -159,7 +161,7 @@ pub struct Offer { name: str, note: str = "", keys: str = "", act: Act }
 
 @derive(Eq, Show)
 pub enum Act {
-    None, NewQuery, NewConnection, Home, Settings, Keys, History, Tables, Export, Import, Reload, SideBar, Details, Vim, Shade, CloseTab, Disconnect, Run, RunAll, Save, Format
+    None, NewQuery, NewConnection, Home, Settings, Keys, History, Tables, Export, Import, Reload, SideBar, Details, Vim, Shade, CloseTab, Disconnect, Run, RunAll, Save, Format, Ask, Helper
     Look { id: str }, Open { ix: u64 }, Structure { ix: u64 }, Past { ix: u64 }, Kept { id: u64 }, Connect { id: u64 }, Session { ix: u64 }, Database { name: str }
 }
 
@@ -183,6 +185,9 @@ pub enum Sheet {
     /// One value at full size.
     Value { row: u64, col: u64, tab: Tab, raw: str }
     SaveQuery { name: str }
+    /// What an agent was told, word for word.
+    AskSent
+    Helper { form: HelperForm }
     /// A statement to change the structure, shown before it runs.
     Alter { what: Alter, name: str, type_name: str, default: str, nullable: bool, field: str }
 }
@@ -200,11 +205,11 @@ pub enum Need {
     Job { lane: u64, job: u64 }, Stop { lane: u64 }
     SaveSettings, SaveProfiles, SaveKept, SavePast, SaveDesks
     PickFile, ImportFile, ExportFile { name: str }, DatabaseFile
-    Secret { name: str, text: str }, Connect { id: u64 }, Test, Title { text: str }, Shade, OpenUrl { url: str }, Reveal { path: str }, Quit
+    Secret { name: str, text: str }, Connect { id: u64 }, Test, Errand, Title { text: str }, Shade, OpenUrl { url: str }, Reveal { path: str }, Quit
 }
 
 @derive(Copy, Eq, Show)
-pub enum Flag { Show, ReadOnly, Tunnel, More }
+pub enum Flag { Show, ReadOnly, Tunnel, More, Asks }
 
 pub enum Msg {
     None
@@ -212,7 +217,7 @@ pub enum Msg {
     GridIn(ui.InputEvent), EditIn(ui.InputEvent), SideIn(ui.InputEvent), ValueIn(ui.InputEvent)
     Split(f32), SideDrag(f32)
     // Everywhere
-    Do(Act), Escape, Enter, CloseMenu, Zoom, SaveKey, FindKey, Tab(i64), Url(str)
+    Do(Act), Ask(AskMsg), Fix, Escape, Enter, CloseMenu, Zoom, SaveKey, FindKey, Tab(i64), Url(str)
     Pal(Option<Hunt>), PalText(str), PalMove(i64), PalPick(u64)
     ShowMenu(Menu), Toasted, CopyText(str)
     // Home and the form
@@ -266,5 +271,9 @@ pub struct App {
     pasting: PasteTo = .Editor
     next_tab: u64 = 1
     focus: Option<ui.Id> = .None
+    asking: Option<Asking> = .None
+    ask_turn: u64 = 0
+    /// The agents found on this computer, once somebody looked.
+    agents: Option<Vec<u64>> = .None
     side_from: f32 = 0.0
 }

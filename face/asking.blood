@@ -1,0 +1,158 @@
+/// The line to ask in, what it says while it waits, and the sheets that belong to it.
+namespace snom
+
+priv const ASK_WIDE: f32 = 680.0
+
+/// Floats over the end of the editor. `w` and `h` are the editor's.
+pub fn draw_ask(mut v: ui.View<Msg>, a: App, w: f32, h: f32) {
+    let .Some(x) = a.asking else { return }
+    let l: view Look = a.look
+    v.col("ask", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .End, pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 10.0 } }) { mut v =>
+        let st = float_style(l)
+        st.pad = ui.Insets.all(6.0)
+        st.radius = 12.0
+        st.fade_enter = true
+        st.enter_dy = 6.0
+        let wide = std.num.min<f32>(w - 24.0, ASK_WIDE)
+        v.col("panel", ui.Box { w: .Fixed { pt: wide }, h: .Hug, gap: 2.0, style: v.style(st) }) { mut v =>
+            let p: view Profile = a.sessions[a.here].profile
+            let helper: view Helper = a.store.settings.helper
+            if !helper.ready() { ask_wall(mut v, l, "Ask a coding agent or a model of your choice for a query.", "Choose…", .Ask(.Setup)); return }
+            if !p.may_ask() { ask_wall(mut v, l, if p.asks is .No { "Asking is off for this connection." } else { "Asking is off in production. Names of tables and columns would be sent, never rows." }, "Allow here", .Ask(.Allow)); return }
+            let busy = x.at is .Reading | .Waiting
+            if x.at is .Told {
+                v.scroll("told", ui.Box { h: .Hug, max_h: std.num.max<f32>(h - 100.0, 60.0), pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0 } }) { mut v => words_fill(mut v, "text", x.said, 12.5, ui.FACE_REGULAR, l.ink) }
+                line_across(mut v, l, "rule")
+            }
+            if x.fault is .Some(f) {
+                v.row("fault", ui.Box { gap: 8.0, pad: ui.Insets { left: 9.0, top: 7.0, right: 9.0, bottom: 5.0 } }) { mut v =>
+                    glyph(mut v, "sign", "exclamationmark.circle.fill", 13.0, l.bad)
+                    v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+                        words_fill(mut v, "text", f.text, 12.5, ui.FACE_MEDIUM, l.ink)
+                        if f.hint.len() > 0 { words_fill(mut v, "hint", f.hint, 12.0, ui.FACE_REGULAR, l.dim) }
+                    }
+                }
+            }
+            v.row("line", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: 6.0, pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                glyph(mut v, "sign", "sparkles", 14.0, l.accent)
+                if busy {
+                    let secs = (a.now - std.num.min<u64>(x.began, a.now)) / SECOND
+                    words_fill(mut v, "doing", "${x.doing}…${if secs > 2 { "  ${secs} s" } else { "" }}", 13.0, ui.FACE_REGULAR, l.dim)
+                    press(mut v, l, "stop", "Stop esc", .Soft, .Escape)
+                } else {
+                    let ready = x.at is .Ready
+                    let hint = if ready { "Ask for something else about it" } else if x.old.len() == 0 { "What do you want to see?" } else if x.error.len() > 0 { "↩ to fix it, or say what you want" } else { "Say what to change, or ask for something new" }
+                    let bare = field_style(l, x.text)
+                    bare.bg = .Some(ui.Color.clear())
+                    bare.hover_border = .None
+                    bare.font = face(13.0, ui.FACE_REGULAR)
+                    v.field("text", hint, x.text, ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: v.style(bare) }, |move t| -> Msg { .Ask(.Text(t)) })
+                    v.on_key(.Enter, ui.Mods {}, .Ask(.Go(.Write)))
+                    if ready && x.text.len() == 0 {
+                        press(mut v, l, "drop", "Discard esc", .Bare, .Escape)
+                        if x.old.len() > 0 { press(mut v, l, "below", "Add below ⇧⌘↩", .Soft, .Ask(.Take(true))) }
+                        press(mut v, l, "take", "Accept ⌘↩", .Main, .Ask(.Take(false)))
+                    } else if x.at is .Told { press(mut v, l, "drop", "Done esc", .Soft, .Escape) }
+                    else if x.text.trim().len() > 0 { press(mut v, l, "go", "Ask ↩", .Main, .Ask(.Go(.Write))) }
+                    else if x.old.trim().len() > 0 {
+                        if x.error.len() > 0 { press(mut v, l, "fix", "Fix ↩", .Main, .Ask(.Go(.Fix))) }
+                        press(mut v, l, "explain", if x.error.len() > 0 { "Explain" } else { "Explain ↩" }, .Soft, .Ask(.Go(.Explain)))
+                    }
+                }
+            }
+            v.row("under", ui.Box { h: .Fixed { pt: 20.0 }, align: .Center, gap: 6.0, pad: ui.Insets { left: 9.0, top: 0.0, right: 4.0, bottom: 2.0 } }) { mut v =>
+                small_link(mut v, l, "who", helper.label(), "Choose who answers", .Ask(.Setup))
+                if x.at is .Ready {
+                    let (more, less): (u64, u64) = (0, 0)
+                    for m in x.view.marks { if m is .New { more += 1 }; if m is .Gone { less += 1 } }
+                    if more > 0 { words(mut v, "more", "+${more}", 11.5, ui.FACE_MEDIUM, l.good) }
+                    if less > 0 { words(mut v, "less", "−${less}", 11.5, ui.FACE_MEDIUM, l.bad) }
+                }
+                // Its own tools are its owner's business, but nobody should have to guess.
+                if x.tools > 0 && x.at is .Ready | .Told { words(mut v, "tools", "It used ${x.tools} ${if x.tools == 1 { "tool" } else { "tools" }} of its own", 11.5, ui.FACE_REGULAR, l.warn) }
+                v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                small_link(mut v, l, "sent", if x.sent.len() > 0 { "What was sent" } else { "What gets sent" }, "Show it word for word", .Ask(.Sent))
+            }
+        }
+    }
+}
+
+priv fn ask_wall(mut v: ui.View<Msg>, l: Look, text: str, go: str, move msg: Msg) {
+    v.row("wall", ui.Box { min_h: 38.0, align: .Center, gap: 8.0, pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        glyph(mut v, "sign", "sparkles", 14.0, l.accent)
+        words_fill(mut v, "text", text, 12.5, ui.FACE_REGULAR, l.ink)
+        press(mut v, l, "no", "Close esc", .Bare, .Escape)
+        press(mut v, l, "go", go, .Main, move msg)
+    }
+}
+
+/// Quiet words that can be pressed.
+priv fn small_link(mut v: ui.View<Msg>, l: Look, key: str, text: str, name: str, move msg: Msg) {
+    let id = v.scope_id().child(key)
+    v.button_box(key, text, .Hug, .Fixed { pt: 20.0 }, v.style(ui.Style { font: face(11.5, ui.FACE_REGULAR), color: .Some(l.faint), hover_color: .Some(l.ink), bg: .Some(ui.Color.clear()), radius: 4.0, pad: ui.Insets.xy(0.0, 2.5), focus_for: id }), move msg)
+    let _ = name
+}
+
+/// Everything an agent is told, as it is told.
+pub fn draw_sent(mut v: ui.View<Msg>, a: App) {
+    let l: view Look = a.look
+    let .Some(x) = a.asking else { return }
+    sheet(mut v, l, "sent", 640.0, a.h - 48.0, .Escape) { mut v =>
+        v.col("body", ui.Box { gap: 10.0, pad: ui.Insets { left: 22.0, top: 20.0, right: 22.0, bottom: 14.0 } }) { mut v =>
+            sheet_title(mut v, l, "What gets sent")
+            words_fill(mut v, "text", "This, and nothing else, goes to ${a.store.settings.helper.label()}. No rows, no address, no password. Values are taken out of errors, but a statement goes as you wrote it.", 12.5, ui.FACE_REGULAR, l.dim)
+            code_box(mut v, a, "code", wrap_code("${x.sent}\n— Instructions —\n${x.rules}", 82), 596.0, std.num.max<f32>(a.h - 260.0, 100.0))
+        }
+        sheet_foot(mut v) { mut v =>
+            press(mut v, l, "copy", "Copy", .Soft, .CopyText("${x.sent}\n${x.rules}"))
+            press(mut v, l, "yes", "Close", .Soft, .Escape)
+        }
+    }
+}
+
+pub fn draw_helper(mut v: ui.View<Msg>, a: App, f: HelperForm) {
+    let l: view Look = a.look
+    let h: view Helper = f.helper
+    sheet(mut v, l, "helper", 500.0, a.h - 48.0, .Escape) { mut v =>
+        v.scroll("body", ui.Box { h: .Hug, max_h: a.h - 120.0, gap: 12.0, pad: ui.Insets { left: 22.0, top: 20.0, right: 22.0, bottom: 10.0 } }) { mut v =>
+            sheet_title(mut v, l, "Who answers when you ask")
+            v.row("kinds", ui.Box {}) { mut v => choices(mut v, l, "pick", ["Coding agent", "API"], if h.kind is .Api { 1 } else { 0 }) { i => .Ask(.Kind(if i == 0 { .Agent } else { .Api })) } }
+            if h.kind is .Api {
+                words_fill(mut v, "about", "Any address that speaks OpenAI's chat API, on this Mac or elsewhere.", 12.5, ui.FACE_REGULAR, l.dim)
+                let all = apis()
+                let at: u64 = 99
+                let names: Vec<str> = []
+                for i in 0..all.len() { names.push(all[i].name.clone()); if all[i].base == h.base { at = i } }
+                v.row("known", ui.Box {}) { mut v => choices(mut v, l, "pick", names.view_of(), at) { i => .Ask(.Api(i)) } }
+                labelled(mut v, l, "base", "Address") { mut v => input(mut v, l, "field", "https://example.com/v1", h.base, |move t| -> Msg { .Ask(.Base(t)) }) }
+                labelled(mut v, l, "key", "Key") { mut v =>
+                    input(mut v, l, "field", if f.keep { "In the Keychain, if there is one" } else { "Not needed for a model on this Mac" }, if f.show { f.key } else { masked(f.key) }, |move t| -> Msg { .Ask(.Key(t)) })
+                    knob(mut v, l, "show", "Show the key", if f.show { "eye.slash" } else { "eye" }, 26.0, false, .Ask(.Show))
+                }
+                labelled(mut v, l, "model", "Model") { mut v => input(mut v, l, "field", "As the address calls it", h.model, |move t| -> Msg { .Ask(.Model(t)) }) }
+            } else {
+                words_fill(mut v, "about", "Any agent that speaks ACP, with the sign-in it already has. It starts in an empty folder and is refused every permission.", 12.5, ui.FACE_REGULAR, l.dim)
+                if a.agents is .Some(found) {
+                    if found.is_empty() { words_fill(mut v, "none", "None of the usual ones are on this Mac.", 12.5, ui.FACE_REGULAR, l.faint) }
+                    let all = agents()
+                    v.col("list", ui.Box { gap: 1.0 }) { mut v => for i in found { menu_item(mut v, l, i, all[i].name, all[i].command, all[i].command == h.command, .Ask(.Agent(i))) } }
+                } else { words_fill(mut v, "none", "Looking for agents…", 12.5, ui.FACE_REGULAR, l.faint) }
+                labelled(mut v, l, "command", "Command") { mut v => input(mut v, l, "field", "my-agent --acp", h.command, |move t| -> Msg { .Ask(.Command(t)) }) }
+                labelled(mut v, l, "model", "Model") { mut v => input(mut v, l, "field", "The agent's own choice", h.model, |move t| -> Msg { .Ask(.Model(t)) }) }
+            }
+            if f.fault is .Some(x) {
+                v.col("fault", ui.Box { gap: 2.0 }) { mut v =>
+                    words_fill(mut v, "text", x.text, 12.5, ui.FACE_MEDIUM, l.bad)
+                    if x.hint.len() > 0 { words_fill(mut v, "hint", x.hint, 12.0, ui.FACE_REGULAR, l.dim) }
+                }
+            }
+        }
+        sheet_foot(mut v) { mut v =>
+            press(mut v, l, "try", if f.trying { "Asking…" } else { "Try it" }, .Soft, .Ask(.Try))
+            if f.tried.len() > 0 { words(mut v, "tried", f.tried, 12.5, ui.FACE_MEDIUM, l.good) }
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            press(mut v, l, "no", "Cancel", .Soft, .Escape)
+            press(mut v, l, "yes", "Done", .Main, .Ask(.Done))
+        }
+    }
+}

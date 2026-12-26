@@ -1,0 +1,383 @@
+/// Asking for a statement in words. The answer is a proposal in the editor; only a person can take it, and only a person runs it.
+namespace snom
+
+/// `Reading` waits for the columns of tables that nobody has looked at yet.
+@derive(Copy, Eq, Show)
+pub enum AskAt { Typing, Reading, Waiting, Ready, Told, Wrong }
+
+@derive(Eq, Show)
+pub enum AskMsg {
+    Open, Text(str), Go(AskFor), Take(bool), Sent, Allow, Setup
+    Kind(HelperKind), Agent(u64), Api(u64), Command(str), Base(str), Model(str), Key(str), Show, Try, Done
+}
+
+pub struct Asking {
+    /// The tab it belongs to.
+    tab: u64
+    wish: AskFor = .Write
+    text: str = ""
+    at: AskAt = .Typing
+    /// The part of the script it is about, and that part as it was. Empty for a new statement.
+    from: u64 = 0
+    end: u64 = 0
+    old: str = ""
+    error: str = ""
+    turn: u64 = 0
+    said: str = ""
+    answer: str = ""
+    doing: str = ""
+    name: str = ""
+    tools: u64 = 0
+    fault: Option<Fault> = .None
+    began: u64 = 0
+    /// Tables to describe, and until when to wait for their columns.
+    chosen: Vec<Thing> = []
+    near: bool = false
+    until: u64 = 0
+    /// Exactly what was sent, in two parts.
+    rules: str = ""
+    sent: str = ""
+    /// The script as it would be, with every line marked.
+    view: Tab = Tab { id: 0 }
+}
+
+/// Settings for asking, while they are being changed.
+pub struct HelperForm { helper: Helper, key: str = "", keep: bool = true, show: bool = false, trying: bool = false, turn: u64 = 0, tried: str = "", fault: Option<Fault> = .None }
+
+/// The kind and version of a database, and nothing else of its greeting.
+pub fn server_word(e: Engine, greeting: str) -> str {
+    let b: [u8] = greeting
+    let i: u64 = 0
+    while i < b.len {
+        let from = i
+        while i < b.len && (b[i] >= '0' && b[i] <= '9' || b[i] == '.') { i += 1 }
+        let v: str = greeting[from..i].clone()
+        // Four numbers are an address, not a version.
+        if v.len() > 0 && v.len() < 16 && b[from] != '.' && v.split(".").len() < 4 { return "${e.name()} ${if v.ends_with(".") { v[0..v.len() - 1].clone() } else { v }}" }
+        if i == from { i += 1 }
+    }
+    e.name()
+}
+
+/// Whether names from this connection may be sent. Production has to be allowed first.
+pub fn Profile.may_ask(p: Profile) -> bool { match p.asks { .Usual => !(p.stage is .Production), .Yes => true, .No => false } }
+
+/// The proposal, when it is for the tab in front.
+pub fn App.asking_here(a: App) -> bool { a.has_tab() && a.asking is .Some(x) && x.tab == a.sessions[a.here].tabs[a.sessions[a.here].tab].id }
+
+pub fn App.proposing(a: App) -> bool { a.asking_here() && a.asking is .Some(x) && x.answer.len() > 0 && x.at is .Waiting | .Ready }
+
+pub fn ask_id() -> ui.Id { ui.key("root").child("face").child("main").child("query").child("ask").child("panel").child("line").child("text") }
+
+priv fn App.ask_change(mut a: App, change: |mut Asking| -> ()) {
+    if a.asking is .None { return }
+    let old: Option<Asking> = std.mem.replace(mut a.asking, .None)
+    if move old is .Some(x) { let y = x; change(mut y); a.asking = .Some(y) }
+}
+
+pub fn App.ask_msg(mut a: App, m: AskMsg) {
+    match m {
+        .Open => a.ask_open()
+        .Text(t) => a.ask_change { mut x => x.text = t.clone() }
+        .Go(w) => a.ask_go(w)
+        .Take(below) => a.ask_take(below)
+        .Sent => if a.asking is .Some(x) {
+            // Before the first question, it shows what would be sent now.
+            if x.sent.len() == 0 { a.ask_write(true) }
+            a.sheet = .AskSent
+        }
+        .Allow => if a.has_tab() {
+            let id = a.sessions[a.here].profile.id
+            a.sessions[a.here].profile.asks = .Yes
+            for i in 0..a.store.profiles.len() { if a.store.profiles[i].id == id { a.store.profiles[i].asks = .Yes } }
+            a.need(.SaveProfiles)
+            a.focus = .Some(ask_id())
+        }
+        .Setup => { a.sheet = .Helper { form: HelperForm { helper: a.store.settings.helper.clone() } }; a.job(ASK_LANE, .FindAgents) }
+        _ => a.helper_msg(m)
+    }
+}
+
+/// Opens the line to ask in, for the selection or for the statement the caret is in.
+pub fn App.ask_open(mut a: App) {
+    if !a.working() { return }
+    if !a.has_tab() || !(a.sessions[a.here].tabs[a.sessions[a.here].tab].kind is .Query) { a.query_tab("", "") }
+    if !a.has_tab() { return }
+    if a.asking_here() { a.focus = .Some(ask_id()); return }
+    a.ask_stop()
+    let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+    let x = Asking { tab: t.id }
+    let r = t.script.selection()
+    let line = t.script.line(t.script.line_of(t.script.caret))
+    if r.end > r.at { x.from = r.at; x.end = r.end }
+    else if line.trim().len() > 0 { if statement_at(t.script.text, a.engine(), t.script.caret) is .Some(s) { x.from = s.at; x.end = s.end } }
+    if x.end == x.from { x.from = t.script.caret; x.end = x.from }
+    x.old = t.script.text[x.from..x.end].clone()
+    if t.fault is .Some(f) { x.error = f.text.clone() }
+    a.asking = .Some(x)
+    a.sessions[a.here].tabs[a.sessions[a.here].tab].hints = .None
+    a.focus = .Some(ask_id())
+}
+
+/// Corrects the statement that failed last.
+pub fn App.ask_fix(mut a: App) {
+    if !a.has_tab() { return }
+    a.ask_stop()
+    a.asking = .None
+    let i = a.sessions[a.here].tab
+    if a.sessions[a.here].tabs[i].wrong is .Some(w) { a.sessions[a.here].tabs[i].script.go(w.at, false) }
+    a.ask_open()
+    if a.store.settings.helper.ready() && a.sessions[a.here].profile.may_ask() { a.ask_go(.Fix) }
+}
+
+priv fn App.ask_stop(mut a: App) { if a.asking is .Some(x) { if x.at is .Waiting { a.need(.Stop { lane: ASK_LANE }) } } }
+
+/// Leaves everything as it was.
+pub fn App.ask_drop(mut a: App) {
+    a.ask_stop()
+    a.asking = .None
+    a.focus = .Some(editor_id())
+}
+
+pub fn App.ask_go(mut a: App, w: AskFor) {
+    if !a.asking_here() || !a.store.settings.helper.ready() || !a.sessions[a.here].profile.may_ask() { return }
+    let .Some(x) = a.asking else { return }
+    if x.at is .Reading | .Waiting { return }
+    let wish = w
+    // ↩ with nothing written does what is most likely wanted.
+    if wish is .Write && x.text.trim().len() == 0 {
+        if x.at is .Ready { a.ask_take(false); return }
+        if x.old.trim().len() == 0 { return }
+        wish = if x.error.len() > 0 { .Fix } else { .Explain }
+    }
+    if !(wish is .Write) && x.old.trim().len() == 0 { return }
+    if holds_secret(x.old) || holds_secret(x.text) { a.tell("This looks like it holds a password, so it is not sent", true); return }
+    let e = a.engine()
+    let about = if x.answer.len() > 0 && x.at is .Ready { x.answer.clone() } else { x.old.clone() }
+    let chosen = choose_tables(a.sessions[a.here].things, x.text, about, e)
+    let now = a.now
+    a.ask_change { mut y => y.wish = wish; y.at = .Reading; y.chosen = chosen.clone(); y.near = false; y.until = now + 5 * SECOND; y.fault = .None; y.doing = "Reading columns"; y.began = now }
+    a.ask_tick()
+}
+
+/// Waits until the columns of the tables it is about are known, then of those next to them, then asks.
+pub fn App.ask_tick(mut a: App) {
+    let .Some(x) = a.asking else { return }
+    if !(x.at is .Reading) || !a.asking_here() { return }
+    let s = a.here
+    let late = a.now > x.until
+    let missing = false
+    let chosen = x.chosen.clone()
+    let near = x.near
+    for th in chosen {
+        let k = shape_key(th)
+        if a.sessions[s].shapes.get_view(k) is .Some(_) { continue }
+        missing = true
+        if !a.sessions[s].asked.contains(k.clone()) { let _ = a.sessions[s].asked.insert(k); a.job(a.sessions[s].lanes, .Shape { thing: th.clone() }) }
+    }
+    if missing && !late { return }
+    if !near && !late && a.sessions[s].things.len() > FULL_MOST {
+        let more = near_tables(a.known_shapes(chosen), a.sessions[s].things)
+        a.ask_change { mut y => y.near = true; for th in more { y.chosen.push(th.clone()) } }
+        if !more.is_empty() { a.ask_tick(); return }
+    }
+    a.ask_write(false)
+    a.need(.Errand)
+}
+
+priv fn App.known_shapes(a: App, things: Vec<Thing>) -> Vec<Shape> {
+    let out: Vec<Shape> = []
+    for th in things { if a.sessions[a.here].shapes.get_view(shape_key(th)) is .Some(s) { out.push(s.to_owned()) } }
+    out
+}
+
+/// Puts into words what will be sent. Nothing but this leaves the app.
+priv fn App.ask_write(mut a: App, only_look: bool) {
+    let .Some(x) = a.asking else { return }
+    let s: view Session = a.sessions[a.here]
+    let e = a.engine()
+    let again = x.at is .Reading && x.answer.len() > 0
+    let sql = if again { x.answer.clone() } else { x.old.clone() }
+    let things = if only_look { choose_tables(s.things, x.text, sql, e) } else { x.chosen.clone() }
+    let b = Brief { wish: x.wish, engine: e, server: server_word(e, s.greeting), request: x.text.clone(), sql, shapes: a.known_shapes(things) }
+    b.others = other_names(s.things, b.shapes, e)
+    if x.wish is .Fix && !again { b.error = blur_error(x.error, b) }
+    let (rules, text) = (b.rules(), b.text())
+    a.ask_change { mut y => y.rules = rules.clone(); y.sent = text.clone() }
+}
+
+/// Hands the question to the lane. The key comes from the Keychain and goes nowhere else.
+pub fn App.errand_with(mut a: App, key: str) {
+    if a.sheet is .Helper { form } {
+        let f = form.clone()
+        f.trying = true
+        f.tried = ""
+        f.fault = .None
+        a.ask_turn += 1
+        f.turn = a.ask_turn
+        let b = Brief { engine: .Postgres, server: "PostgreSQL 17", request: "Count the orders.", shapes: [Shape { thing: Thing { name: "orders" }, fields: [Field { name: "id", type_name: "bigint", key: 1 }] }] }
+        a.job(ASK_LANE, .Errand { errand: Errand { to: Ticket { tab: 0, turn: a.ask_turn }, helper: f.helper.clone(), key: key.clone(), rules: b.rules(), text: b.text() } })
+        a.sheet = .Helper { form: f }
+        return
+    }
+    let .Some(x) = a.asking else { return }
+    a.ask_turn += 1
+    let turn = a.ask_turn
+    a.job(ASK_LANE, .Errand { errand: Errand { to: Ticket { tab: x.tab, turn }, helper: a.store.settings.helper.clone(), key: key.clone(), rules: x.rules.clone(), text: x.sent.clone() } })
+    let now = a.now
+    a.ask_change { mut y => y.at = .Waiting; y.turn = turn; y.said = ""; y.answer = ""; y.doing = "Starting"; y.began = now; y.tools = 0 }
+}
+
+pub fn App.hear_ask(mut a: App, move n: News) {
+    match move n {
+        .Agents { found } => if a.sheet is .Helper { form } {
+            a.agents = .Some(found.clone())
+            // The first time, the one that is there is already chosen.
+            let f = form.clone()
+            if f.helper.kind is .None && !found.is_empty() { f.helper.kind = .Agent; f.helper.command = agents()[found[0]].command.clone(); a.sheet = .Helper { form: f } }
+        } else { a.agents = .Some(found) }
+        .Said { to, text, doing } => {
+            if !(a.asking is .Some(x) && x.turn == to.turn && x.at is .Waiting) { return }
+            let e = a.engine()
+            a.ask_change { mut y => y.doing = doing.clone(); if y.said != text { y.said = text.clone(); if !(y.wish is .Explain) { y.answer = read_answer(text) } } }
+            a.ask_show(e, true)
+        }
+        .Answered { to, text, name, tools, fault } => {
+            if to.tab == 0 { a.hear_try(to.turn, name, fault); return }
+            if !(a.asking is .Some(x) && x.turn == to.turn && x.at is .Waiting) { return }
+            let e = a.engine()
+            a.ask_change { mut y =>
+                y.name = name.clone()
+                y.tools = tools
+                y.said = text.clone()
+                if fault is .Some(f) { y.at = .Wrong; y.answer = ""; y.fault = .Some(f.clone()) }
+                else if y.wish is .Explain { y.at = .Told; y.answer = ""; y.said = clean_text(text) }
+                else { y.answer = read_answer(text); y.text = ""; if y.answer.len() == 0 { y.at = .Wrong; y.fault = .Some(Fault { text: "There was no statement in the answer" }) } else { y.at = .Ready } }
+            }
+            a.ask_show(e, false)
+            a.focus = .Some(ask_id())
+        }
+        _ => {}
+    }
+}
+
+priv fn App.hear_try(mut a: App, turn: u64, name: str, fault: Option<Fault>) {
+    let f: HelperForm = match a.sheet { .Helper { form } => form.clone(), _ => return }
+    if f.turn != turn { return }
+    f.trying = false
+    f.fault = fault.clone()
+    if fault is .None { f.tried = if name.len() > 0 { "${name} answers" } else { "It answers" } }
+    a.sheet = .Helper { form: f }
+}
+
+/// Builds the script as it would be, line by line.
+priv fn App.ask_show(mut a: App, e: Engine, arriving: bool) {
+    if !a.asking_here() { return }
+    let script = a.sessions[a.here].tabs[a.sessions[a.here].tab].script.clone()
+    let (size, letter) = (a.edit_size(), a.edit_size() * a.cell)
+    a.ask_change { mut x =>
+        if x.answer.len() == 0 { return }
+        let (text, marks) = proposal(script, x.from, x.end, x.answer, arriving)
+        let had = x.view.ey
+        x.view.script = Script.of(text)
+        x.view.script.rev = x.turn * 100000 + x.said.len()
+        x.view.marks = marks
+        x.view.pieces = []
+        x.view.refresh(e)
+        // While it arrives the end is what is new. Then the first change is where to look.
+        let (first, last): (Option<u64>, u64) = (.None, 0)
+        for i in 0..x.view.marks.len() { let m = x.view.marks[i]; if m is .New | .Gone { if first is .None { first = .Some(i) }; if m is .New || !arriving { last = i } } }
+        x.view.ey = had
+        x.view.script.go(x.view.script.start(last), false)
+        x.view.reveal_caret(size, letter)
+        if !arriving { if first is .Some(i) { x.view.script.go(x.view.script.start(i), false); x.view.reveal_caret(size, letter) } }
+    }
+}
+
+pub fn App.ask_view(mut a: App, move t: Tab) { a.ask_change { mut x => x.view = t.clone() } }
+
+/// The whole script with the answer in it, and what happens to every line.
+pub fn proposal(s: Script, from: u64, end: u64, answer: str, arriving: bool) -> (str, Vec<LineHow>) {
+    let (la, lb) = (s.line_of(from), s.line_of(end))
+    let (a, b) = (s.start(la), s.stop(lb))
+    let old: str = s.text[a..b].clone()
+    let new = "${s.text[a..from]}${if s.text[end..b].starts_with(";") { without_end(answer) } else { answer.clone() }}${s.text[end..b]}"
+    let marks: Vec<LineHow> = []
+    let out = std.bytes.Bytes.new()
+    for i in 0..la { marks.push(.Same); out.push_str(s.line(i)); out.push_str("\n") }
+    for l in line_changes(old, new, arriving) { marks.push(l.how); out.push_str(l.text); out.push_str("\n") }
+    for i in lb + 1..s.lines.len() { marks.push(.Same); out.push_str(s.line(i)); out.push_str("\n") }
+    let all = std.text.from_utf8_lossy(out.view_of())
+    (if all.len() > 0 { all[0..all.len() - 1].clone() } else { all }, marks)
+}
+
+/// The `;` after a statement is already in the script.
+priv fn without_end(answer: str) -> str { let t = answer.trim_end().clone(); if t.ends_with(";") { t[0..t.len() - 1].clone() } else { t } }
+
+/// Puts the answer into the script, in one step that can be undone. It does not run it.
+pub fn App.ask_take(mut a: App, below: bool) {
+    if !a.asking_here() { return }
+    let .Some(x) = a.asking else { return }
+    if !(x.at is .Ready) || x.answer.len() == 0 { return }
+    let (from, end, old, answer) = (x.from, x.end, x.old.clone(), x.answer.clone())
+    let i = a.sessions[a.here].tab
+    let text = a.sessions[a.here].tabs[i].script.text.clone()
+    // The script may have changed under it.
+    if end > text.len() || !text.is_char_boundary(from) || !text.is_char_boundary(end) || text[from..end] != old {
+        from = if old.len() > 0 { text.find(old) ?? text.len() } else { text.len() }
+        end = std.num.min<u64>(from + old.len(), text.len())
+    }
+    let ends = end < text.len() && text.byte(end) == ';'
+    if below && old.len() > 0 {
+        if ends { end += 1 }
+        let add = "${if ends { "" } else { ";" }}\n\n${answer}"
+        a.sessions[a.here].tabs[i].script.replace(end, end, add, a.now)
+        a.sessions[a.here].tabs[i].script.go(end + add.len(), false)
+    } else {
+        let put = if ends { without_end(answer) } else { answer }
+        a.sessions[a.here].tabs[i].script.replace(from, end, put, a.now)
+        a.sessions[a.here].tabs[i].script.go(from + put.len(), false)
+    }
+    a.sessions[a.here].tabs[i].wrong = .None
+    let e = a.engine()
+    a.sessions[a.here].tabs[i].refresh(e)
+    let (size, letter) = (a.edit_size(), a.edit_size() * a.cell)
+    a.asking = .None
+    a.settle()
+    a.sessions[a.here].tabs[i].reveal_caret(size, letter)
+    a.focus = .Some(editor_id())
+}
+
+// ---- Settings
+
+priv fn App.helper_msg(mut a: App, m: AskMsg) {
+    let f: HelperForm = match a.sheet { .Helper { form } => form.clone(), _ => return }
+    if !(m is .Show | .Try | .Done) { f.tried = ""; f.fault = .None }
+    match m {
+        .Kind(k) => f.helper = if k == f.helper.kind { f.helper.clone() } else { Helper { kind: k } }
+        .Agent(i) => { f.helper.command = agents()[i].command.clone(); f.helper.model = "" }
+        .Api(i) => { let old = helper_key_name(f.helper.base); f.helper.base = apis()[i].base.clone(); f.helper.model = ""; if helper_key_name(f.helper.base) != old { f.key = ""; f.keep = true } }
+        .Command(t) => f.helper.command = t.clone()
+        .Base(t) => f.helper.base = t.clone()
+        .Model(t) => f.helper.model = t.clone()
+        .Key(t) => { f.key = unmask(f.key, t); f.keep = false }
+        .Show => f.show = !f.show
+        .Try | .Done => {
+            if f.trying { return }
+            if m is .Try && !f.helper.ready() { f.fault = .Some(Fault { text: if f.helper.kind is .Api { "Fill in an address and a model first" } else { "Choose an agent first" } }); a.sheet = .Helper { form: f }; return }
+            if f.helper.kind is .Api && f.helper.base.len() > 0 {
+                let name = helper_key_name(f.helper.base)
+                if name.len() == 0 { f.fault = .Some(Fault { text: "That is not an address of an API", hint: "It looks like https://example.com/v1, without a key in it." }); a.sheet = .Helper { form: f }; return }
+                if !f.keep { a.need(.Secret { name, text: f.key.clone() }); f.keep = true; f.key = "" }
+            }
+            a.store.settings.helper = f.helper.clone()
+            a.need(.SaveSettings)
+            if m is .Done { a.sheet = .None; if a.asking_here() { a.focus = .Some(ask_id()) } else { a.refocus() }; return }
+            a.sheet = .Helper { form: f }
+            a.need(.Errand)
+            return
+        }
+        _ => {}
+    }
+    a.sheet = .Helper { form: f }
+}

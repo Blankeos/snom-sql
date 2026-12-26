@@ -5,7 +5,8 @@ pub fn draw_query(mut v: ui.View<Msg>, a: App, t: Tab, f: Frame) {
     let l: view Look = a.look
     let w = f.w - f.detail
     v.stack("query", ui.Box { h: .Fill }) { mut v =>
-        draw_editor(mut v, a, t, f.w, f.edit)
+        // A proposal takes the script's place until somebody decides.
+        if a.proposing() && a.asking is .Some(x) { draw_editor(mut v, a, x.view, f.w, f.edit) } else { draw_editor(mut v, a, t, f.w, f.edit) }
         if t.find is .Some(x) { draw_find(mut v, l, x) }
         v.col("bar-at", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: f.edit, right: 0.0, bottom: 0.0 } }) { mut v => query_bar(mut v, a, t, f) }
         if f.edit + BAR + FOOT < f.h - 1.0 {
@@ -23,6 +24,7 @@ pub fn draw_query(mut v: ui.View<Msg>, a: App, t: Tab, f: Frame) {
             if f.detail > 0.0 { draw_details(mut v, a, t, f, top) }
         }
         query_foot(mut v, a, t, f)
+        if a.asking_here() { draw_ask(mut v, a, f.w, f.edit) }
     }
 }
 
@@ -40,7 +42,7 @@ priv fn query_bar(mut v: ui.View<Msg>, a: App, t: Tab, f: Frame) {
     let open = !t.results.is_empty() || t.running || t.fault is .Some(_)
     if open { line_across(mut v, l, "rule") }
     v.row("bar", ui.Box { h: .Fixed { pt: BAR - 1.0 }, align: .Center, gap: 6.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
-        if t.running { press(mut v, l, "stop", "Stop ⌘.", .Soft, .Stop) } else { press(mut v, l, "run", if t.script.anchor != t.script.caret { "Run selection ⌘↩" } else { "Run ⌘↩" }, .Main, .RunHere) }
+        if t.running { press(mut v, l, "stop", "Stop ⌘.", .Soft, .Stop) } else { press(mut v, l, "run", if a.proposing() { "Run" } else if t.script.anchor != t.script.caret { "Run selection ⌘↩" } else { "Run ⌘↩" }, .Main, .RunHere) }
         let bad = t.fault is .Some(_) && !t.running
         if t.results.len() + (if bad { 1 } else { 0 }) > 1 {
             let n = std.num.min<u64>(t.results.len(), 12)
@@ -50,6 +52,8 @@ priv fn query_bar(mut v: ui.View<Msg>, a: App, t: Tab, f: Frame) {
             choices(mut v, l, "results", names.view_of(), if t.at >= t.results.len() { n } else { t.at }) { i => .Result(if i == n { t.results.len() } else { i }) }
         }
         v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+        if bad && !a.asking_here() { press(mut v, l, "fix", "Fix", .Soft, .Fix) }
+        knob(mut v, l, "ask", "Ask for a query ⌘J", "sparkles", 28.0, a.asking_here(), .Do(.Ask))
         if a.engine().traits().sql { knob(mut v, l, "tidy", "Tidy up the SQL", "text.alignleft", 28.0, false, .Do(.Format)) }
         knob(mut v, l, "save", "Save this query", if t.kept > 0 { "bookmark.fill" } else { "bookmark" }, 28.0, false, .Do(.Save))
         knob(mut v, l, "past", "History", "clock.arrow.circlepath", 28.0, false, .Do(.History))

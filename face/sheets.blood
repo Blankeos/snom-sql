@@ -40,6 +40,8 @@ pub fn draw_sheets(mut v: ui.View<Msg>, a: App) {
         }
         .Settings => draw_settings(mut v, a)
         .Keys => draw_keys(mut v, a)
+        .AskSent => draw_sent(mut v, a)
+        .Helper { form } => draw_helper(mut v, a, form)
         .Export { format } => sheet(mut v, l, "export", 460.0, a.h - 48.0, .Escape) { mut v =>
             v.col("body", ui.Box { gap: 12.0, pad: ui.Insets { left: 22.0, top: 20.0, right: 22.0, bottom: 16.0 } }) { mut v =>
                 sheet_title(mut v, l, "Export rows")
@@ -207,6 +209,10 @@ priv fn draw_settings(mut v: ui.View<Msg>, a: App) {
                 switch_row(mut v, l, "guard", "Ask before every write in production", "Statements that delete or drop always ask", s.guard, .Pref(.Guard))
                 switch_row(mut v, l, "past", "Remember what was run", "On this Mac only, and never a statement with a password in it", s.history, .Pref(.History))
             }
+            labelled(mut v, l, "helper", "Asking") { mut v =>
+                words_fill(mut v, "who", if s.helper.ready() { s.helper.label() } else { "Nobody yet" }, 12.5, ui.FACE_REGULAR, l.ink)
+                press(mut v, l, "go", "Choose…", .Soft, .Ask(.Setup))
+            }
             if !a.store.past.is_empty() { v.row("clear", ui.Box { }) { mut v => press(mut v, l, "go", "Clear history", .Soft, .Pref(.ClearHistory)) } }
         }
     }
@@ -240,7 +246,7 @@ priv fn theme_row(mut v: ui.View<Msg>, l: Look, key: str, name: str, dark: bool,
 
 priv fn draw_keys(mut v: ui.View<Msg>, a: App) {
     let l: view Look = a.look
-    let left: Vec<(str, str)> = [("Command palette", "⌘K"), ("Go to table", "⌘P"), ("New query", "⌘T"), ("New connection", "⌘N"), ("Close tab", "⌘W"), ("Next tab", "⌃⇥"), ("Tab 1 to 9", "⌘1…9"), ("Sidebar", "⌘B"), ("Row details", "⌘I"), ("History", "⌘Y"), ("Reload", "⌘R"), ("Light or dark", "⇧⌘L"), ("Settings", "⌘,")]
+    let left: Vec<(str, str)> = [("Command palette", "⌘K"), ("Go to table", "⌘P"), ("New query", "⌘T"), ("New connection", "⌘N"), ("Ask for a query", "⌘J"), ("Close tab", "⌘W"), ("Next tab", "⌃⇥"), ("Tab 1 to 9", "⌘1…9"), ("Sidebar", "⌘B"), ("Row details", "⌘I"), ("History", "⌘Y"), ("Reload", "⌘R"), ("Light or dark", "⇧⌘L"), ("Settings", "⌘,")]
     let right: Vec<(str, str)> = [("Run statement or selection", "⌘↩"), ("Run everything", "⇧⌘↩"), ("Stop", "⌘."), ("Suggest", "⌃Space"), ("Comment out", "⌘/"), ("Tidy up the SQL", "⇧⌘F"), ("Find, or filter", "⌘F"), ("Save query, or review rows", "⌘S"), ("Edit a cell", "↩"), ("Whole value", "Space"), ("Follow a key", "⌘ click"), ("Set to NULL", "⌫"), ("Delete rows", "⌘⌫")]
     sheet(mut v, l, "keys", 620.0, a.h - 48.0, .Escape) { mut v =>
         v.col("body", ui.Box { gap: 14.0, pad: ui.Insets { left: 24.0, top: 20.0, right: 24.0, bottom: 22.0 } }) { mut v =>

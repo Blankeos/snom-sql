@@ -35,6 +35,7 @@ priv fn window_keys(mut v: ui.View<Msg>, a: App) {
     key_do(mut v, 'l', mod_both(), .Shade)
     key_do(mut v, 'e', mod_both(), .Export)
     key_do(mut v, 'f', mod_both(), .Format)
+    key_do(mut v, 'j', mod_cmd(), .Ask)
     key_do(mut v, ',', mod_cmd(), .Settings)
     key_do(mut v, '/', mod_cmd(), .Keys)
     v.key(.Char { ch: 107 }, mod_cmd(), .Pal(.Some(.Commands)))

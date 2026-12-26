@@ -183,6 +183,7 @@ pub fn draw_form(mut v: ui.View<Msg>, a: App, f: Form) {
                 choices(mut v, l, "pick", ["Anything", "Development", "Staging", "Production"], at) { i => .FormStage(match i { 0 => .None, 1 => .Dev, 2 => .Staging, _ => .Production }) }
             }
             switch_row(mut v, l, "only", "Read-only", "Refuses everything that would change data", p.read_only, .FormFlag(.ReadOnly))
+            switch_row(mut v, l, "asks", "Let agents help here", "Names and types of tables may be sent, never rows", p.may_ask(), .FormFlag(.Asks))
             if !t.file {
                 switch_row(mut v, l, "tunnel", "Through SSH", "Uses your own ssh, with its keys and config", p.tunnel.on, .FormFlag(.Tunnel))
                 if p.tunnel.on {

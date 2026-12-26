@@ -2,7 +2,7 @@
 namespace snom
 
 pub fn App.hear_note(mut a: App, move n: Note) {
-    if n.lane == ASK_LANE { return }
+    if n.lane == ASK_LANE { a.hear_ask(move n.news); return }
     if n.lane == LANES { a.hear_test(move n.news); return }
     let at = a.sessions.len()
     for k in 0..a.sessions.len() { if a.sessions[k].lanes == n.lane || a.sessions[k].lanes + 1 == n.lane { at = k } }

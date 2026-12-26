@@ -31,6 +31,8 @@ pub fn App.act(mut a: App, x: Act) {
         .Shade => a.set_pref(.Shade(if a.look.dark { .Light } else { .Dark }))
         .CloseTab => if a.has_tab() { a.close_tab(a.sessions[s].tab, false) } else if a.working() { a.act(.Home) }
         .Disconnect => if a.working() { a.ask_leave(s) }
+        .Ask => a.ask_open()
+        .Helper => a.ask_msg(.Setup)
         .Run => a.run_here()
         .RunAll => a.run_all()
         .Save => if a.has_tab() && a.sessions[s].tabs[a.sessions[s].tab].kind is .Query {
@@ -95,6 +97,7 @@ pub fn App.offers(a: App) -> Vec<Offer> {
             all.push(Offer { name: "New query", keys: "⌘T", act: .NewQuery })
             all.push(Offer { name: "Go to table", keys: "⌘P", act: .Tables })
             if q {
+                all.push(Offer { name: "Ask for a query", keys: "⌘J", act: .Ask })
                 all.push(Offer { name: "Run statement", keys: "⌘↩", act: .Run })
                 all.push(Offer { name: "Run everything", keys: "⇧⌘↩", act: .RunAll })
                 if a.engine().traits().sql { all.push(Offer { name: "Tidy up the SQL", keys: "⇧⌘F", act: .Format }) }
@@ -116,6 +119,7 @@ pub fn App.offers(a: App) -> Vec<Offer> {
         all.push(Offer { name: if a.store.settings.vim { "Turn vim keys off" } else { "Turn vim keys on" }, act: .Vim })
         all.push(Offer { name: if a.look.dark { "Go light" } else { "Go dark" }, keys: "⇧⌘L", act: .Shade })
         for l in looks() { all.push(Offer { name: l.name.clone(), note: "theme", act: .Look { id: l.id.clone() } }) }
+        all.push(Offer { name: "Who answers when you ask", act: .Helper })
         all.push(Offer { name: "Settings", keys: "⌘,", act: .Settings })
         all.push(Offer { name: "Keyboard shortcuts", keys: "⌘/", act: .Keys })
     }
