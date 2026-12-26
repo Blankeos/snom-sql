@@ -63,7 +63,7 @@ priv fn save_all(a: App, mut d: Dirty) needs { std.sys.Fs } {
 priv struct Vault { real: bool, items: Map<str, str> = Map.new(), board: str = "" }
 
 priv fn Vault.get(v: Vault, name: str) -> str needs { Shell } { if v.real { read_secret(name) } else if v.items.get_view(name) is .Some(s) { s.to_owned() } else { "" } }
-priv fn Vault.put(mut v: Vault, name: str, text: str) needs { Shell } { if v.real { let _ = Shell.secret_set(name, text) } else { v.items.insert(name.clone(), text.clone()) } }
+priv fn Vault.put(mut v: Vault, name: str, text: str) -> bool needs { Shell } { if v.real { return Shell.secret_set(name, text) != 0 }; v.items.insert(name.clone(), text.clone()); true }
 
 priv const READ_MOST: u64 = 256 * 1024 * 1024
 
@@ -101,7 +101,7 @@ priv fn serve(mut a: App, mut sh: ui.Window, mut d: Dirty, mut vault: Vault, lan
                 .SaveKept => d.kept = true
                 .SavePast => d.past = true
                 .SaveDesks => d.desks = true
-                .Secret { name, text } => vault.put(name, text)
+                .Secret { name, text } => if !vault.put(name, text) { a.tell("The Keychain did not take the password, so it is only known until you quit", true) }
                 .Connect { id } => { let secret = vault.get(secret_name(id)); if a.profile(id) is .Some(p) { a.connect(p, secret) } }
                 .Test => {
                     let f: Form = match a.sheet { .Form { form } => form.clone(), _ => continue }
@@ -109,7 +109,7 @@ priv fn serve(mut a: App, mut sh: ui.Window, mut d: Dirty, mut vault: Vault, lan
                     let asks = ""
                     if f.profile.tunnel.on {
                         asks = if f.keep_ssh { ssh_name(f.profile.id) } else { "ssh-test" }
-                        if !f.keep_ssh { vault.put("ssh-test", f.ssh_password) }
+                        if !f.keep_ssh { let _ = vault.put("ssh-test", f.ssh_password) }
                     }
                     a.test_with(password, asks)
                 }
@@ -154,6 +154,7 @@ priv fn App.awaits(a: App) -> bool {
 
 pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.sync.Channel<Note>) -> u8 needs { ui.WindowHost, ui.MacUnsafeHost, Shell, Embedded, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let watching = start.watch.len() > 0
+    if start.home.len() > 0 { try { std.sys.Fs.make_dir_all(start.home)? } catch { std.sys.IoError { .. } => () } }
     let folder = if start.home.len() > 0 { start.home.clone() } else { app_folder() }
     let store = Store.open(folder)
     let dark = !watching && Shell.system_dark() != 0
@@ -171,12 +172,13 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
     let a = App.new(move store, dark, if letter > 0.3 { letter } else { 0.6 })
     let vault = Vault { real: !watching }
     let d = Dirty {}
+    if start.home.len() > 0 { Shell.secret_room(start.home) }
     let began = std.sys.Clock.now()
     a.today = (std.time.wall_ns() / 1_000_000_000).to_u64()
     for path in start.open {
         if read_url(path) is .Some(p) && !p.profile.engine.traits().file {
             let q = p.profile.clone()
-            if watching { q.id = a.store.new_id(); a.store.profiles.push(q.clone()); vault.put(secret_name(q.id), p.password) }
+            if watching { q.id = a.store.new_id(); a.store.profiles.push(q.clone()); let _ = vault.put(secret_name(q.id), p.password) }
             a.connect(q, p.password)
         } else { take_file(mut a, path) }
     }

@@ -241,6 +241,12 @@ uint64_t snom_secret_set(const uint8_t *name, size_t n, const uint8_t *secret, s
     NSData *d = [NSData dataWithBytes:secret length:len];
     OSStatus s = SecItemUpdate((CFDictionaryRef)q, (CFDictionaryRef)@{ (id)kSecValueData: d });
     if (s == errSecItemNotFound) {
+// Settings kept in another folder have passwords of their own. The name is in the environment for the copy that `ssh` starts.
+void snom_secret_room(const uint8_t *s, size_t n) { setenv("SNOM_ROOM", text(s, n).UTF8String, 1); }
+static NSString *service(void) {
+    const char *room = getenv("SNOM_ROOM");
+    return room && *room ? [@"snom-sql " stringByAppendingString:@(room)] : @"snom-sql";
+}
         q[(id)kSecValueData] = d;
         q[(id)kSecAttrLabel] = @"snom-sql connection";
         s = SecItemAdd((CFDictionaryRef)q, NULL);

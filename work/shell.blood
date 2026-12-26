@@ -17,7 +17,9 @@ pub extern service Shell {
     fn drop_take(mut out: [u8]) -> u64 = "snom_drop_take"
     fn menu_setup() = "snom_menu_setup"
     fn menu_take() -> u64 = "snom_menu_take"
-    fn quitting() -> u64 = "snom_quitting"
+    /// Whether somebody wants to quit. It is told how many changed rows are not saved.
+    fn quitting(unsaved: u64) -> u64 = "snom_quitting"
+    fn secret_room(folder: [u8]) = "snom_secret_room"
     fn secret_set(name: [u8], secret: [u8]) -> u64 = "snom_secret_set"
     fn secret_get(name: [u8], mut out: [u8]) -> u64 = "snom_secret_get"
 }
