@@ -113,6 +113,12 @@ priv fn serve(mut a: App, mut sh: ui.Window, mut d: Dirty, mut vault: Vault, lan
                     }
                     a.test_with(password, asks)
                 }
+                .Errand => {
+                    // The key of the address it goes to, or of none.
+                    let h: Helper = match a.sheet { .Helper { form } => form.helper.clone(), _ => a.store.settings.helper.clone() }
+                    let name = if h.kind is .Api { helper_key_name(h.base) } else { "" }
+                    a.errand_with(if name.len() > 0 { vault.get(name) } else { "" })
+                }
                 .Title { text } => if !watching { Shell.window_title(if text == "snom-sql" { text.clone() } else { "${text} · snom-sql" }) }
                 .Shade => { a.dress(); let _ = sh.set_theme(if a.look.dark { .Dark } else { .Light }) }
                 .DatabaseFile | .PickFile => { let p = choose_file(); if p.len() > 0 { a.hear_msg(.GotFile(p)) } }
@@ -140,6 +146,8 @@ priv fn menu_msg(n: u64) -> Msg {
 /// Whether an answer is on its way, so the loop looks more often.
 priv fn App.awaits(a: App) -> bool {
     if a.sheet is .Form { form } { if form.testing { return true } }
+    if a.sheet is .Helper { form } { if form.trying || a.agents is .None { return true } }
+    if a.asking is .Some(x) { if x.at is .Reading | .Waiting { return true } }
     for s in a.sessions { if s.link is .Opening || !s.listed && s.link is .Up { return true }; for t in s.tabs { if t.running || t.adding { return true } } }
     a.toast_until > a.now + 60 * SECOND
 }
@@ -259,6 +267,7 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
         if a.w != size.w || a.h != size.h { touched = true }
         a.w = size.w
         a.h = size.h
+        a.ask_tick()
         a.settle()
         a.calm = watching || Shell.reduce_motion() != 0
         scene.prefer(if a.calm { .Reduced } else { .Full })

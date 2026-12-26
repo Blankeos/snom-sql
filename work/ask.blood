@@ -17,7 +17,7 @@ pub shareable extern service Agent {
 pub struct Errand { to: Ticket, helper: Helper, key: str, rules: str, text: str }
 
 /// Getting ready may include a download the first time. After that, silence for a minute is too long.
-priv const READY_NS: u64 = 120_000_000_000
+priv const READY_NS: u64 = 600_000_000_000
 priv const QUIET_NS: u64 = 75_000_000_000
 priv const ALL_NS: u64 = 300_000_000_000
 
@@ -136,7 +136,8 @@ priv fn talk_to(id: u64, h: u64, mut t: Talk, to: Ticket, out: std.sync.Channel<
             fail Fault.stopped()
         }
         if !t.prompted() && now - began > READY_NS { fail Fault { text: "The agent did not get ready in time", hint: agent_gone(h).hint } }
-        if t.prompted() && now - heard > QUIET_NS || now - began > ALL_NS { fail Fault { text: "The answer took too long" } }
+        if t.prompted() && now - heard > QUIET_NS || t.prompted() && now - began > READY_NS + ALL_NS { fail Fault { text: "The answer took too long" } }
+        if t.doing == "Starting" && now - began > 8_000_000_000 { t.doing = "Getting the agent. Only slow the first time" }
         let n = { let b: [u8] = into.slice_mut(0, 65536); Agent.read(h, mut b, 40) }
         if n == 0 { fail agent_gone(h) }
         if n > 0 {
