@@ -13,6 +13,7 @@ priv fn grid(o: Outcome) needs { std.sys.Stdio } {
         for c in 0..o.rows.width() { cells.push(o.rows.value(r, c) ?? "∅") }
         say("    ${std.text.join(cells, " | ")}")
     }
+    for r in o.rest { say("    and ${r.count()} rows of ${r.width()}") }
     let changed = if o.changed is .Some(n) { "${n} changed" } else { "" }
     say("    (${o.rows.count()} rows${if o.rows.more { "+" } else { "" }}, ${changed} ${o.note}, ${o.took_ns / 1000} µs)")
 }
@@ -143,4 +144,28 @@ priv fn probe_sql(mut d: Db, e: Engine) needs { Line, std.sys.Stdio } fails { Fa
     }
     let _ = d.run("DROP TABLE snom_probe", [], 0)?
     say("  ok cleaned up")
+}
+
+/// `--look URL [TABLE]`: prints what the sidebar and the structure view would show.
+pub fn look(url: str, name: str) -> u8 needs { Line, std.sys.Stdio } {
+    let .Some(p) = read_url(url) else { say("That is not a connection URL"); return 2 }
+    try {
+        let d = Db.open(p.profile, p.password)?
+        errdefer d.close()
+        say("${d.greeting}\ndatabases: ${std.text.join(d.databases()?, ", ")}")
+        for t in d.things()? {
+            if name.len() == 0 { say("  ${t.schema} ${t.name} (${t.sort.word()}, about ${t.about ?? 0})"); continue }
+            if t.name != name { continue }
+            let s = d.shape(t)?
+            for f in s.fields { say("  ${f}") }
+            for i in s.indexes { say("  ${i}") }
+            for b in s.bonds { say("  -> ${b}") }
+            for b in s.inbound { say("  <- ${b}") }
+            say(s.ddl)
+            // A filter with a value takes the path of prepared statements.
+            if d.engine.traits().sql && !s.fields.is_empty() { grid(d.page(Ask { thing: t.clone(), filters: [Filter { col: s.fields[0].name.clone(), op: .HasNot, text: "no such text" }], limit: 5 }, s)?) }
+        }
+        d.close()
+        0
+    } catch { f => { say("FAILED ${f.text} | ${f.hint} | ${f.code}"); 1 } }
 }
