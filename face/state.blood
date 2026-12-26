@@ -69,6 +69,8 @@ pub struct Tab {
     /// Where the running text starts in the script, to place mistakes.
     ran_at: u64 = 0
     wrong: Option<Span> = .None
+    /// The caret, plus one, where hints wait for columns to arrive.
+    hoping: u64 = 0
     find: Option<str> = .None
     took_ns: u64 = 0
     split: f32 = 0.42

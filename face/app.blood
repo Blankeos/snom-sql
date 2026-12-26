@@ -282,6 +282,8 @@ pub fn App.run_parts(mut a: App, parts: Vec<str>, at: u64, sure: bool) {
     a.sessions[s].tabs[i].fault = .None
     a.sessions[s].tabs[i].wrong = .None
     a.sessions[s].tabs[i].ran_at = at
+    a.sessions[s].tabs[i].hints = .None
+    a.sessions[s].tabs[i].hoping = 0
     a.sessions[s].tabs[i].results = []
     a.sessions[s].tabs[i].at = 0
     a.sessions[s].tabs[i].grid = Grid { w: a.sessions[s].tabs[i].grid.w, h: a.sessions[s].tabs[i].grid.h }
@@ -566,10 +568,12 @@ pub fn App.ask_hints(mut a: App, eager: bool) {
         let _ = a.sessions[s].asked.insert(k)
         a.job(a.sessions[s].lanes, .Shape { thing: w.clone() })
     }
+    // Columns on their way will bring the hints with them.
+    a.sessions[s].tabs[i].hoping = if h.wanted.is_empty() { 0 } else { a.sessions[s].tabs[i].script.caret + 1 }
     // A word already written in full needs no hint.
     let caret = a.sessions[s].tabs[i].script.caret
     let typed = a.sessions[s].tabs[i].script.text[std.num.min<u64>(h.from, caret)..caret].clone()
-    let done = h.items.len() == 1 && std.text.ascii_lower_str(h.items[0].word) == std.text.ascii_lower_str(typed)
+    let done = !h.items.is_empty() && std.text.ascii_lower_str(h.items[0].word) == std.text.ascii_lower_str(typed)
     a.sessions[s].tabs[i].hints = if h.items.is_empty() || done { .None } else { .Some(HintBox { hints: h }) }
 }
 

@@ -41,11 +41,13 @@ priv fn query_bar(mut v: ui.View<Msg>, a: App, t: Tab, f: Frame) {
     if open { line_across(mut v, l, "rule") }
     v.row("bar", ui.Box { h: .Fixed { pt: BAR - 1.0 }, align: .Center, gap: 6.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
         if t.running { press(mut v, l, "stop", "Stop ⌘.", .Soft, .Stop) } else { press(mut v, l, "run", if t.script.anchor != t.script.caret { "Run selection ⌘↩" } else { "Run ⌘↩" }, .Main, .RunHere) }
-        if t.results.len() > 1 {
+        let bad = t.fault is .Some(_) && !t.running
+        if t.results.len() + (if bad { 1 } else { 0 }) > 1 {
             let n = std.num.min<u64>(t.results.len(), 12)
             let names: Vec<str> = []
             for i in 0..n { names.push("${i + 1}") }
-            choices(mut v, l, "results", names.view_of(), t.at) { i => .Result(i) }
+            if bad { names.push("Error") }
+            choices(mut v, l, "results", names.view_of(), if t.at >= t.results.len() { n } else { t.at }) { i => .Result(if i == n { t.results.len() } else { i }) }
         }
         v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
         if a.engine().traits().sql { knob(mut v, l, "tidy", "Tidy up the SQL", "text.alignleft", 28.0, false, .Do(.Format)) }

@@ -41,14 +41,14 @@ pub fn draw_table(mut v: ui.View<Msg>, a: App, t: Tab, f: Frame) {
                 if t.filtering { v.col("filters-at", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: BAR, right: 0.0, bottom: 0.0 } }) { mut v => v.spacer("x", .Fill, .Fixed { pt: 0.0 }) } }
                 draw_filters(mut v, a, t, f)
                 v.col("rows-at", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: BAR + f.filters - 1.0, right: 0.0, bottom: 0.0 } }) { mut v => v.decorative(); line_across(mut v, l, "rule") }
-                if t.fault is .Some(x) && t.results.is_empty() { v.col("fault-at", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: BAR + f.filters, right: 0.0, bottom: 0.0 } }) { mut v => draw_fault(mut v, l, x, w, f.grid) } }
+                if t.fault is .Some(x) { v.col("fault-at", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: BAR + f.filters, right: 0.0, bottom: 0.0 } }) { mut v => draw_fault(mut v, l, x, w, f.grid) } }
                 else if t.results.is_empty() { waiting(mut v, a, t, BAR + f.filters) }
                 table_foot(mut v, a, t, f)
             }
             .Structure => draw_shape(mut v, a, t, f)
             .Sql => v.col("sql-at", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: BAR, right: 0.0, bottom: 0.0 } }) { mut v => if t.shape is .Some(s) { draw_code(mut v, a, "ddl", wrap_code(tidy_ddl(s.ddl), std.num.max<u64>(((f.w - 40.0) / (a.store.settings.size.to_f32() * a.cell)).to_u64(), 20)), f.w, f.h - BAR) } }
         }
-        if t.side is .Data && !t.results.is_empty() {
+        if t.side is .Data && !t.results.is_empty() && t.fault is .None {
             // The grid places itself: its corner is at the bottom of whatever is above it.
             v.col("grid-at", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: BAR + f.filters, right: 0.0, bottom: 0.0 } }) { mut v =>
                 draw_grid(mut v, a, t, w, f.grid)

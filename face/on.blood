@@ -190,7 +190,7 @@ pub fn App.hear_msg(mut a: App, msg: Msg) {
         .RunAll => a.run_all()
         .Stop => if has { a.stop_tab(i) }
         .Format2 => a.act(.Format)
-        .Result(n) => if has && n < a.sessions[s].tabs[i].results.len() { a.sessions[s].tabs[i].at = n; a.sessions[s].tabs[i].grid = Grid { w: a.sessions[s].tabs[i].grid.w }; a.sessions[s].tabs[i].measure(a.letter()) }
+        .Result(n) => if has && n <= a.sessions[s].tabs[i].results.len() { a.sessions[s].tabs[i].at = n; a.sessions[s].tabs[i].grid = Grid { w: a.sessions[s].tabs[i].grid.w }; a.sessions[s].tabs[i].measure(a.letter()) }
         .Hint(n) => if has { a.sessions[s].tabs[i].take_hint(n, a.now); a.focus = .Some(editor_id()) }
         .FindText(t) => if has { a.sessions[s].tabs[i].find = .Some(t.clone()) }
         .FindNext(back) => a.find_next(back)

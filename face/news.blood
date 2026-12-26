@@ -29,7 +29,10 @@ pub fn App.hear_note(mut a: App, move n: Note) {
             let k = shape_key(shape.thing)
             a.sessions[at].shapes.insert(k, shape)
             // The hints were waiting for these columns.
-            if at == a.here && a.has_tab() && a.sessions[at].tabs[a.sessions[at].tab].hints is .Some(_) { a.ask_hints(false) }
+            if at == a.here && a.has_tab() {
+                let t: view Tab = a.sessions[at].tabs[a.sessions[at].tab]
+                if t.hints is .Some(_) || t.hoping == t.script.caret + 1 { a.ask_hints(false) }
+            }
         }
         .Page { to, ask, got, shape, count } => a.hear_page(at, to, ask, move got, move shape, count)
         .Ran { to, got } => {
@@ -55,6 +58,8 @@ pub fn App.hear_note(mut a: App, move n: Note) {
             a.sessions[at].tabs[i].took_ns = took_ns
             if fault is .Some(f) {
                 a.sessions[at].tabs[i].fault = .Some(f.clone())
+                // Shown after what the statements before it gave.
+                a.sessions[at].tabs[i].at = a.sessions[at].tabs[i].results.len()
                 if sql.len() > 0 {
                     a.store.remember(Past { sql: sql.clone(), conn: a.sessions[at].profile.id, when: a.today, ms: took_ns / 1_000_000, ok: false })
                     a.need(.SavePast)
@@ -82,9 +87,11 @@ pub fn App.hear_note(mut a: App, move n: Note) {
                 if t.tab == 0 { a.tell(fault.text, true); return }
                 let .Some(i) = a.tab_of(at, t) else { return }
                 a.sessions[at].tabs[i].running = false
+                let adding = a.sessions[at].tabs[i].adding
                 a.sessions[at].tabs[i].adding = false
                 a.sessions[at].tabs[i].altering = false
                 if what == "apply" { a.sheet = .Confirm { title: "Nothing was saved", text: if fault.hint.len() > 0 { "${fault.text}\n${fault.hint}" } else { fault.text.clone() }, code: "", yes: "", wait: .Run { parts: [], at: 0 } } }
+                else if adding { a.tell(fault.text, true) }
                 else if fault.text != "Stopped" { a.sessions[at].tabs[i].fault = .Some(fault) }
             } else if fault.text != "Stopped" {
                 a.tell(match what { "list" => "The tables could not be listed. ${fault.text}", "import" => "Nothing was imported. ${fault.text}", "export" => "Not exported. ${fault.text}", _ => fault.text.clone() }, true)
