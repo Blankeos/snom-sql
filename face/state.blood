@@ -170,7 +170,7 @@ pub enum ColumnPart { Name, Type }
 
 /// Something that waits for a yes.
 @derive(Eq, Show)
-pub enum Wait { Run { parts: Vec<str>, at: u64 }, Forget { id: u64 }, CloseTab { ix: u64 }, Disconnect { ix: u64 }, Orders { orders: Vec<Order> }, DropThing { thing: Thing, empty: bool } }
+pub enum Wait { Run { parts: Vec<str>, at: u64 }, Forget { id: u64 }, CloseTab { ix: u64 }, Disconnect { ix: u64 }, Orders { orders: Vec<Order> }, DropThing { thing: Thing, empty: bool }, Quit }
 
 pub enum Sheet {
     None

@@ -509,6 +509,7 @@ pub fn App.yes(mut a: App) {
         .CloseTab { ix } => a.close_tab(ix, true)
         .Disconnect { ix } => a.leave(ix)
         .Orders { orders } => a.apply(orders)
+        .Quit => a.need(.Quit)
         .DropThing { thing, empty } => {
             if drop_sql(a.engine(), thing, empty) is .Some(sql) { a.job(a.sessions[a.here].lanes, .Apply { to: Ticket { tab: 0, turn: 0 }, orders: [Order { sql }] }) }
             if !empty { a.sessions[a.here].tabs.retain { t => !(t.kind is .Table && t.thing.name == thing.name && t.thing.schema == thing.schema) }; a.sessions[a.here].tab = 0 }
@@ -516,10 +517,19 @@ pub fn App.yes(mut a: App) {
     }
 }
 
+/// How many changed rows a connection has that are not saved.
+priv fn Session.unsaved(s: Session) -> u64 { let n: u64 = 0; for t in s.tabs { n += t.draft.count() }; n }
+pub fn App.unsaved(a: App) -> u64 { let n: u64 = 0; for s in a.sessions { n += s.unsaved() }; n }
+
+pub fn App.ask_quit(mut a: App) {
+    let waiting = a.unsaved()
+    if waiting == 0 { a.need(.Quit); return }
+    a.sheet = .Confirm { title: "Quit snom-sql?", text: "${waiting} changed ${if waiting == 1 { "row is" } else { "rows are" }} not saved.", code: "", yes: "Quit", wait: .Quit }
+}
+
 pub fn App.ask_leave(mut a: App, n: u64) {
     if n >= a.sessions.len() { return }
-    let waiting: u64 = 0
-    for t in a.sessions[n].tabs { waiting += t.draft.count() }
+    let waiting = a.sessions[n].unsaved()
     if waiting > 0 { a.sheet = .Confirm { title: "Disconnect ${a.sessions[n].profile.label()}?", text: "${waiting} changed ${if waiting == 1 { "row is" } else { "rows are" }} not saved.", code: "", yes: "Disconnect", wait: .Disconnect { ix: n } } } else { a.leave(n) }
 }
 

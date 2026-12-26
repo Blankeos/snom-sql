@@ -64,11 +64,6 @@ size_t snom_folder(uint8_t *out, size_t cap) {
     return put(path, out, cap);
 }
 
-size_t snom_logo(uint8_t *out, size_t cap) {
-    NSString *path = [NSBundle.mainBundle pathForResource:@"icon" ofType:@"png"];
-    return path ? put(path, out, cap) : 0;
-}
-
 void snom_open_url(const uint8_t *s, size_t n) {
     NSURL *u = [NSURL URLWithString:text(s, n)];
     if (u) [NSWorkspace.sharedWorkspace openURL:u];
@@ -128,27 +123,42 @@ size_t snom_drop_take(uint8_t *out, size_t cap) {
 
 // ---- Menus. Every item of ours carries a number; Blood asks for the last one chosen.
 
-static uint64_t chosen, quitting;
+static uint64_t chosen, quitting, unsaved;
 
-@interface SnomShell : NSObject <NSApplicationDelegate>
+@interface SnomShell : NSObject
 @end
 @implementation SnomShell
 - (void)choose:(NSMenuItem *)item { chosen = (uint64_t)item.tag; }
-// The first request to quit is noted, so the app can save and close its connections. A second one quits.
-- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)app {
-    (void)app;
-    if (quitting) return NSTerminateNow;
-    quitting = 1;
-    return NSTerminateCancel;
-}
-- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { (void)app; return YES; }
-- (BOOL)applicationSupportsSecureRestorableState:(NSApplication *)app { (void)app; return YES; }
 @end
 
 static SnomShell *shell(void) {
     static SnomShell *one;
     if (!one) one = [SnomShell new];
     return one;
+}
+
+// Files opened from the Finder arrive like dropped ones.
+static void opened(id self, SEL _cmd, NSApplication *app, NSArray<NSURL *> *urls) {
+    (void)self; (void)_cmd; (void)app;
+    for (NSURL *u in urls) if (u.isFileURL) { dropped = u.path; break; }
+}
+
+// Quitting and closing are only noted. The app saves its tabs, asks about changes that are not saved, and then goes by itself.
+static NSApplicationTerminateReply leaving(id self, SEL _cmd, NSApplication *app) {
+    (void)self; (void)_cmd; (void)app;
+    // Holding back would call off a log out or a restart, so that only happens when there is something to lose.
+    if (!unsaved && [NSAppleEventManager.sharedAppleEventManager.currentAppleEvent attributeDescriptorForKeyword:kAEQuitReason]) return NSTerminateNow;
+    quitting = 1;
+    if (unsaved) { [NSApp activateIgnoringOtherApps:YES]; [window() makeKeyAndOrderFront:nil]; }
+    return NSTerminateCancel;
+}
+static BOOL closing(id self, SEL _cmd, NSWindow *w) { (void)self; (void)_cmd; (void)w; quitting = 1; return NO; }
+
+// The window's framework owns the app, so it is taught this before the window opens: a file opened from the Finder is handed over while the app is still starting.
+void snom_early(void) {
+    Class owner = objc_getClass("UiAppDelegate");
+    if (owner) class_addMethod(owner, @selector(application:openURLs:), (IMP)opened, "v@:@@");
+    if (owner) class_replaceMethod(owner, @selector(applicationShouldTerminate:), (IMP)leaving, "Q@:@");
 }
 
 static NSMenuItem *item(NSMenu *m, NSString *title, SEL action, NSString *key) { return [m addItemWithTitle:title action:action keyEquivalent:key]; }
@@ -161,7 +171,8 @@ static void own(NSMenu *m, NSString *title, NSInteger tag, NSString *key, NSEven
 
 void snom_menu_setup(void) {
     if (!NSApp) return;
-    if (!NSApp.delegate) NSApp.delegate = shell();
+    id owner = window().delegate;
+    if (owner) class_replaceMethod(object_getClass(owner), @selector(windowShouldClose:), (IMP)closing, "c@:@");
     [NSUserDefaults.standardUserDefaults registerDefaults:@{ @"NSDisabledDictationMenuItem": @YES, @"NSDisabledCharacterPaletteMenuItem": @YES }];
     NSWindow.allowsAutomaticWindowTabbing = NO;
     const NSEventModifierFlags cmd = NSEventModifierFlagCommand, shift = NSEventModifierFlagShift;
@@ -226,12 +237,18 @@ void snom_menu_setup(void) {
 }
 
 uint64_t snom_menu_take(void) { uint64_t c = chosen; chosen = 0; return c; }
-uint64_t snom_quitting(void) { return quitting; }
+uint64_t snom_quitting(uint64_t waiting) { uint64_t was = quitting; quitting = 0; unsaved = waiting; return was; }
 
 // ---- The Keychain. One item for each connection and kind of secret, under the service "snom-sql".
 
+// Settings kept in another folder have passwords of their own. The name is in the environment for the copy that `ssh` starts.
+void snom_secret_room(const uint8_t *s, size_t n) { setenv("SNOM_ROOM", text(s, n).UTF8String, 1); }
+static NSString *service(void) {
+    const char *room = getenv("SNOM_ROOM");
+    return room && *room ? [@"snom-sql " stringByAppendingString:@(room)] : @"snom-sql";
+}
 static NSMutableDictionary *item_for(const uint8_t *name, size_t n) {
-    return [@{ (id)kSecClass: (id)kSecClassGenericPassword, (id)kSecAttrService: @"snom-sql", (id)kSecAttrAccount: text(name, n) } mutableCopy];
+    return [@{ (id)kSecClass: (id)kSecClassGenericPassword, (id)kSecAttrService: service(), (id)kSecAttrAccount: text(name, n) } mutableCopy];
 }
 
 // 1 when saved. An empty secret removes the item.
@@ -241,12 +258,6 @@ uint64_t snom_secret_set(const uint8_t *name, size_t n, const uint8_t *secret, s
     NSData *d = [NSData dataWithBytes:secret length:len];
     OSStatus s = SecItemUpdate((CFDictionaryRef)q, (CFDictionaryRef)@{ (id)kSecValueData: d });
     if (s == errSecItemNotFound) {
-// Settings kept in another folder have passwords of their own. The name is in the environment for the copy that `ssh` starts.
-void snom_secret_room(const uint8_t *s, size_t n) { setenv("SNOM_ROOM", text(s, n).UTF8String, 1); }
-static NSString *service(void) {
-    const char *room = getenv("SNOM_ROOM");
-    return room && *room ? [@"snom-sql " stringByAppendingString:@(room)] : @"snom-sql";
-}
         q[(id)kSecValueData] = d;
         q[(id)kSecAttrLabel] = @"snom-sql connection";
         s = SecItemAdd((CFDictionaryRef)q, NULL);
@@ -290,6 +301,9 @@ uint64_t snom_ssh_start(const uint8_t *args, size_t n, const uint8_t *ask, size_
     copy[n] = 0;
     char *argv[64] = { "/usr/bin/ssh" };
     int c = 1;
+    // For trying things out without the person's own config and known hosts.
+    char *config = getenv("SNOM_SSH_CONFIG");
+    if (config) { argv[c++] = "-F"; argv[c++] = config; }
     for (size_t i = 0; i < n && c < 63; i += strlen(copy + i) + 1) argv[c++] = copy + i;
     int out[2];
     if (pipe(out) != 0) { free(copy); return 0; }
@@ -307,9 +321,6 @@ uint64_t snom_ssh_start(const uint8_t *args, size_t n, const uint8_t *ask, size_
         for (NSUInteger i = 0; i < env.count; i++) envp[i] = strdup(env[i].UTF8String);
         posix_spawn_file_actions_t fa;
         posix_spawn_file_actions_init(&fa);
-    // For trying things out without the person's own config and known hosts.
-    char *config = getenv("SNOM_SSH_CONFIG");
-    if (config) { argv[c++] = "-F"; argv[c++] = config; }
         posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
         posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
         posix_spawn_file_actions_adddup2(&fa, out[1], 2);

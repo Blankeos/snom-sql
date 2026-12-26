@@ -160,6 +160,7 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
     let dark = !watching && Shell.system_dark() != 0
     let is_dark = match store.settings.shade { .System => dark, .Light => false, .Dark => true }
     let theme: ui.tokens.Theme = if is_dark { .Dark } else { .Light }
+    if !watching { Shell.early() }
     let sh = if watching { ui.Window.open(start.w, start.h, "snom-sql", theme, ui.SurfaceMode.Headless {}) } else { ui.Window.open(start.w, start.h, "snom-sql", theme, ui.SurfaceMode.Standard { min_w_pt: 760.0, min_h_pt: 480.0 }) }
     if !sh.is_open() { return 2 }
     defer sh.close()
@@ -171,8 +172,8 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
     let letter = sh.measure_text("mmmmmmmmmmmmmmmmmmmm", 100.0, ui.FACE_MONO, "") / 2000.0
     let a = App.new(move store, dark, if letter > 0.3 { letter } else { 0.6 })
     let vault = Vault { real: !watching }
-    let d = Dirty {}
     if start.home.len() > 0 { Shell.secret_room(start.home) }
+    let d = Dirty {}
     let began = std.sys.Clock.now()
     a.today = (std.time.wall_ns() / 1_000_000_000).to_u64()
     for path in start.open {
@@ -198,9 +199,9 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
     let drawn: u64 = 0
     let looked: u64 = 0
     let last_clock: u64 = 0
-    loop {
     let near = ui.Id.none()
-        let wait: u64 = if shot.len() > 0 { 4 } else if first || again || watching && cue < start.script.len() { 0 } else if scene.wants_frame() { if watching { 4 } else { 50 } } else if a.awaits() { 12 } else { 250 }
+    loop {
+        let wait: u64 = if shot.len() > 0 { 4 } else if first || again || cue < start.script.len() { 0 } else if scene.wants_frame() { if watching { 4 } else { 50 } } else if a.awaits() { 12 } else { 250 }
         let n = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 64)
             sh.poll_window(wait, mut into, mut scene, text)
@@ -212,13 +213,14 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
         again = false
         let open = true
         for i in 0..n { let e = events.get(i); if !sh.route_event(e, mut scene, mut a) { open = false } }
-        if !open || scene.quit || Shell.quitting() != 0 { break }
+        if !open || scene.quit { break }
+        if !watching && Shell.quitting(a.unsaved()) != 0 { a.ask_quit(); touched = true }
 
         // Off screen there is no display to keep time by.
         if watching { let _ = sh.route_event(ui.engine.HostEvent { kind: 1, mods: 0, a: 0, b: 0, t_ns: std.sys.Clock.now() }, mut scene, mut a) }
 
-        // A script plays the part of the person.
-        if watching && shot.len() == 0 && (rush || !(a.awaits() && now < pause + 20 * SECOND)) && now >= pause {
+        // A script plays the part of the person. In a real window it leaves the app open for one.
+        if (watching || cue < start.script.len()) && shot.len() == 0 && (rush || !(a.awaits() && now < pause + 20 * SECOND)) && now >= pause {
             if cue >= start.script.len() { break }
             else {
                 let s: view Cue = start.script[cue]
@@ -296,8 +298,6 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
             else if !(shown is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) { let _ = sh.present(mut scene, shown, active) }
             if first && start.watch == "-" { std.sys.Stdio.write_out("first picture after ${(std.sys.Clock.now() - began) / 1_000_000} ms\n") ?? () }
         }
-        // What was asked to have the keyboard may only exist now that it has been drawn.
-        if a.focus is .Some(id) {
         // Tab only reaches what can be seen, so a form keeps the field after this one in sight.
         if scene.focused() != near {
             near = scene.focused()
@@ -307,6 +307,8 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
                 if dy != 0.0 { scene.input(mut a, .Wheel { x: band.x + band.w * 0.5, y: band.y + band.h * 0.5, dy, dx: 0.0, precise: true }); touched = true; again = true }
             }
         }
+        // What was asked to have the keyboard may only exist now that it has been drawn.
+        if a.focus is .Some(id) {
             tries += 1
             if scene.focused() == id || tries > 4 { a.focus = .None; tries = 0 } else { scene.input(mut a, .Focus { id }); touched = true; again = true }
         }
