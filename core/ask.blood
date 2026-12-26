@@ -24,7 +24,8 @@ priv fn like(e: Engine, name: str, slot: str, not: bool) -> str {
     // ClickHouse has no ESCAPE. Its backslash is the escape already.
     if speech is .Click { return "${as_text(e, name)} ${n}ILIKE ${slot}" }
     if speech is .Big { return "LOWER(${as_text(e, name)}) ${n}LIKE LOWER(${slot})" }
-    if speech is .Pg | .Duck | .Snow { return "${as_text(e, name)} ${n}ILIKE ${slot} ESCAPE '!'" }
+    // TiDB compares text byte by byte unless it is told not to.
+    if speech is .Pg | .Duck | .Snow || e is .TiDb { return "${as_text(e, name)} ${n}ILIKE ${slot} ESCAPE '!'" }
     if speech is .Oracle | .Fire | .Trino { return "LOWER(${as_text(e, name)}) ${n}LIKE LOWER(${slot}) ESCAPE '!'" }
     "${as_text(e, name)} ${n}LIKE ${slot} ESCAPE '!'"
 }

@@ -389,6 +389,8 @@ priv fn my_ok(b: [u8]) -> MyOk fails { Fault } {
     let _ = read_my_len(b, mut at)?
     let status = read_le(b, mut at, 2)?
     let _ = read_le(b, mut at, 2)?
+    // TiDB writes the size of its words in front of them.
+    if at < b.len() && b[at].to_u64() == b.len() - at - 1 { at += 1 }
     MyOk { changed, more: status & MY_MORE != 0, info: std.text.from_utf8_lossy(b[at..]) }
 }
 
@@ -582,7 +584,7 @@ pub fn Db.my_shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault } 
         let extra = std.text.ascii_lower_str(r.rows.cell(i, 4)).clone()
         s.fields.push(Field {
             name: r.rows.cell(i, 0), kind: if ty == "bit(1)" { BOOL } else if ty.starts_with("bit(") { NUMBER } else { kind_of_type(ty) }, type_name: ty,
-            nullable: r.rows.cell(i, 2) == "YES", default: r.rows.cell(i, 3), note: r.rows.cell(i, 5),
+            nullable: r.rows.cell(i, 2) == "YES", default: if r.rows.cell(i, 3) == "NULL" { "" } else { r.rows.cell(i, 3) }, note: r.rows.cell(i, 5),
             auto: extra.contains("auto_increment") || extra.contains("auto_random") || extra.contains("virtual generated") || extra.contains("stored generated"),
         })
     }
