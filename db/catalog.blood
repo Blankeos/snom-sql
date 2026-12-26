@@ -21,7 +21,6 @@ pub fn Db.things(mut d: Db) -> Vec<Thing> needs { Line } fails { Fault } {
         .Click => d.click_things()?
         .Mongo => d.mongo[0].things()?
         .Redis => d.redis[0].things()?
-        _ => []
     }
 }
 
@@ -45,7 +44,6 @@ pub fn Db.shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault } {
         .Click => d.click_shape(t)?
         .Mongo => d.mongo[0].shape(t)?
         .Redis => d.redis[0].shape(t)?
-        _ => Shape { thing: t.clone() }
     }
     if s.ddl.len() == 0 && d.engine.traits().sql { s.ddl = s.make_ddl(d.engine) }
     s

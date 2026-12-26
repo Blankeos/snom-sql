@@ -48,7 +48,6 @@ pub fn Db.open(p: Profile, password: str) -> Db needs { Line } fails { Fault } {
         .Redis => d.redis.push(RedisDb.open(p, password)?)
         .Mongo => d.mongo.push(MongoDb.open(p, password)?)
         .Click => d.click.push(ClickDb.open(p, password)?)
-        _ => fail Fault { text: "${p.engine.name()} is not ready yet", gone: true }
     }
     d.greeting = d.hello() ?? ""
     d
@@ -125,7 +124,6 @@ priv fn Db.hello(mut d: Db) -> str needs { Line } fails { Fault } {
         .Trino => "Trino ${d.word("SELECT node_version FROM system.runtime.nodes WHERE coordinator")?}"
         .Hrana => "libSQL, SQLite ${d.word("SELECT sqlite_version()")?}"
         .Sqlite => "SQLite ${d.word("SELECT sqlite_version()")?}"
-        _ => ""
     }
 }
 
