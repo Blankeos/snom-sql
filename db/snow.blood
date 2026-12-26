@@ -1,0 +1,328 @@
+/// Snowflake, over its SQL API. Each request stands alone, so what `USE` chooses is kept here and sent along.
+namespace snom
+
+pub struct SnowDb {
+    priv web: Web
+    account: str
+    priv user: str
+    /// A token as it was given, or one we signed.
+    priv token: str = ""
+    priv kind: str = ""
+    priv key: Vec<u8> = []
+    priv until: u64 = 0
+    database: str
+    priv schema: str
+    priv warehouse: str
+    priv role: str
+}
+
+/// Names without quotes are kept in capitals there, and the API wants them exactly so.
+pub fn snow_name(name: str) -> str {
+    let t = name.trim().clone()
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") { let inner = t[1..t.len() - 1].clone(); return inner.replace("\"\"", "\"").clone() }
+    std.text.ascii_upper_str(t)
+}
+
+/// The account as tokens name it: capitals, and nothing after the first dot.
+pub fn snow_account(host: str) -> str {
+    let short = if cut_at(host, ".") is .Some((a, _)) { a } else { host.clone() }
+    std.text.ascii_upper_str(short)
+}
+
+pub fn SnowDb.open(p: Profile, password: str) -> SnowDb needs { Line } fails { Fault } {
+    if p.host.len() == 0 { fail Fault { text: "Which account?", hint: "The host is your account, like myorg-myaccount.", gone: true } }
+    let near = p.host == "localhost" || p.host == "127.0.0.1"
+    let host = if p.host.contains(".") || near { p.host.clone() } else { "${p.host}.snowflakecomputing.com" }
+    let (database, schema) = if cut_at(p.database, "/") is .Some((a, b)) { (a, b) } else { (p.database.clone(), "") }
+    let given = key_text(password)?
+    let signs = given.contains("-----BEGIN")
+    let key: Vec<u8> = if signs { rsa_key(given)? } else { [] }
+    // OAuth tokens and JWTs have dots or are long; the server can tell which is which.
+    let account = if p.option("account").len() > 0 { p.option("account") } else { host.clone() }
+    let web = Web.open(host, if p.port == 0 { 443 } else { p.port }, p.secure)?
+    let d = SnowDb {
+        web, account: snow_account(account), user: snow_name(p.user), token: if signs { "" } else { given }, kind: if signs { "KEYPAIR_JWT" } else { "" }, key
+        database: snow_name(database), schema: snow_name(schema), warehouse: snow_name(p.option("warehouse")), role: snow_name(p.option("role"))
+    }
+    errdefer d.close()
+    // Costs nothing and wakes no warehouse.
+    let _ = d.run("SHOW TERSE DATABASES LIMIT 1", [], 1)?
+    d
+}
+
+pub fn SnowDb.close(move d: SnowDb) needs { Line } { d.web.close() }
+
+/// A signed token lives an hour at most, so a new one is made before that.
+priv fn SnowDb.fields(mut d: SnowDb) -> Vec<(str, str)> needs { Line } fails { Fault } {
+    if !d.key.is_empty() && (d.token.len() == 0 || std.sys.Clock.now() > d.until) {
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        let me = "${d.account}.${d.user}"
+        d.token = sign_token(d.key.view_of(), "{\"iss\":${json_text("${me}.${key_print(d.key.view_of())?}")},\"sub\":${json_text(me)},\"iat\":${now},\"exp\":${now + 3540}}")?
+        d.until = std.sys.Clock.now() + 3_000_000_000_000
+    }
+    let out: Vec<(str, str)> = [("Content-Type", "application/json"), ("Accept", "application/json"), ("Authorization", "Bearer ${d.token}")]
+    if d.kind.len() > 0 { out.push(("X-Snowflake-Authorization-Token-Type", d.kind.clone())) }
+    out
+}
+
+/// One call, and its body unpacked. Later parts of a result always come packed.
+priv fn SnowDb.ask(mut d: SnowDb, method: str, path: str, body: str) -> (u64, std.bytes.Bytes) needs { Line } fails { Fault } {
+    let fields = d.fields()?
+    let h = d.web.ask(method, path, fields, body)?
+    let raw = d.web.all()?
+    if std.text.ascii_lower_str(h.field("Content-Encoding")) != "gzip" { return (h.status, raw) }
+    let out = std.bytes.Bytes.new()
+    let plain = try { std.compress.gzip.decompress(raw.view_of(), 1_073_741_824)? } catch { _ => fail Fault.odd("a packed answer that does not unpack") }
+    out.push_bytes(plain.view_of())
+    (h.status, out)
+}
+
+pub fn SnowDb.body(d: SnowDb, sql: str, args: Vec<Option<str>>) -> str { snow_body(sql, args, [("database", d.database.clone()), ("schema", d.schema.clone()), ("warehouse", d.warehouse.clone()), ("role", d.role.clone())]) }
+
+pub fn snow_body(sql: str, args: Vec<Option<str>>, place: Vec<(str, str)>) -> str {
+    let s = "{\"statement\":${json_text(sql)},\"resultSetMetaData\":{\"format\":\"jsonv2\"}"
+    for x in place { if x.1.len() > 0 { s.push(",\"${x.0}\":${json_text(x.1)}") } }
+    if !args.is_empty() {
+        s.push(",\"bindings\":{")
+        for i in 0..args.len() {
+            if i > 0 { s.push(",") }
+            s.push("\"${i + 1}\":{\"type\":\"TEXT\",\"value\":${if args[i] is .Some(v) { json_text(v) } else { "null" }}}")
+        }
+        s.push("}")
+    }
+    s.push("}")
+    s
+}
+
+/// `USE SCHEMA a.b` as what it chooses.
+pub fn snow_use(sql: str) -> (str, Vec<str>) {
+    let what = ""
+    let names: Vec<str> = []
+    let n: u64 = 0
+    for p in lex(sql, .Snowflake) {
+        if p.part is .Space | .Note || sql[p.at..p.end] == "." || sql[p.at..p.end] == ";" { continue }
+        n += 1
+        let w = lower_part(sql, p)
+        if n == 2 && (w == "database" || w == "schema" || w == "warehouse" || w == "role") { what = w; continue }
+        if n > 1 { names.push(snow_name(sql[p.at..p.end].clone())) }
+    }
+    (if what.len() > 0 { what } else if names.len() > 1 { "schema" } else { "database" }, names)
+}
+
+pub fn SnowDb.run(mut d: SnowDb, sql: str, args: Vec<Option<str>>, limit: u64) -> Outcome needs { Line } fails { Fault } {
+    let got = Outcome { sql: sql.clone() }
+    let first = first_word(sql)
+    if first.len() == 0 { return got }
+    if first == "use" {
+        let (what, names) = snow_use(sql)
+        if names.is_empty() { fail Fault.of("USE needs a name") }
+        let last = names[names.len() - 1].clone()
+        match what {
+            "warehouse" => d.warehouse = last
+            "role" => d.role = last
+            "schema" => { d.schema = last; if names.len() > 1 { d.database = names[0].clone() } }
+            _ => { d.database = last; d.schema = "" }
+        }
+        got.note = "Using ${std.text.join(names, ".")}"
+        return got
+    }
+    if first == "begin" || first == "commit" || first == "rollback" || first == "start" { fail Fault { text: "Snowflake takes no open transactions over its SQL API", hint: "Send them as one: EXECUTE IMMEDIATE $$$$ BEGIN … END; $$$$" } }
+    let handle = ""
+    let types: Vec<SnowType> = []
+    let parts: u64 = 1
+    let part: u64 = 0
+    let ready = false
+    let wait: i64 = 100
+    while true {
+        let answer = try {
+            if handle.len() == 0 { d.ask("POST", "/api/v2/statements", d.body(sql, args))? }
+            else if ready { d.ask("GET", "/api/v2/statements/${percent_encode(handle)}?partition=${part}", "")? }
+            else { d.ask("GET", "/api/v2/statements/${percent_encode(handle)}", "")? }
+        } catch { f => { if f.text == "Stopped" { d.cancel(handle); fail Fault { text: "Stopped" } }; fail f } }
+        let (status, raw) = answer
+        let b: [u8] = raw.view_of()
+        if status == 202 || status == 429 {
+            // Still running, or too many questions at once. Either way: ask again, later each time.
+            if handle.len() == 0 && b.len() > 0 { try { handle = skim_word(b, skim(b)?, "statementHandle")? } catch { Fault { .. } => () } }
+            if status == 202 && handle.len() == 0 { fail Fault.odd("a statement without a handle") }
+            if Stop.asked() { d.cancel(handle); fail Fault { text: "Stopped" } }
+            std.sys.Clock.sleep(std.time.millis(wait))
+            if wait < 2000 { wait = wait * 3 / 2 }
+            continue
+        }
+        if status != 200 { fail snow_fault(std.text.from_utf8_lossy(b), status, if args.is_empty() { sql.clone() } else { "" }) }
+        let all = skim(b)?
+        if !ready {
+            handle = skim_word(b, all, "statementHandle")?
+            if skim_field(b, all, "resultSetMetaData")? is .Some(m) {
+                types = snow_types(b, m)?
+                if skim_field(b, m, "partitionInfo")? is .Some(list) { parts = std.num.max<u64>(skim_list(b, list)?.len(), 1) }
+            }
+            let cols: Vec<Column> = []
+            for t in types { cols.push(Column { name: t.name.clone(), type_name: t.type_name(), kind: t.kind() }) }
+            got.rows = Rows.new(move cols)
+            ready = true
+            if skim_field(b, all, "stats")? is .Some(s) {
+                let n: u64 = 0
+                for name in ["numRowsInserted", "numRowsUpdated", "numRowsDeleted"] { n += whole(skim_word(b, s, name)?) ?? 0 }
+                got.changed = .Some(n)
+            }
+        }
+        if skim_field(b, all, "data")? is .Some(list) {
+            for row in skim_list(b, list)? {
+                if limit > 0 && got.rows.count() >= limit { got.rows.more = true; break }
+                snow_row(b, row, types, mut got.rows)?
+            }
+        }
+        part += 1
+        if part >= parts { break }
+        if got.rows.more || limit > 0 && got.rows.count() >= limit { got.rows.more = true; break }
+    }
+    // A change answers with a table that only repeats the count.
+    if first == "insert" || first == "update" || first == "delete" || first == "merge" {
+        if got.changed is .None && got.rows.count() == 1 { let n: u64 = 0; for i in 0..got.rows.width() { n += whole(got.rows.cell(0, i)) ?? 0 }; got.changed = .Some(n) }
+        got.rows = Rows {}
+        got.note = "Done"
+    }
+    got
+}
+
+priv fn SnowDb.cancel(mut d: SnowDb, handle: str) needs { Line } {
+    if handle.len() == 0 { return }
+    provide { Stop.Never } { try { let _ = d.ask("POST", "/api/v2/statements/${percent_encode(handle)}/cancel", "")?; () } catch { Fault { .. } => () } }
+}
+
+/// `SQL compilation error: error line 1 at position 7\ninvalid identifier 'NOPE'`
+pub fn snow_fault(body: str, status: u64, sql: str) -> Fault {
+    let f = web_fault(status, body, "")
+    try { let code = skim_word(body, skim(body)?, "code")?; if code.len() > 0 { f.code = code } } catch { Fault { .. } => () }
+    if status == 401 { f.hint = "Snowflake's API takes no passwords. Use a programmatic access token, an OAuth token, or a private key: its text, or the path to it." }
+    if cut_at(f.text, "line ") is .Some((_, rest)) {
+        if cut_at(rest, " at position ") is .Some((line, after)) {
+            let i: u64 = 0
+            while i < after.len() && after.byte(i) >= '0' && after.byte(i) <= '9' { i += 1 }
+            if whole(line) is .Some(l) { if sql.len() > 0 { f.at = place_in(sql, l, (whole(after[0..i].clone()) ?? 0) + 1) } }
+        }
+    }
+    let start = "SQL compilation error:"
+    if f.text.starts_with(start) { f.text = f.text[start.len()..].trim().clone() }
+    if f.text.starts_with("error line ") { if cut_at(f.text, "\n") is .Some((_, own)) { f.text = own } }
+    f
+}
+
+pub struct SnowType { name: str, ty: str, precision: str = "", scale: str = "" }
+
+pub fn snow_types(b: [u8], meta: Bit) -> Vec<SnowType> fails { Fault } {
+    let out: Vec<SnowType> = []
+    if skim_field(b, meta, "rowType")? is .Some(list) {
+        for x in skim_list(b, list)? { out.push(SnowType { name: skim_word(b, x, "name")?, ty: std.text.ascii_upper_str(skim_word(b, x, "type")?), precision: skim_word(b, x, "precision")?, scale: skim_word(b, x, "scale")? }) }
+    }
+    out
+}
+
+priv fn SnowType.type_name(t: SnowType) -> str {
+    match t.ty { "FIXED" => "NUMBER(${if t.precision.len() > 0 { t.precision } else { "38" }}, ${if t.scale.len() > 0 { t.scale } else { "0" }})", "REAL" => "FLOAT", _ => t.ty.clone() }
+}
+
+priv fn SnowType.kind(t: SnowType) -> u8 {
+    match t.ty { "FIXED" | "REAL" | "DECFLOAT" => NUMBER, "VARIANT" | "OBJECT" | "ARRAY" => JSON, "GEOGRAPHY" | "GEOMETRY" => TEXT, _ => kind_of_type(t.ty) }
+}
+
+pub fn snow_row(b: [u8], v: Bit, types: Vec<SnowType>, mut rows: Rows) fails { Fault } {
+    let cells = skim_list(b, v)?
+    for i in 0..types.len() {
+        if i >= cells.len() || b[cells[i].from] == 'n' { rows.put_null(); continue }
+        let text = skim_text(b, cells[i])
+        let t: view SnowType = types[i]
+        if t.kind() == BYTES { rows.put_str(BYTES, "0x${std.text.ascii_lower_str(text)}") } else { rows.put_str(t.kind(), snow_text(t.ty, text)) }
+    }
+}
+
+/// Days and seconds since 1970 as people write them.
+pub fn snow_text(ty: str, text: str) -> str {
+    match ty {
+        "DATE" => {
+            let days = try { std.num.parse_i64(text)? } catch { _ => return text.clone() }
+            let t = date_text(days * 86_400_000)
+            if t.len() >= 10 && t.contains("T") { t[0..10].clone() } else { t }
+        }
+        "TIME" => {
+            let t = snow_moment(text)
+            if t.len() > 11 && t.ends_with("Z") { t[11..t.len() - 1].clone() } else { t }
+        }
+        "TIMESTAMP_NTZ" => { let t = snow_moment(text); if t.ends_with("Z") { let bare = t[0..t.len() - 1].clone(); bare.replace("T", " ").clone() } else { t } }
+        "TIMESTAMP_LTZ" => snow_moment(text)
+        "TIMESTAMP_TZ" => {
+            // `1616173619.000000000 1500`: the zone in minutes, and 1440 more so that it is never below zero.
+            let .Some((moment, zone)) = cut_at(text, " ") else { return snow_moment(text) }
+            let off = (whole(zone) ?? 1440).to_i64() - 1440
+            let .Some((seconds, nanos)) = seconds_of(moment) else { return text.clone() }
+            let t = nano_date(seconds + off * 60, nanos)
+            if !t.ends_with("Z") { return t }
+            let far = if off < 0 { 0 - off } else { off }
+            "${t[0..t.len() - 1]}${if off < 0 { "-" } else { "+" }}${two((far / 60).to_u64())}:${two((far % 60).to_u64())}"
+        }
+        _ => text.clone()
+    }
+}
+
+/// `1616173619.120000000`
+priv fn snow_moment(text: str) -> str { if seconds_of(text) is .Some((s, n)) { nano_date(s, n) } else { text.clone() } }
+
+pub fn Db.snow_things(mut d: Db) -> Vec<Thing> needs { Line } fails { Fault } {
+    if d.snow[0].database.len() == 0 { return [] }
+    let out: Vec<Thing> = []
+    // `SHOW` needs no warehouse, so looking around costs nothing. It stops at ten thousand names, so it goes on from there.
+    let from = ""
+    for round in 0..50 {
+        let r = d.run("SHOW OBJECTS IN DATABASE ${d.engine.ident(d.snow[0].database)} LIMIT 10000${if from.len() > 0 { " FROM ${d.engine.literal(from)}" } else { "" }}", [], 0)?
+        let (name, schema, kind, rows) = (r.rows.column("name") ?? 1, r.rows.column("schema_name") ?? 3, r.rows.column("kind") ?? 4, r.rows.column("rows") ?? 99)
+        for i in 0..r.rows.count() {
+            if r.rows.cell(i, schema) == "INFORMATION_SCHEMA" { continue }
+            let sort: Sort = match r.rows.cell(i, kind) { "VIEW" => .View, "MATERIALIZED VIEW" => .Stored, _ => .Table }
+            out.push(Thing { schema: r.rows.cell(i, schema), name: r.rows.cell(i, name), sort, about: if rows < r.rows.width() { whole(r.rows.cell(i, rows)) } else { .None } })
+        }
+        if r.rows.count() < 10000 { break }
+        from = r.rows.cell(r.rows.count() - 1, name)
+    }
+    out.sort_by { a, b => std.Ord.cmp("${a.schema}\t${a.name}", "${b.schema}\t${b.name}") }
+    out
+}
+
+pub fn Db.snow_shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault } {
+    let s = Shape { thing: t.clone() }
+    let path = d.engine.path(t.schema, t.name)
+    let view_ = t.sort is .View | .Stored
+    let r = d.run("DESCRIBE ${if view_ { "VIEW" } else { "TABLE" }} ${path}", [], 0)?
+    let (name, ty, null, default, note) = (r.rows.column("name") ?? 0, r.rows.column("type") ?? 1, r.rows.column("null?") ?? 3, r.rows.column("default") ?? 4, r.rows.column("comment") ?? 9)
+    for i in 0..r.rows.count() {
+        let own = r.rows.cell(i, ty)
+        s.fields.push(Field { name: r.rows.cell(i, name), type_name: own.clone(), kind: kind_of_type(own), nullable: r.rows.cell(i, null) != "N", default: r.rows.cell(i, default), auto: r.rows.cell(i, default).starts_with("IDENTITY"), note: r.rows.cell(i, note) })
+    }
+    // What this login may not see is left out rather than getting in the way.
+    if !view_ {
+        let k = d.snow_ask("SHOW PRIMARY KEYS IN TABLE ${path}")?
+        let (col, order) = (k.rows.column("column_name") ?? 4, k.rows.column("key_sequence") ?? 5)
+        let cols: Vec<str> = []
+        for n in 1..k.rows.count() + 1 { for i in 0..k.rows.count() { if whole(k.rows.cell(i, order)) == .Some(n) { cols.push(k.rows.cell(i, col)); for j in 0..s.fields.len() { if s.fields[j].name == k.rows.cell(i, col) { s.fields[j].key = n } } } } }
+        if !cols.is_empty() { s.indexes.push(Index { name: "primary key", cols, primary: true, how: "not enforced" }) }
+        for way in ["IMPORTED", "EXPORTED"] {
+            let f = d.snow_ask("SHOW ${way} KEYS IN TABLE ${path}")?
+            let at: Vec<u64> = []
+            for c in ["fk_name", "fk_column_name", "fk_schema_name", "fk_table_name", "pk_column_name", "pk_schema_name", "pk_table_name"] { at.push(f.rows.column(c) ?? 0xFFFF) }
+            if at.any({ c => c == 0xFFFF }) { continue }
+            for i in 0..f.rows.count() {
+                if way == "IMPORTED" { add_to_bond(mut s.bonds, f.rows.cell(i, at[0]), f.rows.cell(i, at[1]), f.rows.cell(i, at[5]), f.rows.cell(i, at[6]), f.rows.cell(i, at[4])) }
+                else { add_to_bond(mut s.inbound, f.rows.cell(i, at[0]), f.rows.cell(i, at[4]), f.rows.cell(i, at[2]), f.rows.cell(i, at[3]), f.rows.cell(i, at[1])) }
+            }
+        }
+    }
+    let ddl = d.snow_ask("SELECT GET_DDL('${if view_ { "VIEW" } else { "TABLE" }}', ${d.engine.literal(path)}, TRUE)")?
+    if !ddl.rows.is_empty() { s.ddl = ddl.rows.cell(0, 0) }
+    s
+}
+
+/// The same, with a refusal as an empty answer.
+priv fn Db.snow_ask(mut d: Db, sql: str) -> Outcome needs { Line } fails { Fault } {
+    try { d.run(sql, [], 0)? } catch { f => { if f.gone || f.text == "Stopped" { fail f }; Outcome {} } }
+}

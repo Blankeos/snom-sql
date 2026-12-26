@@ -1,0 +1,371 @@
+/// BigQuery, over its REST protocol. It bills what a query looks at, whatever its LIMIT says, so tables, their
+/// columns and their first pages come from the calls that cost nothing.
+namespace snom
+
+pub struct BigDb {
+    priv web: Web
+    project: str
+    priv place: str
+    /// Where names without a dataset are looked up.
+    priv dataset: str
+    priv token: str = ""
+    /// The key file of a service account, when there is one.
+    priv account: str = ""
+    priv until: u64 = 0
+}
+
+pub fn BigDb.open(p: Profile, password: str) -> BigDb needs { Line } fails { Fault } {
+    let given = key_text(password)?
+    let account = if given.starts_with("{") { given.clone() } else { "" }
+    let project = p.database.clone()
+    if project.len() == 0 && account.len() > 0 { project = skim_word(account, skim(account)?, "project_id")? }
+    if project.len() == 0 { fail Fault { text: "Which project?", hint: "Put its id in the database field.", gone: true } }
+    let web = Web.open(if p.host.len() > 0 { p.host.clone() } else { "bigquery.googleapis.com" }, if p.port == 0 { 443 } else { p.port }, p.secure)?
+    let d = BigDb { web, project, place: p.option("location"), dataset: p.option("dataset"), token: if account.len() > 0 { "" } else { given }, account }
+    errdefer d.close()
+    let _ = d.ask("GET", "/datasets?maxResults=1", "", "")?
+    d
+}
+
+pub fn BigDb.close(move d: BigDb) needs { Line } { d.web.close() }
+
+/// Trades the account's signature for a token that lasts an hour.
+priv fn BigDb.sign_in(mut d: BigDb) needs { Line } fails { Fault } {
+    if d.account.len() == 0 || d.token.len() > 0 && std.sys.Clock.now() < d.until { return }
+    let all = skim(d.account)?
+    let mail = skim_word(d.account, all, "client_email")?
+    let pem = skim_word(d.account, all, "private_key")?
+    let to = skim_word(d.account, all, "token_uri")?
+    if to.len() == 0 { to = "https://oauth2.googleapis.com/token" }
+    if mail.len() == 0 || pem.len() == 0 { fail Fault { text: "That is not a service account's key file", hint: "It must have client_email and private_key in it.", gone: true } }
+    let .Some((scheme, rest)) = cut_at(to, "://") else { fail Fault.lost("The key file's token_uri is not an address") }
+    let place = if cut_at(rest, "/") is .Some((h, _)) { h } else { rest.clone() }
+    let host = if cut_last(place, ":") is .Some((h, _)) { h } else { place.clone() }
+    let port: u64 = if cut_last(place, ":") is .Some((_, n)) { whole(n) ?? 443 } else { 443 }
+    let near = host == "localhost" || host == "127.0.0.1"
+    // The signature is worth an hour of access, so it goes nowhere unprotected.
+    if scheme != "https" && !near { fail Fault.lost("The key file's token_uri is not safe") }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let claims = "{\"iss\":${json_text(mail)},\"scope\":\"https://www.googleapis.com/auth/bigquery\",\"aud\":${json_text(to)},\"iat\":${now},\"exp\":${now + 3600}}"
+    let word = sign_token(rsa_key(pem)?.view_of(), claims)?
+    let web = Web.open(host, port.to_u16(), if scheme == "https" { .Check } else { .Off })?
+    errdefer web.close()
+    let h = web.ask("POST", path_of(to), [("Content-Type", "application/x-www-form-urlencoded")], "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=${word}")?
+    let said = std.text.from_utf8_lossy(web.all()?.view_of())
+    if h.status != 200 { let f = web_fault(h.status, said, "Google did not take the key file."); f.gone = true; try { let why = skim_word(said, skim(said)?, "error_description")?; if why.len() > 0 { f.text = why } } catch { Fault { .. } => () }; fail f }
+    d.token = skim_word(said, skim(said)?, "access_token")?
+    d.until = std.sys.Clock.now() + 3_000_000_000_000
+    web.close()
+}
+
+/// One call. `path` comes after the project.
+priv fn BigDb.ask(mut d: BigDb, method: str, path: str, body: str, sql: str) -> std.bytes.Bytes needs { Line } fails { Fault } {
+    d.sign_in()?
+    let fields: Vec<(str, str)> = [("Content-Type", "application/json")]
+    if d.token.len() > 0 { fields.push(("Authorization", "Bearer ${d.token}")) }
+    let h = d.web.ask(method, "/bigquery/v2/projects/${percent_encode(d.project)}${path}", fields, body)?
+    let raw = d.web.all()?
+    if h.status >= 200 && h.status < 300 { return raw }
+    fail big_fault(std.text.from_utf8_lossy(raw.view_of()), h.status, sql)
+}
+
+/// `Unrecognized name: nope at [1:8]`
+pub fn big_fault(body: str, status: u64, sql: str) -> Fault {
+    let f = web_fault(status, body, "")
+    try {
+        if skim_field(body, skim(body)?, "error")? is .Some(e) {
+            if skim_field(body, e, "errors")? is .Some(list) { for x in skim_list(body, list)? { let why = skim_word(body, x, "reason")?; if why.len() > 0 { f.code = why; break } } }
+        }
+    } catch { Fault { .. } => () }
+    big_place(mut f, sql)
+    if status == 401 { f.hint = "The password is an access token, or a service account's key file: its text, or the path to it." }
+    f
+}
+
+priv fn big_place(mut f: Fault, sql: str) {
+    for mark in [" at [", " [at "] {
+        if cut_last(f.text, mark) is .Some((text, place)) {
+            if !place.ends_with("]") { continue }
+            if cut_at(place[0..place.len() - 1], ":") is .Some((line, col)) {
+                if sql.len() > 0 && whole(line) is .Some(l) { f.at = place_in(sql, l, whole(col) ?? 1); f.text = text }
+                return
+            }
+        }
+    }
+}
+
+pub fn big_body(sql: str, args: Vec<Option<str>>, take: u64, dataset: str, project: str, place: str) -> str {
+    let s = "{\"query\":${json_text(sql)},\"useLegacySql\":false,\"timeoutMs\":2000,\"maxResults\":${take},\"formatOptions\":{\"useInt64Timestamp\":true}"
+    if dataset.len() > 0 { s.push(",\"defaultDataset\":{\"projectId\":${json_text(project)},\"datasetId\":${json_text(dataset)}}") }
+    if place.len() > 0 { s.push(",\"location\":${json_text(place)}") }
+    if !args.is_empty() {
+        s.push(",\"parameterMode\":\"POSITIONAL\",\"queryParameters\":[")
+        for i in 0..args.len() {
+            if i > 0 { s.push(",") }
+            s.push("{\"parameterType\":{\"type\":\"STRING\"},\"parameterValue\":{\"value\":${if args[i] is .Some(v) { json_text(v) } else { "null" }}}}")
+        }
+        s.push("]")
+    }
+    s.push("}")
+    s
+}
+
+pub fn BigDb.run(mut d: BigDb, sql: str, args: Vec<Option<str>>, limit: u64) -> Outcome needs { Line } fails { Fault } {
+    let got = Outcome { sql: sql.clone() }
+    if first_word(sql).len() == 0 { return got }
+    let take = if limit > 0 { std.num.min<u64>(limit + 1, 10000) } else { 10000 }
+    let raw = try { d.ask("POST", "/queries", big_body(sql, args, take, d.dataset, d.project, d.place), sql)? } catch { f => { if f.text == "Stopped" { fail Fault { text: "Stopped" } }; fail f } }
+    let job = ""
+    let place = d.place.clone()
+    let ready = false
+    let fields: Vec<BigField> = []
+    while true {
+        let b: [u8] = raw.view_of()
+        let all = skim(b)?
+        if skim_field(b, all, "jobReference")? is .Some(j) { job = skim_word(b, j, "jobId")?; let at = skim_word(b, j, "location")?; if at.len() > 0 { place = at } }
+        let next = ""
+        let done = skim_word(b, all, "jobComplete")? == "true"
+        if done {
+            if !ready && skim_field(b, all, "schema")? is .Some(s) { fields = big_fields(b, s)?; got.rows = Rows.new(big_columns(fields)); ready = true }
+            if skim_field(b, all, "rows")? is .Some(list) { for row in skim_list(b, list)? { if limit > 0 && got.rows.count() >= limit { got.rows.more = true; break }; big_row(b, row, fields, mut got.rows)? } }
+            let n = skim_word(b, all, "numDmlAffectedRows")?
+            if n.len() > 0 { got.changed = whole(n) }
+            let read = whole(skim_word(b, all, "totalBytesProcessed")?) ?? 0
+            if read > 0 { got.note = "${size_text(read)} read" }
+            next = skim_word(b, all, "pageToken")?
+            if next.len() == 0 || got.rows.more { break }
+        }
+        if job.len() == 0 { fail Fault.odd("a query without a job") }
+        let target = "/queries/${percent_encode(job)}?timeoutMs=10000&maxResults=${take}&formatOptions.useInt64Timestamp=true"
+        if place.len() > 0 { target = "${target}&location=${percent_encode(place)}" }
+        if next.len() > 0 { target = "${target}&pageToken=${percent_encode(next)}" }
+        raw = try { d.ask("GET", target, "", sql)? } catch { f => { if f.text == "Stopped" { d.cancel(job, place); fail Fault { text: "Stopped" } }; fail f } }
+    }
+    if got.rows.cols.is_empty() && got.note.len() == 0 { got.note = "Done" }
+    got
+}
+
+/// Tells the server to give up on a job, so that it stops costing.
+priv fn BigDb.cancel(mut d: BigDb, job: str, place: str) needs { Line } {
+    let target = "/jobs/${percent_encode(job)}/cancel${if place.len() > 0 { "?location=${percent_encode(place)}" } else { "" }}"
+    provide { Stop.Never } { try { let _ = d.ask("POST", target, "", "")?; () } catch { Fault { .. } => () } }
+}
+
+/// 1536 as `1.5 KB`.
+pub fn size_text(n: u64) -> str {
+    if n < 1024 { return "${n} B" }
+    let size = n.to_f64()
+    let at: u64 = 0
+    let names = ["B", "KB", "MB", "GB", "TB", "PB"]
+    while size >= 1024.0 && at < 5 { size = size / 1024.0; at += 1 }
+    let tenths = (size * 10.0).to_u64()
+    if tenths % 10 == 0 { "${tenths / 10} ${names[at]}" } else { "${tenths / 10}.${tenths % 10} ${names[at]}" }
+}
+
+/// One column, as the server describes it.
+pub struct BigField { name: str, ty: str, list: bool = false, solid: bool = false, note: str = "", default: str = "", inner: Vec<BigField> = [] }
+
+pub fn big_fields(b: [u8], schema: Bit) -> Vec<BigField> fails { Fault } {
+    let out: Vec<BigField> = []
+    let .Some(list) = skim_field(b, schema, "fields")? else { return out }
+    for f in skim_list(b, list)? {
+        let raw = skim_word(b, f, "type")?
+        let ty = match raw { "INTEGER" => "INT64", "FLOAT" => "FLOAT64", "BOOLEAN" => "BOOL", "RECORD" => "STRUCT", _ => raw.clone() }
+        // `NUMERIC(10, 2)` says its size apart.
+        let size = skim_word(b, f, "precision")?
+        let scale = skim_word(b, f, "scale")?
+        if size.len() == 0 { size = skim_word(b, f, "maxLength")? }
+        if size.len() > 0 { ty = "${ty}(${size}${if scale.len() > 0 { ", ${scale}" } else { "" }})" }
+        let mode = skim_word(b, f, "mode")?
+        let inner = big_fields(b, f)?
+        if ty == "STRUCT" {
+            let parts: Vec<str> = []
+            for x in inner { parts.push("${x.name} ${x.type_name()}") }
+            ty = "STRUCT<${std.text.join(parts, ", ")}>"
+        }
+        out.push(BigField { name: skim_word(b, f, "name")?, ty, list: mode == "REPEATED", solid: mode == "REQUIRED", note: skim_word(b, f, "description")?, default: skim_word(b, f, "defaultValueExpression")?, inner })
+    }
+    out
+}
+
+pub fn BigField.type_name(f: BigField) -> str { if f.list { "ARRAY<${f.ty}>" } else { f.ty.clone() } }
+
+priv fn BigField.kind(f: BigField) -> u8 { kind_of_type(f.type_name()) }
+
+priv fn big_columns(fields: Vec<BigField>) -> Vec<Column> {
+    let cols: Vec<Column> = []
+    for f in fields { cols.push(Column { name: f.name.clone(), type_name: f.type_name(), kind: f.kind() }) }
+    cols
+}
+
+/// `{"f": [{"v": "1"}, …]}` into the grid.
+pub fn big_row(b: [u8], v: Bit, fields: Vec<BigField>, mut rows: Rows) fails { Fault } {
+    let .Some(list) = skim_field(b, v, "f")? else { fail Fault.odd("a row without cells") }
+    let cells = skim_list(b, list)?
+    for i in 0..fields.len() {
+        if i >= cells.len() { rows.put_null(); continue }
+        let .Some(x) = skim_field(b, cells[i], "v")? else { rows.put_null(); continue }
+        if b[x.from] == 'n' { rows.put_null(); continue }
+        let f: view BigField = fields[i]
+        if f.list || !f.inner.is_empty() { let s = ""; big_nested(b, x, f, f.list, mut s)?; rows.put_str(JSON, s) }
+        else if f.kind() == BYTES { rows.put_bytes(base64_bytes(skim_text(b, x)).view_of()) }
+        else if f.ty == "TIMESTAMP" { rows.put_str(TIME, big_time(skim_text(b, x))) }
+        else { rows.put_str(f.kind(), skim_text(b, x)) }
+    }
+}
+
+/// A list or a struct, as the JSON a person would expect.
+priv fn big_nested(b: [u8], v: Bit, f: BigField, list: bool, mut out: str) fails { Fault } {
+    if b[v.from] == 'n' { out.push("null"); return }
+    if list {
+        out.push("[")
+        let n: u64 = 0
+        for x in skim_list(b, v)? {
+            if n > 0 { out.push(", ") }
+            n += 1
+            if skim_field(b, x, "v")? is .Some(one) { big_nested(b, one, f, false, mut out)? } else { out.push("null") }
+        }
+        out.push("]")
+        return
+    }
+    if f.inner.is_empty() {
+        let text = skim_text(b, v)
+        let kind = kind_of_type(f.ty)
+        if f.ty == "TIMESTAMP" { text = big_time(text) }
+        if (kind == NUMBER || kind == BOOL || f.ty == "JSON") && json_ok(text) { out.push(text) } else { push_json_text(mut out, text) }
+        return
+    }
+    let cells = if skim_field(b, v, "f")? is .Some(c) { skim_list(b, c)? } else { [] }
+    out.push("{")
+    for i in 0..f.inner.len() {
+        if i > 0 { out.push(", ") }
+        push_json_text(mut out, f.inner[i].name)
+        out.push(": ")
+        let cell: Option<Bit> = if i < cells.len() { skim_field(b, cells[i], "v")? } else { .None }
+        if cell is .Some(x) { big_nested(b, x, f.inner[i], f.inner[i].list, mut out)? } else { out.push("null") }
+    }
+    out.push("}")
+}
+
+/// `-5.25` seconds as whole seconds and the nanoseconds after them: -6 and 750000000.
+pub fn seconds_of(text: str) -> Option<(i64, u64)> {
+    let (s, part) = if cut_at(text, ".") is .Some((a, b)) { (a, b) } else { (text.clone(), "") }
+    let seconds = try { std.num.parse_i64(s)? } catch { _ => return .None }
+    let digits = part.clone()
+    while digits.len() < 9 { digits.push("0") }
+    let .Some(nanos) = whole(digits[0..9].clone()) else { return .None }
+    .Some(if text.starts_with("-") && nanos > 0 { (seconds - 1, 1_000_000_000 - nanos) } else { (seconds, nanos) })
+}
+
+/// Microseconds since 1970, or seconds with a fraction from servers that know nothing better.
+pub fn big_time(text: str) -> str {
+    if text.contains(".") { return if seconds_of(text) is .Some((s, n)) { nano_date(s, n) } else { text.clone() } }
+    let micros = try { std.num.parse_i64(text)? } catch { _ => return text.clone() }
+    let seconds = micros.div_floor(1_000_000)
+    nano_date(seconds, (micros - seconds * 1_000_000).to_u64() * 1000)
+}
+
+pub fn BigDb.things(mut d: BigDb) -> Vec<Thing> needs { Line } fails { Fault } {
+    let out: Vec<Thing> = []
+    for set in d.names("/datasets?maxResults=1000", "datasets", "datasetReference", "datasetId")? {
+        let from = ""
+        while true {
+            let raw = d.ask("GET", "/datasets/${percent_encode(set)}/tables?maxResults=1000${if from.len() > 0 { "&pageToken=${percent_encode(from)}" } else { "" }}", "", "")?
+            let b: [u8] = raw.view_of()
+            let all = skim(b)?
+            if skim_field(b, all, "tables")? is .Some(list) {
+                for x in skim_list(b, list)? {
+                    let .Some(r) = skim_field(b, x, "tableReference")? else { continue }
+                    let sort: Sort = match skim_word(b, x, "type")? { "VIEW" => .View, "MATERIALIZED_VIEW" => .Stored, "EXTERNAL" => .Foreign, _ => .Table }
+                    out.push(Thing { schema: set.clone(), name: skim_word(b, r, "tableId")?, sort })
+                }
+            }
+            from = skim_word(b, all, "nextPageToken")?
+            if from.len() == 0 { break }
+        }
+    }
+    out
+}
+
+/// One name from each entry of a list that comes in pages.
+priv fn BigDb.names(mut d: BigDb, path: str, list: str, inside: str, name: str) -> Vec<str> needs { Line } fails { Fault } {
+    let out: Vec<str> = []
+    let from = ""
+    while true {
+        let raw = d.ask("GET", "${path}${if from.len() > 0 { "&pageToken=${percent_encode(from)}" } else { "" }}", "", "")?
+        let b: [u8] = raw.view_of()
+        let all = skim(b)?
+        if skim_field(b, all, list)? is .Some(l) { for x in skim_list(b, l)? { if skim_field(b, x, inside)? is .Some(r) { out.push(skim_word(b, r, name)?) } } }
+        from = skim_word(b, all, "nextPageToken")?
+        if from.len() == 0 { break }
+    }
+    out
+}
+
+priv fn big_table(t: Thing) -> str { "/datasets/${percent_encode(t.schema)}/tables/${percent_encode(t.name)}" }
+
+pub fn BigDb.shape(mut d: BigDb, t: Thing) -> Shape needs { Line } fails { Fault } {
+    let s = Shape { thing: t.clone() }
+    let raw = d.ask("GET", big_table(t), "", "")?
+    let b: [u8] = raw.view_of()
+    let all = skim(b)?
+    if skim_field(b, all, "schema")? is .Some(v) {
+        for f in big_fields(b, v)? { s.fields.push(Field { name: f.name.clone(), type_name: f.type_name(), kind: f.kind(), nullable: !f.solid, default: f.default.clone(), note: f.note.clone() }) }
+    }
+    if skim_field(b, all, "tableConstraints")? is .Some(c) {
+        if skim_field(b, c, "primaryKey")? is .Some(k) {
+            if skim_field(b, k, "columns")? is .Some(list) {
+                let n: u64 = 0
+                let names: Vec<str> = []
+                for x in skim_list(b, list)? { n += 1; let name = skim_text(b, x); for i in 0..s.fields.len() { if s.fields[i].name == name { s.fields[i].key = n } }; names.push(name) }
+                s.indexes.push(Index { name: "primary key", cols: names, primary: true, how: "not enforced" })
+            }
+        }
+        if skim_field(b, c, "foreignKeys")? is .Some(list) {
+            for x in skim_list(b, list)? {
+                let .Some(to) = skim_field(b, x, "referencedTable")? else { continue }
+                let bond = Bond { name: skim_word(b, x, "name")?, cols: [], schema: skim_word(b, to, "datasetId")?, table: skim_word(b, to, "tableId")?, to_cols: [] }
+                if skim_field(b, x, "columnReferences")? is .Some(cols) { for y in skim_list(b, cols)? { bond.cols.push(skim_word(b, y, "referencingColumn")?); bond.to_cols.push(skim_word(b, y, "referencedColumn")?) } }
+                s.bonds.push(bond)
+            }
+        }
+    }
+    let notes: Vec<str> = []
+    if skim_field(b, all, "timePartitioning")? is .Some(p) { let field = skim_word(b, p, "field")?; notes.push("partitioned by ${if field.len() > 0 { field } else { "arrival" }}, ${std.text.ascii_lower_str(skim_word(b, p, "type")?)}") }
+    if skim_field(b, all, "rangePartitioning")? is .Some(p) { notes.push("partitioned by ${skim_word(b, p, "field")?}") }
+    if skim_field(b, all, "clustering")? is .Some(p) { if skim_field(b, p, "fields")? is .Some(list) { let names: Vec<str> = []; for x in skim_list(b, list)? { names.push(skim_text(b, x)) }; notes.push("clustered by ${std.text.join(names, ", ")}") } }
+    s.note = std.text.join(notes, "; ")
+    for part in ["view", "materializedView"] {
+        if skim_field(b, all, part)? is .Some(v) { s.ddl = "CREATE ${if part == "view" { "" } else { "MATERIALIZED " }}VIEW ${Engine.BigQuery.path(t.schema, t.name)} AS\n${skim_word(b, v, "query")?}" }
+    }
+    s
+}
+
+/// A table's first pages, read without a query and so without a bill.
+pub fn BigDb.browse(mut d: BigDb, a: Ask) -> Outcome needs { Line } fails { Fault } {
+    let shape = d.ask("GET", big_table(a.thing), "", "")?
+    let s: [u8] = shape.view_of()
+    let fields = if skim_field(s, skim(s)?, "schema")? is .Some(v) { big_fields(s, v)? } else { [] }
+    let got = Outcome { rows: Rows.new(big_columns(fields)) }
+    let from = ""
+    while true {
+        let left = a.limit + 1 - got.rows.count()
+        let raw = d.ask("GET", "${big_table(a.thing)}/data?maxResults=${left}&formatOptions.useInt64Timestamp=true${if from.len() > 0 { "&pageToken=${percent_encode(from)}" } else { "&startIndex=${a.offset}" }}", "", "")?
+        let b: [u8] = raw.view_of()
+        let all = skim(b)?
+        let n: u64 = 0
+        if skim_field(b, all, "rows")? is .Some(list) { for row in skim_list(b, list)? { n += 1; big_row(b, row, fields, mut got.rows)? } }
+        from = skim_word(b, all, "pageToken")?
+        if from.len() == 0 || n == 0 || got.rows.count() > a.limit { break }
+    }
+    got.rows.more = got.rows.count() > a.limit
+    if got.rows.more { got.rows.cut(a.limit) }
+    got
+}
+
+/// How many bytes a filter would have to read through.
+pub fn BigDb.weight(mut d: BigDb, t: Thing) -> u64 needs { Line } fails { Fault } {
+    let raw = d.ask("GET", big_table(t), "", "")?
+    let b: [u8] = raw.view_of()
+    whole(skim_word(b, skim(b)?, "numBytes")?) ?? 0
+}

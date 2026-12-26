@@ -1,0 +1,24 @@
+namespace snom
+
+/// Shaped like an RSA key, with numbers far too small to be one: version 0, then 1 to 8.
+priv const TOY: str = "MBsCAQACAQECAQICAQMCAQQCAQUCAQYCAQcCAQg="
+
+test "both wrappings of an RSA key hold the same key" {
+    let bare = rsa_key("-----BEGIN RSA PRIVATE KEY-----\n${TOY}\n-----END RSA PRIVATE KEY-----\n")?
+    assert bare.len() == 29
+    let wrapped: Vec<u8> = [0x30, 0x31, 0x02, 0x01, 0x00, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00, 0x04, 0x1d]
+    for b in bare { wrapped.push(b) }
+    let again = rsa_key("-----BEGIN PRIVATE KEY-----\r\n${std.enc.base64_str(wrapped.view_of(), .Standard)}\r\n-----END PRIVATE KEY-----")?
+    assert again == bare
+}
+
+test "keys that cannot be used say why" {
+    let why = try { let _ = rsa_key("-----BEGIN ENCRYPTED PRIVATE KEY-----\nAA==\n-----END ENCRYPTED PRIVATE KEY-----")?; "" } catch { f => f.hint }
+    assert why.contains("nocrypt")
+    for bad in ["", "-----BEGIN PRIVATE KEY-----\nMIID\n-----END PRIVATE KEY-----", "-----BEGIN PRIVATE KEY-----\nMAA=\n-----END PRIVATE KEY-----"] {
+        let refused = try { let _ = rsa_key(bad)?; false } catch { Fault { .. } => true }
+        assert refused
+    }
+}
+
+test "Base64 for URLs" { assert base64_url([0xfb, 0xff, 0x00]) == "-_8A" }

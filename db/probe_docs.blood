@@ -339,3 +339,62 @@ priv fn probe_dynamo(mut d: Db) needs { Line, std.sys.Stdio } fails { Fault } {
     let _ = d.run("DeleteTable {\"TableName\": \"snom_probe\"}", none, 0)?
     say("  ok cleaned up")
 }
+
+/// BigQuery needs a dataset called `shop`.
+priv fn probe_big(mut d: Db) needs { Line, std.sys.Stdio } fails { Fault } {
+    let none: Vec<Option<str>> = []
+    try { let _ = d.run("DROP TABLE shop.snom_probe", none, 0)? } catch { f => if f.gone { fail f } }
+    let _ = d.run("CREATE TABLE shop.snom_probe (id INT64 NOT NULL, words STRING, price BIGNUMERIC, seen TIMESTAMP, tags ARRAY<STRING>, box STRUCT<a INT64, b STRING>, raw BYTES, j JSON, PRIMARY KEY (id) NOT ENFORCED)", none, 0)?
+    let seen: Option<Thing> = .None
+    for x in d.things()? { if x.name == "snom_probe" { seen = .Some(x.clone()) } }
+    let .Some(thing) = seen else { fail Fault.of("the new table is not in the list") }
+    let shape = d.shape(thing)?
+    let kinds: Vec<str> = []
+    for f in shape.fields { kinds.push("${f.name} ${f.type_name}") }
+    say("  ok shape: ${std.text.join(kinds, ", ")}; key ${std.text.join(shape.keys(), ", ")}\n${shape.ddl}")
+    let cols: Vec<Column> = []
+    for f in shape.fields { cols.push(Column { name: f.name.clone(), type_name: f.type_name.clone(), kind: f.kind }) }
+    let target = Target { engine: .BigQuery, schema: "shop", table: "snom_probe", cols, keys: [0] }
+    let odd = "it's \"né\" 雪\\ $$1 ? --;"
+    let draft = Draft {}
+    draft.fresh.push([.Text { text: "9007199254740993" }, .Text { text: odd.clone() }, .Text { text: "12345678.0123456789" }, .Text { text: "2026-02-03 04:05:06.789" }, .Text { text: "[\"a\", \"b\"]" }, .Default, .Text { text: "0x00ff" }, .Text { text: "{\"a\": 1}" }])
+    draft.fresh.push([.Text { text: "2" }, .Null, .Null, .Null, .Default, .Default, .Null, .Null])
+    draft.fresh.push([.Text { text: "3" }, .Text { text: "" }, .Text { text: "-1" }, .Null, .Default, .Default, .Null, .Null])
+    let orders = draft.orders(target, Rows {})?
+    say("    ${orders[0].preview(.BigQuery)}")
+    let _ = d.apply(orders)?
+    let bare = d.page(Ask { thing: thing.clone(), limit: 2 }, shape)?
+    let rest = d.page(Ask { thing: thing.clone(), limit: 2, offset: 2 }, shape)?
+    expect(bare.rows.count() == 2 && bare.rows.more, "a page read without a query")?
+    // The emulator always starts from the first row; the real service does not.
+    if rest.rows.count() == 1 { say("  ok the second page") } else { say("  -- this server ignores where a page starts") }
+    let all = d.page(Ask { thing: thing.clone(), sorts: [By { col: "id", down: true }] }, shape)?
+    grid(all)
+    expect(all.rows.cell(0, 0) == "9007199254740993" && all.rows.cell(0, 1) == odd && all.rows.cell(0, 2) == "12345678.0123456789", "digits, quotes and snow survive")?
+    expect(all.rows.cell(0, 3) == "2026-02-03T04:05:06.789Z" && all.rows.cell(0, 4) == "[\"a\", \"b\"]" && all.rows.cell(0, 6) == "0x00ff", "a time, a list and bytes")?
+    let tries: Vec<(Filter, u64)> = [
+        (Filter { col: "words", op: .Has, text: "NÉ" }, 1), (Filter { col: "words", op: .Has, text: "\\ $$1" }, 1), (Filter { col: "words", op: .Has, text: "%" }, 0), (Filter { col: "id", op: .In, text: "2, 3" }, 2), (Filter { col: "id", op: .Is, text: "9007199254740993" }, 1)
+        (Filter { col: "price", op: .More, text: "-2" }, 2), (Filter { col: "price", op: .Null }, 1), (Filter { col: "seen", op: .Less, text: "2026-03-01" }, 1), (Filter { col: "raw", op: .Is, text: "0x00ff" }, 1)
+    ]
+    for one in tries {
+        let ask = Ask { thing: thing.clone(), filters: [Filter { col: one.0.col.clone(), op: one.0.op, text: one.0.text.clone() }] }
+        let n = d.page(ask, shape)?.rows.count()
+        let m = d.count(ask, shape)?
+        expect(n == one.1 && m == n, "${one.0.col} ${one.0.op.word()} ${one.0.text}: ${n}")?
+    }
+    let change = Draft {}
+    change.set(all.rows, 2, 1, .Text { text: "changed" })
+    change.toggle_gone(1)
+    let _ = d.apply(change.orders(target, all.rows)?)?
+    let after = d.page(Ask { thing: thing.clone(), sorts: [By { col: "id" }] }, shape)?
+    expect(after.rows.count() == 2 && after.rows.cell(0, 1) == "changed", "one changed, one removed")?
+    let refused = try { let _ = d.apply(change.orders(target, all.rows)?)?; false } catch { f => { say("    ${f.text}"); true } }
+    expect(refused, "a row that is gone is noticed")?
+    let wrong = try { let _ = d.run("SELECT\n  nothing_here FROM shop.snom_probe", none, 10)?; Fault.of("") } catch { f => f }
+    expect(wrong.at == 10 && !wrong.gone, "a mistake, with its place: ${wrong.text} [${wrong.code}]")?
+    let many = d.run("SELECT n FROM UNNEST(GENERATE_ARRAY(1, 25000)) AS n", none, 0)?
+    let few = d.run("SELECT n FROM UNNEST(GENERATE_ARRAY(1, 25000)) AS n", none, 100)?
+    expect(many.rows.count() == 25000 && few.rows.count() == 100 && few.rows.more, "a long result, and a limit")?
+    let _ = d.run("DROP TABLE shop.snom_probe", none, 0)?
+    say("  ok cleaned up")
+}

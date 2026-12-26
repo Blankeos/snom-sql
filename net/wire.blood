@@ -35,6 +35,8 @@ pub shareable extern service MacTls {
     fn close(h: u64) = "snom_tls_close"
     /// Ends TLS and leaves the socket as it is.
     fn drop(h: u64) = "snom_tls_drop"
+    /// Signs `text` with an RSA key. The signature's length, or 0 when the key is no good.
+    fn sign(key: [u8], text: [u8], mut into: [u8]) -> u64 = "snom_rsa_sign"
 }
 
 /// How much of the server's identity to check.

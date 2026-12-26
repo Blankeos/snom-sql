@@ -1,0 +1,78 @@
+/// Snowflake and BigQuery cannot be run here, so what their documentation shows is read instead.
+namespace snom
+
+test "Snowflake's names, accounts and USE" {
+    assert snow_name("shop") == "SHOP"
+    assert snow_name("\"Sh\"\"op\"") == "Sh\"op"
+    assert snow_account("myorg-acc.snowflakecomputing.com") == "MYORG-ACC"
+    assert snow_use("USE shop") == ("database", ["SHOP"])
+    assert snow_use("use schema shop.\"In\"") == ("schema", ["SHOP", "In"])
+    assert snow_use("USE a.b;") == ("schema", ["A", "B"])
+    assert snow_use("USE WAREHOUSE wh") == ("warehouse", ["WH"])
+}
+
+test "a Snowflake result becomes rows" {
+    let b = "{\"resultSetMetaData\":{\"numRows\":1,\"rowType\":[{\"name\":\"N\",\"type\":\"fixed\",\"precision\":38,\"scale\":2},{\"name\":\"D\",\"type\":\"date\"},{\"name\":\"T\",\"type\":\"time\"},{\"name\":\"A\",\"type\":\"timestamp_ntz\"},{\"name\":\"Z\",\"type\":\"timestamp_tz\"},{\"name\":\"B\",\"type\":\"binary\"},{\"name\":\"V\",\"type\":\"variant\"},{\"name\":\"X\",\"type\":\"text\"}]},\"data\":[[\"1.50\",\"18262\",\"82919.000000000\",\"1611871777.123456789\",\"1616173619.000000000 1500\",\"00FF\",\"{\\\"a\\\":1}\",null]]}"
+    let all = skim(b)?
+    let .Some(meta) = skim_field(b, all, "resultSetMetaData")? else { fail Fault.of("no meta") }
+    let types = snow_types(b, meta)?
+    let cols: Vec<Column> = []
+    for t in types { cols.push(Column { name: t.name.clone() }) }
+    let rows = Rows.new(move cols)
+    let .Some(list) = skim_field(b, all, "data")? else { fail Fault.of("no data") }
+    for r in skim_list(b, list)? { snow_row(b, r, types, mut rows)? }
+    assert rows.cell(0, 0) == "1.50"
+    assert rows.cell(0, 1) == "2020-01-01"
+    assert rows.cell(0, 2) == "23:01:59"
+    assert rows.cell(0, 3) == "2021-01-28 22:09:37.123456789"
+    assert rows.cell(0, 4) == "2021-03-19T18:06:59+01:00"
+    assert rows.cell(0, 5) == "0x00ff"
+    assert rows.kind(0, 6) == JSON
+    assert rows.is_null(0, 7)
+}
+
+test "times before 1970" {
+    assert seconds_of("-5.25") == .Some((-6, 750_000_000))
+    assert snow_text("TIMESTAMP_NTZ", "-0.500000000") == "1969-12-31 23:59:59.500"
+    assert snow_text("DATE", "-1") == "1969-12-31"
+    assert big_time("-1") == "1969-12-31T23:59:59.999999Z"
+    assert big_time("1770091506789000") == "2026-02-03T04:05:06.789Z"
+}
+
+test "a Snowflake refusal points into the statement" {
+    let f = snow_fault("{\"code\":\"000904\",\"message\":\"SQL compilation error: error line 1 at position 7\\ninvalid identifier 'NOPE'\",\"sqlState\":\"42000\"}", 422, "SELECT nope")
+    assert f.text == "invalid identifier 'NOPE'"
+    assert f.at == 8
+    assert f.code == "000904"
+}
+
+test "what Snowflake is asked" {
+    assert snow_body("select ?", [.Some("a"), .None], [("database", "D"), ("role", "")]) == "{\"statement\":\"select ?\",\"resultSetMetaData\":{\"format\":\"jsonv2\"},\"database\":\"D\",\"bindings\":{\"1\":{\"type\":\"TEXT\",\"value\":\"a\"},\"2\":{\"type\":\"TEXT\",\"value\":null}}}"
+}
+
+test "BigQuery's types and nested cells" {
+    let b = "{\"schema\":{\"fields\":[{\"name\":\"n\",\"type\":\"NUMERIC\",\"mode\":\"REQUIRED\",\"precision\":\"10\",\"scale\":\"2\"},{\"name\":\"s\",\"type\":\"RECORD\",\"mode\":\"REPEATED\",\"fields\":[{\"name\":\"a\",\"type\":\"INTEGER\"},{\"name\":\"at\",\"type\":\"TIMESTAMP\"}]}]},\"rows\":[{\"f\":[{\"v\":\"1.50\"},{\"v\":[{\"v\":{\"f\":[{\"v\":\"1\"},{\"v\":\"0\"}]}},{\"v\":{\"f\":[{\"v\":null},{\"v\":null}]}}]}]}]}"
+    let all = skim(b)?
+    let .Some(schema) = skim_field(b, all, "schema")? else { fail Fault.of("no schema") }
+    let fields = big_fields(b, schema)?
+    assert fields[0].type_name() == "NUMERIC(10, 2)"
+    assert fields[1].type_name() == "ARRAY<STRUCT<a INT64, at TIMESTAMP>>"
+    let rows = Rows.new([Column { name: "n" }, Column { name: "s" }])
+    let .Some(list) = skim_field(b, all, "rows")? else { fail Fault.of("no rows") }
+    for r in skim_list(b, list)? { big_row(b, r, fields, mut rows)? }
+    assert rows.cell(0, 0) == "1.50"
+    assert rows.cell(0, 1) == "[{\"a\": 1, \"at\": \"1970-01-01T00:00:00Z\"}, {\"a\": null, \"at\": null}]"
+}
+
+test "a BigQuery refusal points into the statement" {
+    let f = big_fault("{\"error\":{\"code\":400,\"message\":\"Unrecognized name: nope at [2:3]\",\"errors\":[{\"reason\":\"invalidQuery\"}]}}", 400, "SELECT\n  nope")
+    assert f.text == "Unrecognized name: nope"
+    assert f.code == "invalidQuery"
+    assert f.at == 10
+}
+
+test "sizes" {
+    assert size_text(1023) == "1023 B"
+    assert size_text(1536) == "1.5 KB"
+    assert size_text(10 * 1024 * 1024) == "10 MB"
+}

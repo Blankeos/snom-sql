@@ -23,7 +23,6 @@ priv fn like(e: Engine, name: str, slot: str, not: bool) -> str {
     let speech = e.traits().speech
     // ClickHouse has no ESCAPE. Its backslash is the escape already.
     if speech is .Click { return "${as_text(e, name)} ${n}ILIKE ${slot}" }
-    if speech is .Big { return "LOWER(${as_text(e, name)}) ${n}LIKE LOWER(${slot})" }
     // TiDB compares text byte by byte unless it is told not to.
     if speech is .Pg | .Duck | .Snow || e is .TiDb { return "${as_text(e, name)} ${n}ILIKE ${slot} ESCAPE '!'" }
     // Firebird must be told the type of a slot inside a function.
@@ -33,7 +32,7 @@ priv fn like(e: Engine, name: str, slot: str, not: bool) -> str {
 }
 
 priv fn like_arg(e: Engine, before: str, text: str, after: str) -> str {
-    if e.traits().speech is .Click | .Big { return "${before}${text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")}${after}" }
+    if e.traits().speech is .Click { return "${before}${text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")}${after}" }
     "${before}${like_text(text)}${after}"
 }
 
@@ -52,6 +51,13 @@ pub fn condition(e: Engine, filters: Vec<Filter>, fields: Vec<Field>, extra: str
         if math.len() > 0 {
             let slot = give(e, ty, kind_of_type(ty), f.text, mut args)
             parts.push("${name} ${math} ${slot}")
+            continue
+        }
+        // BigQuery can look for a text as it is, so nothing in it needs to be escaped.
+        if e is .BigQuery && f.op is .Has | .HasNot | .Starts | .Ends {
+            args.push(.Some(f.text.clone()))
+            let (all, one) = ("LOWER(${as_text(e, name)})", "LOWER(${e.slot(args.len())})")
+            parts.push(match f.op { .Starts => "STARTS_WITH(${all}, ${one})", .Ends => "ENDS_WITH(${all}, ${one})", .Has => "STRPOS(${all}, ${one}) > 0", _ => "STRPOS(${all}, ${one}) = 0" })
             continue
         }
         match f.op {

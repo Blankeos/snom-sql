@@ -1,0 +1,92 @@
+/// Signed tokens: how a program with a private key says who it is, to Google and to Snowflake.
+namespace snom
+
+/// Base64 as URLs take it, without the signs that fill it up.
+pub fn base64_url(b: [u8]) -> str { std.enc.base64_str(b, .Standard).replace("+", "-").replace("/", "_").replace("=", "").clone() }
+
+/// The bytes between a PEM file's first and last line.
+pub fn pem_bytes(text: str) -> Vec<u8> {
+    let out = ""
+    let inside = false
+    for line in text.replace("\r", "").split("\n") {
+        let l = line.trim()
+        if l.starts_with("-----BEGIN") { inside = true; continue }
+        if l.starts_with("-----END") { break }
+        if inside { out.push(l) }
+    }
+    base64_bytes(out)
+}
+
+/// The next piece of DER: its kind, and where its content starts and ends.
+priv fn der_next(b: [u8], at: u64) -> (u8, Bit) fails { Fault } {
+    if at + 2 > b.len() { fail Fault.of("The private key stops early") }
+    let n = b[at + 1].to_u64()
+    let from = at + 2
+    if n >= 128 {
+        let size = n - 128
+        if size == 0 || size > 4 || from + size > b.len() { fail Fault.of("The private key cannot be read") }
+        n = 0
+        for i in 0..size { n = n * 256 + b[from + i].to_u64() }
+        from += size
+    }
+    if n > b.len() - from { fail Fault.of("The private key stops early") }
+    (b[at], Bit { from, to: from + n })
+}
+
+/// The bare RSA key inside a PEM text, whichever of the two usual wrappings it has.
+pub fn rsa_key(pem: str) -> Vec<u8> fails { Fault } {
+    if pem.contains("ENCRYPTED") { fail Fault { text: "This private key is locked with a passphrase", hint: "Make an unlocked copy: openssl pkcs8 -in key.p8 -nocrypt …" } }
+    let raw = pem_bytes(pem)
+    let b: [u8] = raw.view_of()
+    let (kind, all) = der_next(b, 0)?
+    if kind != 0x30 { fail Fault.of("That is not a private key") }
+    let (_, version) = der_next(b, all.from)?
+    let (second, inner) = der_next(b, version.to)?
+    // PKCS#1 goes on with its first number; PKCS#8 says what kind of key it wraps.
+    if second == 0x02 { return raw }
+    let (third, key) = der_next(b, inner.to)?
+    if second != 0x30 || third != 0x04 { fail Fault.of("That is not an RSA private key") }
+    b[key.from..key.to].to_vec()
+}
+
+priv fn der_wrap(kind: u8, content: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [kind]
+    let n = content.len()
+    if n < 128 { out.push(n.to_u8()) } else if n < 256 { out.push(0x81); out.push(n.to_u8()) } else { out.push(0x82); out.push((n >> 8).to_u8()); out.push((n & 255).to_u8()) }
+    for c in content { out.push(c) }
+    out
+}
+
+/// `SHA256:…` over the public half of a key, as Snowflake shows it in DESCRIBE USER.
+pub fn key_print(key: [u8]) -> str fails { Fault } {
+    let (_, all) = der_next(key, 0)?
+    let (_, version) = der_next(key, all.from)?
+    let (_, modulus) = der_next(key, version.to)?
+    let (_, power) = der_next(key, modulus.to)?
+    let two_numbers = der_wrap(0x30, key[version.to..power.to])
+    let bits: Vec<u8> = [0]
+    for c in two_numbers { bits.push(c) }
+    // rsaEncryption, without parameters.
+    let whole_key: Vec<u8> = [0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00]
+    for c in der_wrap(0x03, bits.view_of()) { whole_key.push(c) }
+    let print = std.crypto.sha256(der_wrap(0x30, whole_key.view_of()).view_of())
+    "SHA256:${std.enc.base64_str(print, .Standard)}"
+}
+
+/// A token that says `claims`, a JSON object, signed with the key.
+pub fn sign_token(key: [u8], claims: str) -> str needs { MacTls } fails { Fault } {
+    let said = "${base64_url("{\"alg\":\"RS256\",\"typ\":\"JWT\"}")}.${base64_url(claims)}"
+    let mark: Vec<u8> = std.Vec.filled<u8>(1024, 0)
+    let n = MacTls.sign(key, said, mut mark)
+    if n == 0 { fail Fault { text: "The private key could not sign", hint: "It must be an RSA key of at least 1024 bits." } }
+    "${said}.${base64_url(mark.view_of()[0..n])}"
+}
+
+/// A key given as a path, or as the text itself.
+pub fn key_text(given: str) -> str needs { Line } fails { Fault } {
+    let t = given.trim().clone()
+    if !(t.starts_with("/") || t.starts_with("~/")) || t.contains("\n") { return t }
+    let path = full_path(t)
+    let raw = try { std.sys.Fs.read_regular_bounded(path, 65536)? } catch { _ => fail Fault { text: "The key file cannot be read", hint: path } }
+    std.text.from_utf8_lossy(raw.view_of())
+}

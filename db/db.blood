@@ -14,6 +14,8 @@ pub struct Db {
     priv cql: Vec<CqlDb> = []
     priv fire: Vec<FireDb> = []
     priv lite: Vec<SqliteDb> = []
+    priv snow: Vec<SnowDb> = []
+    priv big: Vec<BigDb> = []
     priv dynamo: Vec<DynamoDb> = []
     priv surreal: Vec<SurrealDb> = []
     priv trino: Vec<TrinoDb> = []
@@ -34,6 +36,8 @@ pub fn Db.open(p: Profile, password: str) -> Db needs { Line } fails { Fault } {
         .Fire => d.fire.push(FireDb.open(p, password)?)
         .Cql => d.cql.push(CqlDb.open(p, password)?)
         .Sqlite => d.lite.push(SqliteDb.open(p)?)
+        .Snow => d.snow.push(SnowDb.open(p, password)?)
+        .Big => d.big.push(BigDb.open(p, password)?)
         .Dynamo => d.dynamo.push(DynamoDb.open(p, password)?)
         .Surreal => d.surreal.push(SurrealDb.open(p, password)?)
         .Trino => d.trino.push(TrinoDb.open(p, password)?)
@@ -55,6 +59,8 @@ pub fn Db.close(move d: Db) needs { Line } {
     for x in move d.fire { x.close() }
     for x in move d.cql { x.close() }
     for x in move d.lite { x.close() }
+    for x in move d.snow { x.close() }
+    for x in move d.big { x.close() }
     for x in move d.dynamo { x.close() }
     for x in move d.surreal { x.close() }
     for x in move d.trino { x.close() }
@@ -74,6 +80,8 @@ pub fn Db.run(mut d: Db, sql: str, args: Vec<Option<str>>, limit: u64) -> Outcom
     else if !d.fire.is_empty() { d.fire[0].run(sql, args, limit)? }
     else if !d.cql.is_empty() { d.cql[0].run(sql, args, limit)? }
     else if !d.lite.is_empty() { d.lite[0].run(sql, args, limit)? }
+    else if !d.snow.is_empty() { d.snow[0].run(sql, args, limit)? }
+    else if !d.big.is_empty() { d.big[0].run(sql, args, limit)? }
     else if !d.dynamo.is_empty() { d.dynamo[0].run(sql, args, limit)? }
     else if !d.surreal.is_empty() { d.surreal[0].run(Order { sql: sql.clone(), args: args.clone() }.preview(.Surreal), limit)? }
     else if !d.trino.is_empty() { d.trino[0].run(sql, args, limit)? }
@@ -106,6 +114,8 @@ priv fn Db.hello(mut d: Db) -> str needs { Line } fails { Fault } {
         }
         .Duck => "DuckDB ${d.word("SELECT version()")?}"
         .Dynamo => "DynamoDB"
+        .Snow => "Snowflake, ${d.snow[0].account}"
+        .Big => "BigQuery, ${d.big[0].project}"
         .Surreal => "SurrealDB ${d.surreal[0].version}"
         .Trino => "Trino ${d.word("SELECT node_version FROM system.runtime.nodes WHERE coordinator")?}"
         .Hrana => "libSQL, SQLite ${d.word("SELECT sqlite_version()")?}"
@@ -168,6 +178,7 @@ pub fn Db.apply(mut d: Db, orders: Vec<Order>) -> u64 needs { Line } fails { Fau
 pub fn Db.page(mut d: Db, a: Ask, shape: Shape) -> Outcome needs { Line } fails { Fault } {
     if !d.redis.is_empty() { let began = std.sys.Clock.now(); let r = d.redis[0].page(a)?; r.took_ns = std.sys.Clock.now() - began; return r }
     if !d.dynamo.is_empty() { let began = std.sys.Clock.now(); let r = d.dynamo[0].page(a, shape)?; r.took_ns = std.sys.Clock.now() - began; return r }
+    if !d.big.is_empty() && a.filters.is_empty() && a.sorts.is_empty() && a.where.trim().len() == 0 && a.thing.sort is .Table { let began = std.sys.Clock.now(); let r = d.big[0].browse(a)?; r.took_ns = std.sys.Clock.now() - began; return r }
     let o = a.order(d.engine, shape.fields, shape.keys())
     let r = d.run(o.sql, o.args, 0)?
     // CQL cannot skip rows, so the ones before this page come along and are dropped here.
@@ -184,6 +195,7 @@ pub fn Db.page(mut d: Db, a: Ask, shape: Shape) -> Outcome needs { Line } fails 
 pub fn Db.count(mut d: Db, a: Ask, shape: Shape) -> u64 needs { Line } fails { Fault } {
     if !d.redis.is_empty() { return d.redis[0].count(a)? }
     if !d.dynamo.is_empty() { return d.dynamo[0].count(a, shape)? }
+    if !d.big.is_empty() && !(a.filters.is_empty() && a.where.trim().len() == 0) && d.big[0].weight(a.thing)? > 1_000_000_000 { fail Fault { text: "Counting would read the table once more", hint: "BigQuery bills every byte of it, so it is left out here." } }
     let o = a.count_order(d.engine, shape.fields)
     let r = d.run(o.sql, o.args, 1)?
     whole(r.rows.cell(0, 0)) ?? 0

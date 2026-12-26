@@ -188,3 +188,16 @@ void snom_tls_drop(uint64_t h) {
     CFRelease(t->ssl);
     free(t);
 }
+
+// RSA with SHA-256, for the tokens Google and Snowflake take. `key` is a PKCS#1 private key in DER.
+uint64_t snom_rsa_sign(const uint8_t *key, uint64_t key_len, const uint8_t *text, uint64_t text_len, uint8_t *out, uint64_t cap) {
+    NSData *der = [NSData dataWithBytes:key length:key_len], *said = [NSData dataWithBytes:text length:text_len];
+    NSDictionary *how = @{ (id)kSecAttrKeyType: (id)kSecAttrKeyTypeRSA, (id)kSecAttrKeyClass: (id)kSecAttrKeyClassPrivate };
+    SecKeyRef k = SecKeyCreateWithData((__bridge CFDataRef)der, (__bridge CFDictionaryRef)how, NULL);
+    if (!k) return 0;
+    NSData *sig = CFBridgingRelease(SecKeyCreateSignature(k, kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA256, (__bridge CFDataRef)said, NULL));
+    CFRelease(k);
+    if (!sig || sig.length > cap) return 0;
+    memcpy(out, sig.bytes, sig.length);
+    return sig.length;
+}

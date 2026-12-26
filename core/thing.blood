@@ -94,7 +94,7 @@ pub fn kind_of_type(name: str) -> u8 {
     if t.ends_with("[]") || t.starts_with("array") || t.starts_with("map") || t.starts_with("struct") || t.starts_with("tuple") || t.starts_with("json") || t.starts_with("super") || t == "variant" || t == "object" { return JSON }
     if t.starts_with("bool") || t == "bit" || t == "tinyint(1)" { return BOOL }
     if t.starts_with("interval") { return TEXT }
-    for w in ["int", "uint", "bigint", "smallint", "tinyint", "mediumint", "serial", "bigserial", "smallserial", "numeric", "number", "decimal", "dec", "float", "double", "real", "money", "smallmoney", "oid", "hugeint", "ubigint", "uinteger", "usmallint", "utinyint", "uhugeint", "varint", "counter", "year", "binary_float", "binary_double"] {
+    for w in ["int", "uint", "bigint", "smallint", "tinyint", "mediumint", "serial", "bigserial", "smallserial", "numeric", "bignumeric", "number", "decfloat", "fixed", "decimal", "dec", "float", "double", "real", "money", "smallmoney", "oid", "hugeint", "ubigint", "uinteger", "usmallint", "utinyint", "uhugeint", "varint", "counter", "year", "binary_float", "binary_double"] {
         if t.starts_with(w) && (t.len() == w.len() || !(t.byte(w.len()) >= 'a' && t.byte(w.len()) <= 'z') || w == "int" && t.starts_with("integer") || w == "decimal") { return NUMBER }
     }
     if t.starts_with("date") || t.starts_with("time") || t.starts_with("smalldatetime") { return TIME }
