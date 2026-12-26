@@ -189,7 +189,7 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
     let looked: u64 = 0
     let last_clock: u64 = 0
     loop {
-        let wait: u64 = if shot.len() > 0 { 4 } else if first || again || watching && cue < start.script.len() { 0 } else if scene.wants_frame() { 4 } else if a.awaits() { 12 } else { 250 }
+        let wait: u64 = if shot.len() > 0 { 4 } else if first || again || watching && cue < start.script.len() { 0 } else if scene.wants_frame() { if watching { 4 } else { 50 } } else if a.awaits() { 12 } else { 250 }
         let n = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 64)
             sh.poll_window(wait, mut into, mut scene, text)
@@ -269,11 +269,11 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
             if touched { scene.invalidate() }
             let kind = scene.step_host(a, mut sh)
             let shown: ui.engine.FrameKind = if kind is .Idle && touched { .Paint } else { kind }
-            if !(shown is .Idle) {
-                sh.encode(scene, shown)
-                if watching { let _ = sh.present_offscreen(mut scene, shown, false) } else { let _ = sh.present(mut scene, shown, false) }
-                drawn += 1
-            }
+            // Telling the display that more is coming is what makes it keep time for a fade.
+            let active = scene.wants_frame()
+            if !(shown is .Idle) { sh.encode(scene, shown); drawn += 1 }
+            if watching { if !(shown is .Idle) { let _ = sh.present_offscreen(mut scene, shown, active) } }
+            else if !(shown is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) { let _ = sh.present(mut scene, shown, active) }
             if first && start.watch == "-" { std.sys.Stdio.write_out("first picture after ${(std.sys.Clock.now() - began) / 1_000_000} ms\n") ?? () }
         }
         // What was asked to have the keyboard may only exist now that it has been drawn.
