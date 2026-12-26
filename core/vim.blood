@@ -1,0 +1,418 @@
+/// Vim keys over a `Script`: the motions, operators and counts that hands remember.
+namespace snom
+
+@derive(Copy, Eq, Show)
+pub enum VimMode { Normal, Insert, Visual, Lines }
+
+pub struct Vim {
+    mode: VimMode = .Normal
+    /// Keys typed so far that do not mean anything yet, like `2d`.
+    pending: str = ""
+    register: str = ""
+    /// The register holds whole lines.
+    whole: bool = false
+    /// The last find on a line: `f`, `t`, `F` or `T`, and its letter.
+    find: str = ""
+    /// The last change, to do it again with `.`.
+    last: str = ""
+    /// Text typed since insert began, for `.`.
+    typed: str = ""
+}
+
+@derive(Eq, Show)
+pub enum VimDid {
+    Nothing
+    /// The keys are taken; more may follow.
+    Took
+    /// A command line should open, with this in front: `:` or `/`.
+    Ask { mark: str }
+    /// The text now in the register should go to the clipboard.
+    Yanked
+}
+
+pub fn VimMode.word(m: VimMode) -> str { match m { .Normal => "NORMAL", .Insert => "INSERT", .Visual => "VISUAL", .Lines => "V-LINE" } }
+
+/// The count in front of a command, and where the rest begins.
+priv fn count_of(keys: str) -> (u64, u64) {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < keys.len() && keys.byte(i) >= '0' && keys.byte(i) <= '9' && !(i == 0 && keys.byte(0) == '0') { n = std.num.min<u64>(n * 10 + (keys.byte(i) - '0').to_u64(), 100000); i += 1 }
+    (n, i)
+}
+
+/// Keeps the caret on a letter, as normal mode does.
+priv fn settle(mut s: Script) {
+    let l = s.line_of(s.caret)
+    if s.caret > s.start(l) && s.caret >= s.stop(l) { s.go(s.prev(s.stop(l)), false) }
+}
+
+priv struct Move { at: u64, lines: bool = false, with: bool = false, ok: bool = true, wait: bool = false }
+
+priv fn big_kind(b: u8) -> u8 { let k = word_kind(b); if k == 2 { 1 } else { k } }
+
+/// Where a motion goes from `from`. `rest` is the motion's keys.
+priv fn motion_to(s: Script, vim: Vim, rest: str, from: u64, count: u64, counted: bool) -> Move {
+    let n = std.num.max<u64>(count, 1)
+    let line = s.line_of(from)
+    let last = s.lines.len() - 1
+    let at = from
+    match rest {
+        "h" => { for _ in 0..n { if at > s.start(line) { at = s.prev(at) } }; return Move { at } }
+        "l" | " " => { for _ in 0..n { if at < s.stop(line) { at = s.next(at) } }; return Move { at } }
+        "0" => return Move { at: s.start(line) }
+        "^" => return Move { at: s.indent_end(line) }
+        "$" => return Move { at: s.stop(std.num.min<u64>(line + n - 1, last)) }
+        "j" => return Move { at: s.at_column(std.num.min<u64>(line + n, last), s.want ?? s.column(from)), lines: true, ok: line < last }
+        "k" => return Move { at: s.at_column(if line >= n { line - n } else { 0 }, s.want ?? s.column(from)), lines: true, ok: line > 0 }
+        "G" => return Move { at: s.indent_end(if counted { std.num.min<u64>(n - 1, last) } else { last }), lines: true }
+        "gg" => return Move { at: s.indent_end(if counted { std.num.min<u64>(n - 1, last) } else { 0 }), lines: true }
+        "g" | "f" | "F" | "t" | "T" | "i" | "a" => return Move { at, wait: true }
+        "w" | "W" => {
+            for _ in 0..n {
+                let end = s.text.len()
+                if at >= end { break }
+                let k = if rest == "w" { word_kind(s.text.byte(at)) } else { big_kind(s.text.byte(at)) }
+                while at < end && k != 0 && (if rest == "w" { word_kind(s.text.byte(at)) } else { big_kind(s.text.byte(at)) }) == k { at += 1 }
+                while at < end && word_kind(s.text.byte(at)) == 0 { at += 1; if at < end && s.text.byte(at) == '\n' && s.text.byte(at - 1) == '\n' { break } }
+            }
+            return Move { at }
+        }
+        "b" | "B" => {
+            for _ in 0..n {
+                while at > 0 && word_kind(s.text.byte(at - 1)) == 0 { at -= 1 }
+                if at == 0 { break }
+                let k = if rest == "b" { word_kind(s.text.byte(at - 1)) } else { big_kind(s.text.byte(at - 1)) }
+                while at > 0 && (if rest == "b" { word_kind(s.text.byte(at - 1)) } else { big_kind(s.text.byte(at - 1)) }) == k { at -= 1 }
+            }
+            return Move { at }
+        }
+        "e" | "E" => {
+            let end = s.text.len()
+            for _ in 0..n {
+                at = s.next(at)
+                while at < end && word_kind(s.text.byte(at)) == 0 { at += 1 }
+                if at >= end { break }
+                let k = if rest == "e" { word_kind(s.text.byte(at)) } else { big_kind(s.text.byte(at)) }
+                while at < end && (if rest == "e" { word_kind(s.text.byte(at)) } else { big_kind(s.text.byte(at)) }) == k { at += 1 }
+                at = s.prev(at)
+            }
+            return Move { at, with: true }
+        }
+        "%" => {
+            let t = Script.of(s.text)
+            t.go(at, false)
+            if t.partner(.Postgres) is .Some((_, b)) { return Move { at: b, with: true } }
+            return Move { at, ok: false }
+        }
+        "{" => {
+            let l = line
+            while l > 0 { l -= 1; if s.stop(l) == s.start(l) { break } }
+            return Move { at: s.start(l) }
+        }
+        "}" => {
+            let l = line
+            while l < last { l += 1; if s.stop(l) == s.start(l) { break } }
+            return Move { at: if l == last { s.stop(l) } else { s.start(l) } }
+        }
+        _ => {}
+    }
+    let find = if rest == ";" { vim.find.clone() } else { rest.clone() }
+    if find.len() >= 2 {
+        let kind = find.byte(0)
+        let what: str = find[1..find.len()].clone()
+        if kind == 'f' || kind == 't' {
+            for _ in 0..n {
+                let i = s.next(at)
+                if kind == 't' && rest == ";" { i = s.next(i) }
+                while i < s.stop(line) && !(s.text[i..s.next(i)] == what) { i = s.next(i) }
+                if i >= s.stop(line) { return Move { at: from, ok: false } }
+                at = i
+            }
+            return Move { at: if kind == 't' { s.prev(at) } else { at }, with: true }
+        }
+        if kind == 'F' || kind == 'T' {
+            for _ in 0..n {
+                if at == s.start(line) { return Move { at: from, ok: false } }
+                let i = s.prev(at)
+                while i > s.start(line) && !(s.text[i..s.next(i)] == what) { i = s.prev(i) }
+                if !(s.text[i..s.next(i)] == what) { return Move { at: from, ok: false } }
+                at = i
+            }
+            return Move { at: if kind == 'T' { s.next(at) } else { at } }
+        }
+    }
+    Move { at, ok: false }
+}
+
+/// The stretch a text object covers: `iw`, `a"`, `i(`…
+priv fn thing_at(s: Script, rest: str, at: u64) -> Option<Span> {
+    if rest.len() != 2 { return .None }
+    let around = rest.byte(0) == 'a'
+    let k = rest.byte(1)
+    if k == 'w' {
+        let w = s.word_at(at)
+        let end = w.end
+        if around { while end < s.text.len() && s.text.byte(end) == ' ' { end += 1 } }
+        return .Some(Span { at: w.at, end })
+    }
+    if k == '"' || k == '\'' || k == '`' {
+        let l = s.line_of(at)
+        let marks: Vec<u64> = []
+        for i in s.start(l)..s.stop(l) { if s.text.byte(i) == k { marks.push(i) } }
+        let i: u64 = 0
+        while i + 1 < marks.len() {
+            if marks[i + 1] >= at { return .Some(if around { Span { at: marks[i], end: marks[i + 1] + 1 } } else { Span { at: marks[i] + 1, end: marks[i + 1] } }) }
+            i += 2
+        }
+        return .None
+    }
+    let pair: Option<(u8, u8)> = if k == '(' || k == ')' || k == 'b' { .Some(('(', ')')) } else if k == '[' || k == ']' { .Some(('[', ']')) } else if k == '{' || k == '}' || k == 'B' { .Some(('{', '}')) } else { .None }
+    if pair is .Some((open, close)) {
+        let deep: i64 = 0
+        let a = at
+        while true {
+            let c: u8 = if a < s.text.len() { s.text.byte(a) } else { 0 }
+            if c == close && a != at { deep += 1 }
+            if c == open { if deep == 0 { break }; deep -= 1 }
+            if a == 0 { return .None }
+            a -= 1
+        }
+        deep = 0
+        let b = a
+        while b < s.text.len() {
+            if s.text.byte(b) == open { deep += 1 }
+            if s.text.byte(b) == close { deep -= 1; if deep == 0 { return .Some(if around { Span { at: a, end: b + 1 } } else { Span { at: a + 1, end: b } }) } }
+            b += 1
+        }
+    }
+    .None
+}
+
+/// Whole lines `a..=b`, with a newline to go with them.
+priv fn lines_span(s: Script, a: u64, b: u64) -> Span { Span { at: s.start(a), end: if b + 1 < s.lines.len() { s.start(b + 1) } else { s.text.len() } } }
+
+priv fn keep_text(mut vim: Vim, text: str, whole: bool) {
+    vim.whole = whole
+    vim.register = if whole && !text.ends_with("\n") { "${text}\n" } else { text.clone() }
+}
+
+priv fn begin_insert(mut vim: Vim) { vim.mode = .Insert; vim.typed = "" }
+
+/// Carries out `d`, `c`, `y`, `>` or `<` over a stretch.
+priv fn operate(mut s: Script, mut vim: Vim, op: u8, r: Span, whole: bool, now: u64) -> VimDid {
+    keep_text(mut vim, s.text[r.at..r.end].clone(), whole)
+    if op == 'y' { s.go(r.at, false); return .Yanked }
+    if op == '>' || op == '<' {
+        s.go(r.at, false)
+        s.go(r.end, true)
+        s.indent(op == '<', now)
+        s.go(s.indent_end(s.line_of(r.at)), false)
+        return .Took
+    }
+    if op == 'c' && whole {
+        let l = s.line_of(r.at)
+        let end = if r.end > r.at && s.text.byte(r.end - 1) == '\n' { r.end - 1 } else { r.end }
+        s.replace(s.indent_end(l), std.num.max<u64>(end, s.indent_end(l)), "", now)
+        begin_insert(mut vim)
+        return .Yanked
+    }
+    let at = r.at
+    // Removing the last line takes the newline before it.
+    if whole && r.end == s.text.len() && at > 0 && !(r.end > at && s.text.byte(r.end - 1) == '\n') { at -= 1 }
+    s.replace(at, r.end, "", now)
+    if op == 'c' { begin_insert(mut vim) } else {
+        if whole { s.go(s.indent_end(s.line_of(std.num.min<u64>(r.at, s.text.len()))), false) }
+        settle(mut s)
+    }
+    .Yanked
+}
+
+priv fn put_back(mut s: Script, vim: Vim, after: bool, n: u64, now: u64) {
+    if vim.register.len() == 0 { return }
+    let text = ""
+    for _ in 0..n { text = "${text}${vim.register}" }
+    if vim.whole {
+        let l = s.line_of(s.caret)
+        if after && l + 1 >= s.lines.len() {
+            let end = s.text.len()
+            s.replace(end, end, "\n${text[0..text.len() - 1]}", now)
+            s.go(s.indent_end(l + 1), false)
+            return
+        }
+        let at = s.start(if after { l + 1 } else { l })
+        s.replace(at, at, text, now)
+        s.go(s.indent_end(s.line_of(at)), false)
+        return
+    }
+    let at = if after && s.stop(s.line_of(s.caret)) > s.caret { s.next(s.caret) } else { s.caret }
+    s.replace(at, at, text, now)
+    s.go(s.prev(s.caret), false)
+}
+
+/// Takes one key outside insert mode. `key` is a letter, or `<esc>`, `<c-r>`, `<c-d>`, `<c-u>`.
+pub fn Vim.key(mut vim: Vim, mut s: Script, key: str, now: u64) -> VimDid {
+    if key == "<esc>" {
+        vim.pending = ""
+        if vim.mode is .Insert { let l = s.line_of(s.caret); if s.caret > s.start(l) { s.go(s.prev(s.caret), false) } } else { s.go(s.caret, false); settle(mut s) }
+        vim.mode = .Normal
+        return .Took
+    }
+    if vim.mode is .Insert { return .Nothing }
+    if key == "<c-r>" { let _ = s.go_forward(); settle(mut s); return .Took }
+    if key == "<c-d>" || key == "<c-u>" { s.vertical(if key == "<c-d>" { 15 } else { -15 }, !(vim.mode is .Normal)); return .Took }
+    vim.pending = "${vim.pending}${key}"
+    let keys = vim.pending.clone()
+    let (count, skip) = count_of(keys)
+    let rest: str = keys[skip..keys.len()].clone()
+    if rest.len() == 0 { return .Took }
+    let did = if vim.mode is .Normal { vim.normal(mut s, rest, count, skip > 0, now) } else { vim.visual(mut s, rest, count, skip > 0, now) }
+    if did is .Some(d) {
+        vim.pending = ""
+        // Remember what changed the text, so `.` can do it again.
+        let c = rest.byte(0)
+        if vim.mode is .Normal | .Insert && (c == 'd' || c == 'c' || c == 'x' || c == 'p' || c == 'P' || c == 'D' || c == 'C' || c == 's' || c == 'S' || c == 'r' || c == '~' || c == '>' || c == '<' || c == 'J' || c == 'o' || c == 'O' || c == 'a' || c == 'A' || c == 'i' || c == 'I' || c == 'X') { vim.last = keys }
+        return d
+    }
+    .Took
+}
+
+/// `.None` while the keys are not a whole command yet.
+priv fn Vim.normal(mut vim: Vim, mut s: Script, rest: str, count: u64, counted: bool, now: u64) -> Option<VimDid> {
+    let n = std.num.max<u64>(count, 1)
+    let line = s.line_of(s.caret)
+    match rest {
+        "i" => { begin_insert(mut vim); return .Some(.Took) }
+        "a" => { if s.caret < s.stop(line) { s.go(s.next(s.caret), false) }; begin_insert(mut vim); return .Some(.Took) }
+        "I" => { s.go(s.indent_end(line), false); begin_insert(mut vim); return .Some(.Took) }
+        "A" => { s.go(s.stop(line), false); begin_insert(mut vim); return .Some(.Took) }
+        "o" => { s.go(s.stop(line), false); s.new_line(now); begin_insert(mut vim); return .Some(.Took) }
+        "O" => {
+            let indent: str = s.text[s.start(line)..s.indent_end(line)].clone()
+            let at = s.start(line)
+            s.replace(at, at, "${indent}\n", now)
+            s.go(at + indent.len(), false)
+            begin_insert(mut vim)
+            return .Some(.Took)
+        }
+        "v" => { vim.mode = .Visual; s.anchor = s.caret; return .Some(.Took) }
+        "V" => { vim.mode = .Lines; s.anchor = s.caret; return .Some(.Took) }
+        "u" => { for _ in 0..n { let _ = s.go_back() }; settle(mut s); return .Some(.Took) }
+        "x" => { let end = s.caret; for _ in 0..n { if end < s.stop(line) { end = s.next(end) } }; return .Some(if end > s.caret { operate(mut s, mut vim, 'd', Span { at: s.caret, end }, false, now) } else { .Took }) }
+        "X" => { let at = s.caret; for _ in 0..n { if at > s.start(line) { at = s.prev(at) } }; return .Some(if at < s.caret { operate(mut s, mut vim, 'd', Span { at, end: s.caret }, false, now) } else { .Took }) }
+        "s" => { let end = s.caret; for _ in 0..n { if end < s.stop(line) { end = s.next(end) } }; return .Some(operate(mut s, mut vim, 'c', Span { at: s.caret, end }, false, now)) }
+        "S" => return .Some(operate(mut s, mut vim, 'c', lines_span(s, line, line), true, now))
+        "D" => return .Some(operate(mut s, mut vim, 'd', Span { at: s.caret, end: s.stop(line) }, false, now))
+        "C" => return .Some(operate(mut s, mut vim, 'c', Span { at: s.caret, end: s.stop(line) }, false, now))
+        "Y" => return .Some(operate(mut s, mut vim, 'y', lines_span(s, line, std.num.min<u64>(line + n - 1, s.lines.len() - 1)), true, now))
+        "p" => { put_back(mut s, vim, true, n, now); return .Some(.Took) }
+        "P" => { put_back(mut s, vim, false, n, now); return .Some(.Took) }
+        "J" => {
+            if line + 1 < s.lines.len() { let a = s.stop(line); s.replace(a, s.indent_end(line + 1), " ", now); s.go(a, false) }
+            return .Some(.Took)
+        }
+        "~" => {
+            if s.caret < s.stop(line) {
+                let b = s.text.byte(s.caret)
+                let c = if b >= 'a' && b <= 'z' { b - 32 } else if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+                if b < 128 { let t = ""; t.push_byte(c); s.replace(s.caret, s.caret + 1, t, now) } else { s.go(s.next(s.caret), false) }
+                settle(mut s)
+            }
+            return .Some(.Took)
+        }
+        ":" | "/" => return .Some(.Ask { mark: rest.clone() })
+        "n" => return .Some(.Ask { mark: "n" })
+        "N" => return .Some(.Ask { mark: "N" })
+        "." => {
+            let last = vim.last.clone()
+            let typed = vim.typed.clone()
+            vim.pending = ""
+            let i: u64 = 0
+            while i < last.len() { let e = i + 1; while e < last.len() && (last.byte(e) & 0xC0) == 0x80 { e += 1 }; let _ = vim.key(mut s, last[i..e].clone(), now); i = e }
+            if vim.mode is .Insert { s.type_in(typed, now); let _ = vim.key(mut s, "<esc>", now); vim.typed = typed }
+            return .Some(.Took)
+        }
+        _ => {}
+    }
+    let c = rest.byte(0)
+    if c == 'r' {
+        if rest.len() < 2 { return .None }
+        if s.caret < s.stop(line) { let at = s.caret; s.replace(at, s.next(at), rest[1..rest.len()].clone(), now); s.go(at, false) }
+        return .Some(.Took)
+    }
+    if c == 'd' || c == 'c' || c == 'y' || c == '>' || c == '<' {
+        if rest.len() == 1 { return .None }
+        let (more, skip) = count_of(rest[1..rest.len()].clone())
+        let m: str = rest[1 + skip..rest.len()].clone()
+        if m.len() == 0 { return .None }
+        let times = n * std.num.max<u64>(more, 1)
+        if m.len() == 1 && m.byte(0) == c { return .Some(operate(mut s, mut vim, c, lines_span(s, line, std.num.min<u64>(line + times - 1, s.lines.len() - 1)), true, now)) }
+        if thing_at(s, m, s.caret) is .Some(r) { return .Some(operate(mut s, mut vim, c, r, false, now)) }
+        // `cw` stops at the end of the word, unlike `dw`.
+        let motion = if c == 'c' && (m == "w" || m == "W") && s.caret < s.text.len() && word_kind(s.text.byte(s.caret)) != 0 { "word" } else { m.clone() }
+        if motion == "word" {
+            let end = s.caret
+            for _ in 0..times { end = s.word_right(end) }
+            return .Some(operate(mut s, mut vim, c, Span { at: s.caret, end }, false, now))
+        }
+        let to = motion_to(s, vim, motion, s.caret, times, counted || skip > 0)
+        if to.wait { return .None }
+        if !to.ok { return .Some(.Took) }
+        let a = std.num.min<u64>(to.at, s.caret)
+        let b = std.num.max<u64>(to.at, s.caret)
+        if to.lines { return .Some(operate(mut s, mut vim, c, lines_span(s, s.line_of(a), s.line_of(b)), true, now)) }
+        // `dw` on the last word of a line does not eat the newline.
+        if (m == "w" || m == "W") && s.line_of(b) > line { b = s.stop(line) }
+        return .Some(operate(mut s, mut vim, c, Span { at: a, end: if to.with { s.next(b) } else { b } }, false, now))
+    }
+    vim.walk(mut s, rest, count, counted, false)
+}
+
+/// A motion on its own.
+priv fn Vim.walk(mut vim: Vim, mut s: Script, rest: str, count: u64, counted: bool, extend: bool) -> Option<VimDid> {
+    let c = rest.byte(0)
+    let to = motion_to(s, vim, rest, s.caret, count, counted)
+    if to.wait && (rest == "i" || rest == "a") { return .Some(.Took) }
+    if to.wait { return .None }
+    if rest.len() >= 2 && (c == 'f' || c == 't' || c == 'F' || c == 'T') { vim.find = rest.clone() }
+    if to.ok {
+        let want: Option<u64> = if rest == "j" || rest == "k" { .Some(s.want ?? s.column(s.caret)) } else { .None }
+        s.go(to.at, extend)
+        if !extend { settle(mut s) }
+        s.want = want
+    }
+    .Some(.Took)
+}
+
+priv fn Vim.visual(mut vim: Vim, mut s: Script, rest: str, count: u64, counted: bool, now: u64) -> Option<VimDid> {
+    let c = rest.byte(0)
+    let sel = s.selection()
+    let whole = vim.mode is .Lines
+    let r = if whole { lines_span(s, s.line_of(sel.at), s.line_of(sel.end)) } else { Span { at: sel.at, end: s.next(sel.end) } }
+    if rest == "v" || rest == "V" {
+        let to: VimMode = if rest == "v" { .Visual } else { .Lines }
+        if vim.mode == to { vim.mode = .Normal; s.go(s.caret, false) } else { vim.mode = to }
+        return .Some(.Took)
+    }
+    if rest == "o" { let a = s.anchor; s.anchor = s.caret; s.caret = a; return .Some(.Took) }
+    if rest == ":" || rest == "/" { return .Some(.Ask { mark: rest.clone() }) }
+    if c == 'd' || c == 'x' || c == 'c' || c == 's' || c == 'y' || c == '>' || c == '<' {
+        vim.mode = .Normal
+        let op: u8 = if c == 'x' { 'd' } else if c == 's' { 'c' } else { c }
+        s.go(r.at, false)
+        return .Some(operate(mut s, mut vim, op, r, whole, now))
+    }
+    if c == 'p' {
+        let old = vim.register.clone()
+        let was = vim.whole
+        vim.mode = .Normal
+        s.replace(r.at, r.end, if whole && !was { "${old}\n" } else { old.clone() }, now)
+        settle(mut s)
+        return .Some(.Took)
+    }
+    if (c == 'i' || c == 'a') && rest.len() == 2 {
+        if thing_at(s, rest, s.caret) is .Some(t) { s.go(t.at, false); s.go(if t.end > t.at { s.prev(t.end) } else { t.end }, true) }
+        return .Some(.Took)
+    }
+    if rest == "i" || rest == "a" { return .None }
+    vim.walk(mut s, rest, count, counted, true)
+}

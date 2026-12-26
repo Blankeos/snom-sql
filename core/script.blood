@@ -1,0 +1,316 @@
+/// A text being written: its lines, the caret, what is selected, and the way back.
+namespace snom
+
+priv struct Change { at: u64, out: str, in: str, caret: u64, anchor: u64, time: u64 }
+
+pub struct Script {
+    text: str = ""
+    caret: u64 = 0
+    /// The other end of the selection. The same as `caret` when nothing is selected.
+    anchor: u64 = 0
+    /// Where each line starts.
+    lines: Vec<u64> = [0]
+    /// The column that moving up and down tries to keep.
+    want: Option<u64> = .None
+    /// Goes up with every change to the text.
+    rev: u64 = 0
+    priv undo: Vec<Change> = []
+    priv redo: Vec<Change> = []
+}
+
+pub fn Script.of(text: str) -> Script {
+    let s = Script {}
+    s.text = text.clone()
+    s.index()
+    s
+}
+
+priv fn Script.index(mut s: Script) {
+    let out: Vec<u64> = [0]
+    let b: [u8] = s.text
+    for i in 0..b.len() { if b[i] == '\n' { out.push(i + 1) } }
+    s.lines = out
+}
+
+/// The line `at` is on, from 0.
+pub fn Script.line_of(s: Script, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = s.lines.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if s.lines[mid] <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+pub fn Script.start(s: Script, line: u64) -> u64 { if line < s.lines.len() { s.lines[line] } else { s.text.len() } }
+
+/// Where a line ends, before its newline.
+pub fn Script.stop(s: Script, line: u64) -> u64 { if line + 1 < s.lines.len() { s.lines[line + 1] - 1 } else { s.text.len() } }
+
+pub fn Script.line(s: Script, line: u64) -> str { s.text[s.start(line)..s.stop(line)].clone() }
+
+pub fn Script.next(s: Script, at: u64) -> u64 {
+    if at >= s.text.len() { return s.text.len() }
+    let i = at + 1
+    while i < s.text.len() && (s.text.byte(i) & 0xC0) == 0x80 { i += 1 }
+    i
+}
+
+pub fn Script.prev(s: Script, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    let i = at - 1
+    while i > 0 && (s.text.byte(i) & 0xC0) == 0x80 { i -= 1 }
+    i
+}
+
+/// How many cells wide a character is on the grid.
+pub fn cells_of(c: u32) -> u64 {
+    if c < 0x300 { return 1 }
+    if c < 0x370 || c == 0x200D || c >= 0xFE00 && c <= 0xFE0F { return 0 }
+    if c >= 0x1100 && c <= 0x115F || c >= 0x2E80 && c <= 0xA4CF || c >= 0xAC00 && c <= 0xD7A3 || c >= 0xF900 && c <= 0xFAFF || c >= 0xFE30 && c <= 0xFE6F || c >= 0xFF00 && c <= 0xFF60 || c >= 0xFFE0 && c <= 0xFFE6 || c >= 0x1F300 && c <= 0x1FAFF || c >= 0x20000 && c <= 0x3FFFD { return 2 }
+    1
+}
+
+/// The character at `at` and how many bytes it has.
+pub fn char_at(text: str, at: u64) -> (u32, u64) {
+    let b = text.byte(at)
+    if b < 0x80 { return (b.to_u32(), 1) }
+    let n: u64 = if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else { 2 }
+    let c: u32 = if n == 4 { (b & 7).to_u32() } else if n == 3 { (b & 15).to_u32() } else { (b & 31).to_u32() }
+    let i: u64 = 1
+    while i < n && at + i < text.len() { c = (c << 6) | (text.byte(at + i) & 63).to_u32(); i += 1 }
+    (c, i)
+}
+
+/// The grid column of `at` within its line. Tabs go to the next multiple of four.
+pub fn Script.column(s: Script, at: u64) -> u64 {
+    let i = s.start(s.line_of(at))
+    let col: u64 = 0
+    while i < at {
+        let (c, n) = char_at(s.text, i)
+        col += if c == 9 { 4 - col % 4 } else { cells_of(c) }
+        i += n
+    }
+    col
+}
+
+/// The place in `line` nearest to a grid column.
+pub fn Script.at_column(s: Script, line: u64, column: u64) -> u64 {
+    let i = s.start(line)
+    let end = s.stop(line)
+    let col: u64 = 0
+    while i < end {
+        let (c, n) = char_at(s.text, i)
+        let w = if c == 9 { 4 - col % 4 } else { cells_of(c) }
+        if col + w > column { return if w == 2 && column == col + 1 { i + n } else { i } }
+        col += w
+        i += n
+    }
+    end
+}
+
+pub fn Script.selection(s: Script) -> Span { Span { at: std.num.min<u64>(s.caret, s.anchor), end: std.num.max<u64>(s.caret, s.anchor) } }
+
+pub fn Script.selected(s: Script) -> str { let r = s.selection(); s.text[r.at..r.end].clone() }
+
+/// Puts the caret somewhere. With `extend`, the selection grows.
+pub fn Script.go(mut s: Script, at: u64, extend: bool) {
+    s.caret = std.num.min<u64>(at, s.text.len())
+    if !extend { s.anchor = s.caret }
+    s.want = .None
+}
+
+pub fn Script.vertical(mut s: Script, by: i64, extend: bool) {
+    let want = match s.want { .Some(w) => w, .None => s.column(s.caret) }
+    let line = s.line_of(s.caret).to_i64() + by
+    if line < 0 { s.go(0, extend) } else if line >= s.lines.len().to_i64() { s.go(s.text.len(), extend) } else { s.go(s.at_column(line.to_u64(), want), extend) }
+    s.want = .Some(want)
+}
+
+priv fn splice(text: str, at: u64, end: u64, with: str) -> str {
+    let head: view str = text[0..at]
+    let tail: view str = text[end..text.len()]
+    "${head}${with}${tail}"
+}
+
+/// Replaces a stretch of text. Every change goes through here.
+pub fn Script.replace(mut s: Script, at: u64, end: u64, with: str, now: u64) {
+    let out: str = s.text[at..end].clone()
+    if out.len() == 0 && with.len() == 0 { return }
+    let c = Change { at, out, in: with.clone(), caret: s.caret, anchor: s.anchor, time: now }
+    s.text = splice(s.text, at, end, with)
+    s.index()
+    s.rev += 1
+    s.redo.clear()
+    s.go(at + with.len(), false)
+    // Typing one letter after another is undone together, a word at a time.
+    let n = s.undo.len()
+    if n > 0 && c.out.len() == 0 && c.in.len() == 1 && c.in != " " && c.in != "\n" {
+        let last = s.undo[n - 1].clone()
+        if last.out.len() == 0 && last.at + last.in.len() == c.at && now - last.time < 1_000_000_000 && last.in.len() < 40 {
+            s.undo[n - 1].in = "${last.in}${c.in}"
+            s.undo[n - 1].time = now
+            return
+        }
+    }
+    s.undo.push(c)
+    if s.undo.len() > 2000 { try { let _ = s.undo.remove(0)? } catch { std.NotFound { .. } => () } }
+}
+
+/// Types `text` in place of the selection.
+pub fn Script.type_in(mut s: Script, text: str, now: u64) { let r = s.selection(); s.replace(r.at, r.end, text, now) }
+
+pub fn Script.go_back(mut s: Script) -> bool {
+    let n = s.undo.len()
+    if n == 0 { return false }
+    let c = s.undo[n - 1].clone()
+    s.undo.truncate(n - 1)
+    s.text = splice(s.text, c.at, c.at + c.in.len(), c.out)
+    s.index()
+    s.rev += 1
+    s.go(c.caret, false)
+    s.anchor = c.anchor
+    s.redo.push(c)
+    true
+}
+
+pub fn Script.go_forward(mut s: Script) -> bool {
+    let n = s.redo.len()
+    if n == 0 { return false }
+    let c = s.redo[n - 1].clone()
+    s.redo.truncate(n - 1)
+    s.text = splice(s.text, c.at, c.at + c.out.len(), c.in)
+    s.index()
+    s.rev += 1
+    s.go(c.at + c.in.len(), false)
+    s.undo.push(c)
+    true
+}
+
+/// 0 space, 1 letters, 2 everything else.
+pub fn word_kind(b: u8) -> u8 {
+    if b == ' ' || b == '\t' || b == '\n' || b == '\r' { return 0 }
+    if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b >= 0x80 { return 1 }
+    2
+}
+
+pub fn Script.word_left(s: Script, at: u64) -> u64 {
+    let i = at
+    while i > 0 && word_kind(s.text.byte(i - 1)) == 0 { i -= 1 }
+    if i == 0 { return 0 }
+    let k = word_kind(s.text.byte(i - 1))
+    while i > 0 && word_kind(s.text.byte(i - 1)) == k { i -= 1 }
+    i
+}
+
+pub fn Script.word_right(s: Script, at: u64) -> u64 {
+    let i = at
+    let n = s.text.len()
+    while i < n && word_kind(s.text.byte(i)) == 0 { i += 1 }
+    if i == n { return n }
+    let k = word_kind(s.text.byte(i))
+    while i < n && word_kind(s.text.byte(i)) == k { i += 1 }
+    i
+}
+
+/// The word around `at`, for a double click.
+pub fn Script.word_at(s: Script, at: u64) -> Span {
+    let n = s.text.len()
+    if n == 0 { return Span { at: 0, end: 0 } }
+    let i = std.num.min<u64>(at, n - 1)
+    let k = word_kind(s.text.byte(i))
+    let a = i
+    while a > 0 && word_kind(s.text.byte(a - 1)) == k && s.text.byte(a - 1) != '\n' { a -= 1 }
+    let b = i
+    while b < n && word_kind(s.text.byte(b)) == k && s.text.byte(b) != '\n' { b += 1 }
+    Span { at: a, end: b }
+}
+
+/// Where the text of a line begins, after its indent.
+pub fn Script.indent_end(s: Script, line: u64) -> u64 {
+    let i = s.start(line)
+    let end = s.stop(line)
+    while i < end && (s.text.byte(i) == ' ' || s.text.byte(i) == '\t') { i += 1 }
+    i
+}
+
+pub fn Script.new_line(mut s: Script, now: u64) {
+    let r = s.selection()
+    let line = s.line_of(r.at)
+    let from = s.start(line)
+    let indent: str = s.text[from..std.num.min<u64>(s.indent_end(line), r.at)].clone()
+    let deeper = if r.at > from && s.text.byte(r.at - 1) == '(' { "    " } else { "" }
+    s.type_in("\n${indent}${deeper}", now)
+}
+
+/// Indents the selected lines, or takes an indent away.
+pub fn Script.indent(mut s: Script, out: bool, now: u64) {
+    let r = s.selection()
+    let a = s.line_of(r.at)
+    let b = s.line_of(if r.end > r.at { r.end - 1 } else { r.end })
+    if a == b && !out && r.at == r.end { let col = s.column(s.caret); s.type_in("    "[0..4 - col % 4].clone(), now); return }
+    let parts: Vec<str> = []
+    for l in a..b + 1 {
+        let t = s.line(l)
+        if !out { parts.push(if t.len() == 0 { "" } else { "    ${t}" }) } else {
+            let k: u64 = 0
+            while k < 4 && k < t.len() && t.byte(k) == ' ' { k += 1 }
+            if k == 0 && t.starts_with("\t") { k = 1 }
+            parts.push(t[k..t.len()].clone())
+        }
+    }
+    let from = s.start(a)
+    let with = std.text.join(parts, "\n")
+    s.replace(from, s.stop(b), with, now)
+    s.anchor = from
+    s.caret = from + with.len()
+}
+
+/// Puts `mark` before the selected lines, or takes it away when every one has it.
+pub fn Script.comment(mut s: Script, mark: str, now: u64) {
+    let r = s.selection()
+    let a = s.line_of(r.at)
+    let b = s.line_of(if r.end > r.at { r.end - 1 } else { r.end })
+    let all = true
+    for l in a..b + 1 { let t = s.line(l).trim().clone(); if t.len() > 0 && !t.starts_with(mark) { all = false } }
+    let parts: Vec<str> = []
+    for l in a..b + 1 {
+        let t = s.line(l)
+        let k = s.indent_end(l) - s.start(l)
+        let head = t[0..k].clone()
+        let body = t[k..t.len()].clone()
+        if body.len() == 0 { parts.push(t) }
+        else if all {
+            let cut = mark.len()
+            if body.len() > cut && body.byte(cut) == ' ' { cut += 1 }
+            parts.push("${head}${body[cut..body.len()]}")
+        } else { parts.push("${head}${mark} ${body}") }
+    }
+    let caret_line = s.line_of(s.caret)
+    let from = s.start(a)
+    s.replace(from, s.stop(b), std.text.join(parts, "\n"), now)
+    s.go(s.stop(caret_line), false)
+}
+
+/// The bracket that belongs to the one at or before the caret.
+pub fn Script.partner(s: Script, engine: Engine) -> Option<(u64, u64)> {
+    let marks: Vec<(u64, u8)> = []
+    for p in lex(s.text, engine) {
+        if p.part is .Mark { let c = s.text.byte(p.at); if c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' { marks.push((p.at, c)) } }
+    }
+    for i in 0..marks.len() {
+        let (at, c) = marks[i]
+        if at != s.caret && at + 1 != s.caret { continue }
+        let open = c == '(' || c == '[' || c == '{'
+        let deep: i64 = 0
+        let j = i
+        while true {
+            let k = marks[j].1
+            if k == '(' || k == '[' || k == '{' { deep += 1 } else { deep -= 1 }
+            if deep == 0 { return .Some((at, marks[j].0)) }
+            if open { j += 1; if j >= marks.len() { break } } else { if j == 0 { break }; j -= 1 }
+        }
+    }
+    .None
+}

@@ -1,0 +1,61 @@
+namespace snom
+
+/// Plays keys over a text with `|` where the caret is, and shows the result the same way.
+priv fn play(text: str, keys: str) -> str {
+    let at = text.find("|") ?? 0
+    let s = Script.of(text.replace("|", ""))
+    s.go(at, false)
+    let v = Vim {}
+    let i: u64 = 0
+    while i < keys.len() {
+        let e = i + 1
+        if keys.byte(i) == '<' { while keys.byte(e - 1) != '>' { e += 1 } }
+        let k: str = keys[i..e].clone()
+        if v.mode is .Insert && k != "<esc>" { s.type_in(k, 1); v.typed = "${v.typed}${k}" } else { let _ = v.key(mut s, k, 1) }
+        i = e
+    }
+    "${s.text[0..s.caret]}|${s.text[s.caret..s.text.len()]}"
+}
+
+test "vim moves" {
+    assert play("|select a from b", "w") == "select |a from b"
+    assert play("|select a from b", "3w") == "select a from |b"
+    assert play("select a from |b", "bb") == "select |a from b"
+    assert play("|foo.bar", "e") == "fo|o.bar"
+    assert play("|foo.bar", "W") == "foo.ba|r"
+    assert play("|abc", "$") == "ab|c"
+    assert play("a|bc\nx\nabc", "jj") == "abc\nx\na|bc"
+    assert play("|a\nb\nc", "G") == "a\nb\n|c"
+    assert play("a\nb\n|c", "gg") == "|a\nb\nc"
+    assert play("|a(b)c", "f)") == "a(b|)c"
+    assert play("|a,b,c", "f,;") == "a,b|,c"
+}
+
+test "vim deletes and changes" {
+    assert play("|select a from b", "dw") == "|a from b"
+    assert play("a\n|b\nc", "dd") == "a\n|c"
+    assert play("a\n|b", "dd") == "|a"
+    assert play("|a\nb\nc", "2dd") == "|c"
+    assert play("|foo bar", "cwx<esc>") == "|x bar"
+    assert play("in (a, |b)", "ci(z<esc>") == "in (|z)"
+    assert play("x = 'a|b'", "di'") == "x = '|'"
+    assert play("ab|cd", "D") == "a|b"
+    assert play("|abc", "x.") == "|c"
+    assert play("|abcd", "3x") == "|d"
+    assert play("a|bc", "rx") == "a|xc"
+}
+
+test "vim copies, puts back and undoes" {
+    assert play("|a\nb", "yyp") == "a\n|a\nb"
+    assert play("a\n|b", "yyp") == "a\nb\n|b"
+    assert play("|ab cd", "dwP") == "ab| cd"
+    assert play("|a b", "dwu") == "|a b"
+    assert play("|abc", "vly$$p") == "abca|b"
+    assert play("|a\nb\nc", "Vjd") == "|c"
+    assert play("|a", "ob<esc>") == "a\n|b"
+    assert play("|a", "Ob<esc>") == "|b\na"
+}
+
+test "vim does the last change again" {
+    assert play("|a b c", "cwx<esc>w.") == "x |x c"
+}

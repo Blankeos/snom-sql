@@ -1,0 +1,58 @@
+namespace snom
+
+test "typing, undo and redo" {
+    let s = Script {}
+    for w in ["s", "e", "l", " ", "1"] { s.type_in(w, 5) }
+    assert s.text == "sel 1" && s.caret == 5
+    assert s.go_back() && s.text == "sel"
+    assert s.go_back() && s.text == ""
+    assert s.go_forward() && s.text == "sel"
+}
+
+test "up and down keep the column past short lines" {
+    let s = Script.of("abcdef\nx\nabcdef")
+    s.go(5, false)
+    s.vertical(1, false)
+    assert s.caret == 8
+    s.vertical(1, false)
+    assert s.caret == 14
+}
+
+test "wide characters take two cells" {
+    let s = Script.of("a雪b")
+    assert s.column(4) == 3
+    assert s.at_column(0, 1) == 1
+    assert s.at_column(0, 3) == 4
+    assert s.next(1) == 4 && s.prev(4) == 1
+}
+
+test "a new line keeps the indent and goes deeper after a bracket" {
+    let s = Script.of("  in (")
+    s.go(6, false)
+    s.new_line(1)
+    assert s.text == "  in (\n      "
+}
+
+test "comments toggle" {
+    let s = Script.of("a\n  b")
+    s.go(0, false)
+    s.go(5, true)
+    s.comment("--", 1)
+    assert s.text == "-- a\n  -- b"
+    s.go(0, false)
+    s.go(s.text.len(), true)
+    s.comment("--", 1)
+    assert s.text == "a\n  b"
+}
+
+test "brackets find each other, but not inside texts" {
+    let s = Script.of("f(')', (1))")
+    s.go(1, false)
+    assert s.partner(.Postgres) == .Some((1, 10))
+}
+
+test "words" {
+    let s = Script.of("foo.bar  baz")
+    assert s.word_right(0) == 3 && s.word_right(3) == 4 && s.word_left(12) == 9
+    assert s.word_at(5) == Span { at: 4, end: 7 }
+}
