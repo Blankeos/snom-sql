@@ -37,6 +37,7 @@ pub struct Look {
 priv fn paint(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
 
 /// A theme from its few real decisions. Everything quieter is ink laid thinly over the paper.
+/// Light is added as it is in the world, not as numbers are, so over black a little ink shows far more than over white.
 priv fn shade(id: str, name: str, dark: bool, paper: u32, card: u32, ink: u32, accent: u32, on_accent: u32, number: u32, string: u32, time: u32, word: u32) -> Look {
     let p = paint(card)
     let i = paint(ink)
@@ -44,9 +45,9 @@ priv fn shade(id: str, name: str, dark: bool, paper: u32, card: u32, ink: u32, a
         id: id.clone(), name: name.clone(), dark, paper: paint(paper), card: p, ink: i,
         dim: ui.Color.over_srgb(p, i, if dark { 0.64 } else { 0.66 }),
         faint: ui.Color.over_srgb(p, i, if dark { 0.40 } else { 0.44 }),
-        line: ui.Color.with_alpha(i, if dark { 0.075 } else { 0.095 }),
-        hush: ui.Color.with_alpha(i, if dark { 0.05 } else { 0.045 }),
-        pick: ui.Color.with_alpha(i, if dark { 0.10 } else { 0.085 }),
+        line: ui.Color.with_alpha(i, if dark { 0.018 } else { 0.125 }),
+        hush: ui.Color.with_alpha(i, if dark { 0.011 } else { 0.060 }),
+        pick: ui.Color.with_alpha(i, if dark { 0.025 } else { 0.120 }),
         accent: paint(accent), on_accent: paint(on_accent),
         bad: if dark { paint(0xF08A84) } else { paint(0xB8352D) },
         warn: if dark { paint(0xE6B566) } else { paint(0x96600A) },
@@ -82,4 +83,4 @@ pub fn mono(size: f32) -> ui.Font { ui.Font.sized(size, ui.FACE_MONO) }
 pub fn mono_right(size: f32) -> ui.Font { ui.Font.aligned(size, ui.FACE_MONO, .Right) }
 
 /// The accent laid thinly, for selections.
-pub fn Look.wash(l: Look, amount: f32) -> ui.Color { ui.Color.with_alpha(l.accent, amount) }
+pub fn Look.wash(l: Look, amount: f32) -> ui.Color { ui.Color.with_alpha(l.accent, if l.dark { amount * 0.4 } else { amount }) }
