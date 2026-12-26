@@ -1,0 +1,46 @@
+namespace snom
+
+priv fn sample() -> (Vec<Thing>, Map<str, Shape>) {
+    let people = Thing { schema: "public", name: "people" }
+    let orders = Thing { schema: "shop", name: "Orders" }
+    let shapes: Map<str, Shape> = Map.new()
+    let _ = shapes.insert(shape_key(people), Shape { thing: people.clone(), fields: [Field { name: "id", type_name: "int8" }, Field { name: "first_name", type_name: "text" }] })
+    ([people, orders], shapes)
+}
+
+priv fn hint_words(text: str) -> Vec<str> {
+    let (things, shapes) = sample()
+    let at = text.find("|") ?? text.len()
+    let h = suggest(text.replace("|", ""), at, .Postgres, things, shapes, false)
+    h.items.map { i => i.word.clone() }
+}
+
+test "tables after from, quoted when they must be" {
+    let w = hint_words("select * from o|")
+    assert w[0] == "shop.\"Orders\""
+}
+
+test "columns through an alias" {
+    assert hint_words("select p.| from people p") == ["first_name", "id"]
+    assert hint_words("select p.fn| from people as p") == ["first_name"]
+}
+
+test "tables through a schema" { assert hint_words("select * from shop.|") == ["\"Orders\""] }
+
+test "columns of the tables named, before words of SQL" { assert hint_words("select fi| from people")[0] == "first_name" }
+
+test "nothing inside a text or a comment" {
+    assert hint_words("select 'fr|'").is_empty()
+    assert hint_words("-- fr|").is_empty()
+}
+
+test "a table whose columns are unknown is asked for" {
+    let (things, _) = sample()
+    let h = suggest("select  from shop.\"Orders\"", 7, .Postgres, things, Map.new(), true)
+    assert h.wanted.len() == 1
+}
+
+test "tables in a statement" {
+    let t = tables_in("select * from a.b x, c join \"D e\" as d on x.i = d.i where 1 in (select 1 from z)", .Postgres)
+    assert t.map { n => "${n.schema}/${n.table}/${n.alias}" } == ["a/b/x", "/c/", "/D e/d", "/z/"]
+}
