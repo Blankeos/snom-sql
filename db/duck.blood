@@ -2,7 +2,7 @@
 /// Homebrew, next to the app's own files, or wherever `SNOM_DUCKDB` points.
 namespace snom
 
-pub extern service DuckLib {
+pub shareable extern service DuckLib {
     fn open(path: [u8], how: u64, mut why: [u8]) -> u64 = "snom_duck_open"
     fn prepare(h: u64, sql: [u8], limit: u64) -> u64 = "snom_duck_prepare"
     fn bind(h: u64, at: u64, null: u64, text: [u8]) = "snom_duck_bind"

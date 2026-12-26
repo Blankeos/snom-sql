@@ -1,0 +1,73 @@
+/// Statements that change what a table is made of.
+namespace snom
+
+@derive(Copy, Eq, Show)
+pub enum Alter { AddColumn, RenameColumn, DropColumn, AddIndex, RenameTable }
+
+pub fn Alter.word(w: Alter) -> str { match w { .AddColumn => "Add column", .RenameColumn => "Rename column", .DropColumn => "Drop column", .AddIndex => "Add index", .RenameTable => "Rename table" } }
+
+/// What an engine can change. An empty statement would be a lie, so the button is not there.
+pub fn Engine.can_alter(e: Engine, w: Alter) -> bool {
+    let t = e.traits()
+    if !t.alters { return false }
+    match w {
+        .RenameTable => !(t.speech is .Cql | .Fire)
+        .AddIndex => !(t.speech is .Snow | .Big) && !(e is .Redshift)
+        _ => true
+    }
+}
+
+/// `name` is the new name, or the index's. `field` is the column it is about, or several with commas for an index.
+/// `type_name` and `default` are SQL the person wrote, and are shown before anything runs.
+pub fn alter_sql(e: Engine, t: Thing, w: Alter, field: str, name: str, type_name: str, nullable: bool, default: str) -> str {
+    let table = e.path(t.schema, t.name)
+    let n = e.ident(name)
+    let f = e.ident(field)
+    let s = e.traits().speech
+    let whole_name = if t.schema.len() > 0 { "${t.schema}.${t.name}" } else { t.name.clone() }
+    match w {
+        .AddColumn => {
+            let given = if default.trim().len() > 0 { " DEFAULT ${default.trim()}" } else { "" }
+            let must = if nullable || s is .Cql { "" } else { " NOT NULL" }
+            let kind = type_name.trim().clone()
+            match s {
+                .Tds | .Cql | .Fire => "ALTER TABLE ${table} ADD ${n} ${kind}${given}${must}"
+                .Oracle => "ALTER TABLE ${table} ADD (${n} ${kind}${given}${must})"
+                .Click => "ALTER TABLE ${table} ADD COLUMN ${n} ${if nullable && !kind.starts_with("Nullable") { "Nullable(${kind})" } else { kind }}${given}"
+                _ => "ALTER TABLE ${table} ADD COLUMN ${n} ${kind}${must}${given}"
+            }
+        }
+        .RenameColumn => match s {
+            .Tds => "EXEC sp_rename ${e.literal("${whole_name}.${field}")}, ${e.literal(name)}, 'COLUMN'"
+            .Fire => "ALTER TABLE ${table} ALTER ${f} TO ${n}"
+            .Cql => "ALTER TABLE ${table} RENAME ${f} TO ${n}"
+            _ => "ALTER TABLE ${table} RENAME COLUMN ${f} TO ${n}"
+        }
+        .DropColumn => if s is .Cql | .Fire { "ALTER TABLE ${table} DROP ${f}" } else { "ALTER TABLE ${table} DROP COLUMN ${f}" }
+        .AddIndex => {
+            let cols: Vec<str> = []
+            for c in field.split(",") { if c.trim().len() > 0 { cols.push(e.ident(c.trim().clone())) } }
+            let list = std.text.join(cols, ", ")
+            if s is .Click { "ALTER TABLE ${table} ADD INDEX ${n} (${list}) TYPE minmax" } else { "CREATE INDEX ${n} ON ${table} (${list})" }
+        }
+        .RenameTable => match s {
+            .Tds => "EXEC sp_rename ${e.literal(whole_name)}, ${e.literal(name)}"
+            .Click => "RENAME TABLE ${table} TO ${e.path(t.schema, name)}"
+            _ => "ALTER TABLE ${table} RENAME TO ${n}"
+        }
+    }
+}
+
+/// Throws a table away, or empties it. `.None` where that is not one statement.
+pub fn drop_sql(e: Engine, t: Thing, empty: bool) -> Option<str> {
+    let table = e.path(t.schema, t.name)
+    let s = e.traits().speech
+    if s is .Redis { return if empty || !(t.sort is .Key) { .None } else { .Some("DEL ${json_text(t.name)}") } }
+    if s is .Mongo { return .Some("db.getCollection(${json_text(t.name)}).${if empty { "deleteMany({})" } else { "drop()" }}") }
+    if s is .Dynamo { return .None }
+    if empty {
+        if !(t.sort is .Table | .Collection) { return .None }
+        return .Some(if s is .Sqlite | .Hrana | .Fire | .Surreal { "DELETE FROM ${table}" } else { "TRUNCATE TABLE ${table}" })
+    }
+    .Some(match t.sort { .View => "DROP VIEW ${table}", .Stored => "DROP MATERIALIZED VIEW ${table}", .Foreign => "DROP FOREIGN TABLE ${table}", _ => if s is .Surreal { "REMOVE TABLE ${table}" } else { "DROP TABLE ${table}" } })
+}

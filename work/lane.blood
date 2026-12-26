@@ -42,17 +42,17 @@ pub struct Note { lane: u64, news: News }
 /// What one lane keeps while its connection lives.
 priv struct Seat { profile: Option<Profile> = .None, password: str = "", asks: str = "", hop: Vec<Hop> = [], db: Vec<Db> = [] }
 
-pub bundle Tools = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, MacTls, Embedded, SqliteLib, DuckLib, Ssh }
+pub bundle Tools = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, MacTls, Embedded, SqliteLib, DuckLib, Ssh }
 
 /// Serves jobs until told to close.
-pub fn lane(id: u64, jobs: std.sync.Channel<Job>, out: std.sync.Channel<Note>, stop: std.sync.Atomic<u64>) needs { Tools } {
+pub fn lane(id: u64, jobs: std.sync.Channel<Job>, out: std.sync.Channel<Note>) needs { Tools } {
     let seat = Seat {}
     while true {
         let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => break }
         // A stop that came too late for the last job must not hit this one.
-        stop.store(0, .Release)
+        Embedded.raise(id, 0)
         if job is .Close { seat.shut(); continue }
-        provide { Stop.On(stop) } { seat.take(id, job, out) }
+        provide { Stop.On(id) } { seat.take(id, job, out) }
     }
     provide { Stop.Never, Way.Direct } { for d in move seat.db { d.close() } }
     for h in move seat.hop { Ssh.stop(h.h) }

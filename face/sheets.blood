@@ -1,0 +1,387 @@
+/// What comes to the front: questions, settings, exports, and lists that float.
+namespace snom
+
+pub fn draw_sheets(mut v: ui.View<Msg>, a: App) {
+    let l: view Look = a.look
+    match a.sheet {
+        .None => {}
+        .Form { form } => draw_form(mut v, a, form)
+        .Confirm { title, text, code, yes, .. } => sheet(mut v, l, "confirm", 440.0, a.h - 48.0, .Escape) { mut v =>
+            v.col("body", ui.Box { gap: 9.0, pad: ui.Insets { left: 22.0, top: 20.0, right: 22.0, bottom: 16.0 } }) { mut v =>
+                sheet_title(mut v, l, title)
+                if text.len() > 0 { words_fill(mut v, "text", text, 13.0, ui.FACE_REGULAR, l.dim) }
+                if code.len() > 0 { code_box(mut v, a, "code", code, 396.0, 150.0) }
+            }
+            sheet_foot(mut v) { mut v =>
+                press(mut v, l, "no", if yes.len() > 0 { "Cancel" } else { "OK" }, .Soft, .Escape)
+                if yes.len() > 0 { press(mut v, l, "yes", yes, .Danger, .Yes) }
+            }
+        }
+        .Review { orders } => sheet(mut v, l, "review", 620.0, a.h - 48.0, .Escape) { mut v =>
+            let n = orders.len()
+            let prod = a.working() && a.sessions[a.here].profile.stage is .Production
+            v.col("body", ui.Box { gap: 9.0, pad: ui.Insets { left: 22.0, top: 20.0, right: 22.0, bottom: 14.0 } }) { mut v =>
+                v.row("top", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                    sheet_title(mut v, l, "${n} ${if n == 1 { "change" } else { "changes" }}")
+                    if prod { stage_mark(mut v, l, .Production) }
+                }
+                words_fill(mut v, "text", if a.engine().traits().transactions { "All of them are saved, or none." } else { "${a.engine().name()} saves these one by one. If one fails, the ones before it stay." }, 12.5, ui.FACE_REGULAR, l.dim)
+                let all = ""
+                for i in 0..std.num.min<u64>(n, 200) { all.push(orders[i].preview(a.engine())); all.push(";\n") }
+                if n > 200 { all.push("-- and ${n - 200} more") }
+                code_box(mut v, a, "code", all.trim().clone(), 576.0, std.num.max<f32>(std.num.min<f32>(a.h - 260.0, 340.0), 80.0))
+            }
+            sheet_foot(mut v) { mut v =>
+                press(mut v, l, "drop", "Discard", .Bare, .Discard)
+                v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                press(mut v, l, "no", "Cancel", .Soft, .Escape)
+                press(mut v, l, "yes", if prod { "Save to production ⌘↩" } else { "Save ⌘↩" }, if prod { .Danger } else { .Main }, .Apply)
+            }
+        }
+        .Settings => draw_settings(mut v, a)
+        .Keys => draw_keys(mut v, a)
+        .Export { format } => sheet(mut v, l, "export", 460.0, a.h - 48.0, .Escape) { mut v =>
+            v.col("body", ui.Box { gap: 12.0, pad: ui.Insets { left: 22.0, top: 20.0, right: 22.0, bottom: 16.0 } }) { mut v =>
+                sheet_title(mut v, l, "Export rows")
+                words_fill(mut v, "text", if a.has_tab() && a.sessions[a.here].tabs[a.sessions[a.here].tab].kind is .Table { "Every row that matches the filters, in this order." } else { "Runs the statement again, without the row limit." }, 12.5, ui.FACE_REGULAR, l.dim)
+                let all = formats()
+                let at: u64 = 0
+                let names: Vec<str> = []
+                for i in 0..all.len() { names.push(all[i].word()); if all[i] == format { at = i } }
+                v.col("list", ui.Box { gap: 1.0 }) { mut v => for i in 0..all.len() { menu_item(mut v, l, i, names[i], ".${all[i].ext()}", i == at, .ExportAs(all[i])) } }
+            }
+            sheet_foot(mut v) { mut v =>
+                press(mut v, l, "no", "Cancel", .Soft, .Escape)
+                press(mut v, l, "yes", "Choose where…", .Main, .ExportGo)
+            }
+        }
+        .Import { rows, map, name } => draw_import(mut v, a, rows, map, name)
+        .Value { tab, .. } => {
+            let (w, h) = (std.num.min<f32>(a.w - 80.0, 700.0), std.num.min<f32>(a.h - 180.0, 460.0))
+            sheet(mut v, l, "value", w, a.h - 48.0, .Escape) { mut v =>
+                v.row("top", ui.Box { h: .Fixed { pt: 46.0 }, align: .Center, gap: 8.0, pad: ui.Insets { left: 20.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+                    words_fill(mut v, "name", tab.title, 13.5, ui.FACE_SEMIBOLD, l.ink)
+                    knob(mut v, l, "copy", "Copy", "doc.on.doc", 28.0, false, .CopyText(tab.script.text.clone()))
+                }
+                line_across(mut v, l, "rule")
+                draw_editor(mut v, a, tab, w, h)
+                line_across(mut v, l, "under")
+                let free = a.locked().len() == 0
+                sheet_foot(mut v) { mut v =>
+                    let text = tab.script.text
+                    let deep = text.starts_with("{") || text.starts_with("[")
+                    words_fill(mut v, "note", if deep && !json_ok(text) { "Not valid JSON" } else { "${grouped(text.len())} bytes" }, 12.0, ui.FACE_REGULAR, if deep && !json_ok(text) { l.warn } else { l.faint })
+                    press(mut v, l, "no", if free { "Cancel" } else { "Close" }, .Soft, .Escape)
+                    if free { press(mut v, l, "yes", "Set value ⌘↩", .Main, .SaveValue) }
+                }
+            }
+        }
+        .SaveQuery { name } => sheet(mut v, l, "save", 400.0, a.h - 48.0, .Escape) { mut v =>
+            v.col("body", ui.Box { gap: 12.0, pad: ui.Insets { left: 22.0, top: 20.0, right: 22.0, bottom: 14.0 } }) { mut v =>
+                sheet_title(mut v, l, "Save query")
+                input(mut v, l, "name", "Name", name, |move t| -> Msg { .KeepName(t) })
+                v.on_key(.Enter, ui.Mods {}, .KeepDone)
+            }
+            sheet_foot(mut v) { mut v =>
+                press(mut v, l, "no", "Cancel", .Soft, .Escape)
+                press(mut v, l, "yes", "Save", .Main, .KeepDone)
+            }
+        }
+        .Alter { what, name, type_name, default, nullable, field } => sheet(mut v, l, "alter", 480.0, a.h - 48.0, .Escape) { mut v =>
+            v.col("body", ui.Box { gap: 9.0, pad: ui.Insets { left: 22.0, top: 20.0, right: 22.0, bottom: 14.0 } }) { mut v =>
+                sheet_title(mut v, l, if what is .DropColumn | .RenameColumn { "${what.word()} ${field}" } else { what.word() })
+                if !(what is .DropColumn) { labelled(mut v, l, "name", "Name") { mut v => input(mut v, l, "text", "name", name, |move t| -> Msg { .AlterName(t) }) } }
+                if what is .AddIndex { labelled(mut v, l, "cols", "Columns") { mut v => input(mut v, l, "text", "one, two", field, |move t| -> Msg { .AlterField(t) }) } }
+                if what is .AddColumn {
+                    labelled(mut v, l, "type", "Type") { mut v => input(mut v, l, "text", "type", type_name, |move t| -> Msg { .AlterType(t) }) }
+                    labelled(mut v, l, "default", "Default") { mut v => input(mut v, l, "text", "none, or SQL like now() or 'new'", default, |move t| -> Msg { .AlterDefault(t) }) }
+                    switch_row(mut v, l, "null", "Can be empty", "", nullable, .AlterNull)
+                }
+                let sql = a.alter_text()
+                if sql.len() > 0 { code_box(mut v, a, "code", sql, 436.0, 90.0) }
+                if what is .DropColumn { words_fill(mut v, "text", "Its values go with it. This cannot be undone.", 12.5, ui.FACE_REGULAR, l.dim) }
+            }
+            sheet_foot(mut v) { mut v =>
+                press(mut v, l, "no", "Cancel", .Soft, .Escape)
+                press(mut v, l, "yes", what.word(), if what is .DropColumn { .Danger } else { .Main }, .AlterDo)
+            }
+        }
+    }
+}
+
+pub fn sheet_title(mut v: ui.View<Msg>, l: Look, text: str) {
+    v.text_box("title", text, .Fill, .Hug, v.style(ui.Style { font: face(16.0, ui.FACE_SEMIBOLD), color: .Some(l.ink) }))
+    v.describe_heading()
+}
+
+pub fn sheet_foot(mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    v.row("foot", ui.Box { align: .Center, justify: .End, gap: 8.0, pad: ui.Insets { left: 22.0, top: 4.0, right: 16.0, bottom: 16.0 } }) { mut v => body(mut v) }
+}
+
+/// Statements in a quiet box, no taller than `most`.
+pub fn code_box(mut v: ui.View<Msg>, a: App, key: str, text: str, w: f32, most: f32) {
+    let l: view Look = a.look
+    let size = a.store.settings.size.to_f32()
+    let wide = std.num.max<u64>(((w - 26.0) / (size * a.cell)).to_u64(), 10)
+    let s = Script.of(wrap_code(text, wide))
+    let tall = std.num.min<f32>(s.lines.len().to_f32() * (size * 1.6).round() + 28.0, most)
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: tall }, style: v.style(ui.Style { bg: .Some(l.hush), radius: 8.0, clip_children: true }) }) { mut v => draw_code(mut v, a, "text", s.text, w, tall) }
+}
+
+/// Breaks lines that are longer than `wide` letters, at spaces where there are any.
+pub fn wrap_code(text: str, wide: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let first = true
+    for whole_line in text.split("\n") {
+        if !first { out.push_byte('\n') }
+        first = false
+        let rest: str = "${whole_line}"
+        while rest.len() > wide {
+            let cut = rest.floor_char_boundary(wide)
+            let k = cut
+            while k > cut / 2 && rest.byte(k) != ' ' { k -= 1 }
+            if k <= cut / 2 { k = std.num.max<u64>(cut, 1) }
+            out.push_str(rest[0..k])
+            out.push_str("\n  ")
+            rest = rest[k..rest.len()].trim_start().clone()
+        }
+        out.push_str(rest)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn draw_import(mut v: ui.View<Msg>, a: App, rows: Rows, map: Vec<Option<u64>>, name: str) {
+    let l: view Look = a.look
+    let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+    sheet(mut v, l, "import", 560.0, a.h - 48.0, .Escape) { mut v =>
+        v.col("head", ui.Box { gap: 6.0, pad: ui.Insets { left: 22.0, top: 20.0, right: 22.0, bottom: 8.0 } }) { mut v =>
+            sheet_title(mut v, l, "Import ${grouped(rows.count())} rows into ${t.thing.name}")
+            words_fill(mut v, "text", "From ${name}. Rows go in together, or not at all.", 12.5, ui.FACE_REGULAR, l.dim)
+        }
+        v.scroll("body", ui.Box { h: .Hug, max_h: std.num.max<f32>(a.h - 220.0, 120.0), gap: 4.0, pad: ui.Insets { left: 22.0, top: 6.0, right: 22.0, bottom: 14.0 } }) { mut v =>
+            if t.shape is .Some(s) {
+                for i in 0..std.num.min<u64>(s.fields.len(), map.len()) {
+                    let x: view Field = s.fields[i]
+                    v.row_ix(i, ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 10.0 }) { mut v =>
+                        v.text_box("name", fit(mut v, x.name, face(12.5, ui.FACE_MEDIUM), 140.0), .Fixed { pt: 150.0 }, .Hug, v.style(ui.Style { font: face(12.5, ui.FACE_MEDIUM), color: .Some(l.ink) }))
+                        let from = match map[i] { .Some(c) => rows.cols[c].name.clone(), .None => if x.auto || x.default.len() > 0 { "Its default" } else { "Leave empty" } }
+                        drop_press(mut v, l, "from", fit(mut v, from, face(12.5, ui.FACE_MEDIUM), 150.0), 190.0, .ShowMenu(.MapTo { col: i, x: (a.w - 560.0) * 0.5 + 180.0, y: std.num.min<f32>(a.h * 0.5, 300.0) }))
+                        let sample = if map[i] is .Some(c) { rows.value(0, c) ?? "NULL" } else { "" }
+                        words(mut v, "sample", fit(mut v, one_space(sample), face(12.0, ui.FACE_REGULAR), 130.0), 12.0, ui.FACE_REGULAR, l.faint)
+                    }
+                }
+            }
+        }
+        sheet_foot(mut v) { mut v =>
+            press(mut v, l, "no", "Cancel", .Soft, .Escape)
+            press(mut v, l, "yes", "Import", .Main, .ImportGo)
+        }
+    }
+}
+
+priv fn draw_settings(mut v: ui.View<Msg>, a: App) {
+    let l: view Look = a.look
+    let s: view Settings = a.store.settings
+    sheet(mut v, l, "settings", 520.0, a.h - 48.0, .Escape) { mut v =>
+        v.scroll("body", ui.Box { h: .Hug, max_h: a.h - 48.0, gap: 14.0, pad: ui.Insets { left: 22.0, top: 20.0, right: 22.0, bottom: 20.0 } }) { mut v =>
+            v.row("top", ui.Box { align: .Center }) { mut v =>
+                sheet_title(mut v, l, "Settings")
+                knob(mut v, l, "close", "Close", "xmark", 26.0, false, .Escape)
+            }
+            labelled(mut v, l, "shade", "Appearance") { mut v => choices(mut v, l, "pick", ["System", "Light", "Dark"], match s.shade { .System => 0, .Light => 1, .Dark => 2 }) { i => .Pref(.Shade(match i { 0 => .System, 1 => .Light, _ => .Dark })) } }
+            theme_row(mut v, l, "light", "Light theme", false, s.light)
+            theme_row(mut v, l, "dark", "Dark theme", true, s.dark)
+            labelled(mut v, l, "size", "Text size") { mut v =>
+                knob(mut v, l, "less", "Smaller", "minus", 26.0, false, .Pref(.Size(s.size - 0.5)))
+                v.text_box("now", "${s.size}", .Fixed { pt: 34.0 }, .Hug, v.style(ui.Style { font: centred(12.5, ui.FACE_MEDIUM), color: .Some(l.ink) }))
+                knob(mut v, l, "more", "Larger", "plus", 26.0, false, .Pref(.Size(s.size + 0.5)))
+            }
+            labelled(mut v, l, "limit", "Row limit") { mut v =>
+                let all: Vec<u64> = [500, 1000, 5000, 50000]
+                let at: u64 = 9
+                for i in 0..all.len() { if all[i] == s.limit { at = i } }
+                choices(mut v, l, "pick", ["500", "1,000", "5,000", "50,000"], at) { i => .Pref(.Limit(match i { 0 => 500, 1 => 1000, 2 => 5000, _ => 50000 })) }
+            }
+            v.col("switches", ui.Box { gap: 8.0 }) { mut v =>
+                switch_row(mut v, l, "vim", "Vim keys", "In the editor and in the grid", s.vim, .Pref(.Vim))
+                switch_row(mut v, l, "guard", "Ask before every write in production", "Statements that delete or drop always ask", s.guard, .Pref(.Guard))
+                switch_row(mut v, l, "past", "Remember what was run", "On this Mac only, and never a statement with a password in it", s.history, .Pref(.History))
+            }
+            if !a.store.past.is_empty() { v.row("clear", ui.Box { }) { mut v => press(mut v, l, "go", "Clear history", .Soft, .Pref(.ClearHistory)) } }
+        }
+    }
+}
+
+priv fn theme_row(mut v: ui.View<Msg>, l: Look, key: str, name: str, dark: bool, now: str) {
+    labelled(mut v, l, key, name) { mut v =>
+        v.row("list", ui.Box { gap: 8.0 }) { mut v =>
+            for x in looks() {
+                if x.dark != dark { continue }
+                let on = x.id == now
+                v.col(x.id, ui.Box { w: .Fixed { pt: 82.0 }, gap: 5.0, align: .Center }) { mut v =>
+                    v.stack("swatch", ui.Box { h: .Fixed { pt: 46.0 }, style: v.style(ui.Style { radius: 9.0, squircle: true, bg: .Some(x.paper), border_w: if on { 2.0 } else { 1.0 }, border: .Some(if on { l.accent } else { l.line }), clip_children: true }) }) { mut v =>
+                        v.col("page", ui.Box { h: .Fill, pad: ui.Insets { left: 20.0, top: 9.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                            v.col("card", ui.Box { h: .Fill, gap: 4.0, style: v.style(ui.Style { bg: .Some(x.card), radius: 5.0, pad: ui.Insets.xy(7.0, 7.0) }) }) { mut v =>
+                                v.rect("a", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 3.0 }, style: v.style(ui.Style { bg: .Some(x.ink), radius: 1.5 }) })
+                                v.rect("b", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 3.0 }, style: v.style(ui.Style { bg: .Some(x.accent), radius: 1.5 }) })
+                                v.rect("c", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 3.0 }, style: v.style(ui.Style { bg: .Some(x.faint), radius: 1.5 }) })
+                            }
+                        }
+                        let id = v.scope_id().child("press")
+                        v.button_box("press", x.name, .Fill, .Fill, v.style(ui.Style { font: face(0.0, 0), bg: .Some(ui.Color.clear()), radius: 9.0, pad: ui.Insets.zero(), focus_for: id }), .Pref(if dark { .Dark(x.id.clone()) } else { .Light(x.id.clone()) }))
+                        v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                    }
+                    words(mut v, "name", x.name, 11.5, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, if on { l.ink } else { l.dim })
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_keys(mut v: ui.View<Msg>, a: App) {
+    let l: view Look = a.look
+    let left: Vec<(str, str)> = [("Command palette", "⌘K"), ("Go to table", "⌘P"), ("New query", "⌘T"), ("New connection", "⌘N"), ("Close tab", "⌘W"), ("Next tab", "⌃⇥"), ("Tab 1 to 9", "⌘1…9"), ("Sidebar", "⌘B"), ("Row details", "⌘I"), ("History", "⌘Y"), ("Reload", "⌘R"), ("Light or dark", "⇧⌘L"), ("Settings", "⌘,")]
+    let right: Vec<(str, str)> = [("Run statement or selection", "⌘↩"), ("Run everything", "⇧⌘↩"), ("Stop", "⌘."), ("Suggest", "⌃Space"), ("Comment out", "⌘/"), ("Tidy up the SQL", "⇧⌘F"), ("Find, or filter", "⌘F"), ("Save query, or review rows", "⌘S"), ("Edit a cell", "↩"), ("Whole value", "Space"), ("Follow a key", "⌘ click"), ("Set to NULL", "⌫"), ("Delete rows", "⌘⌫")]
+    sheet(mut v, l, "keys", 620.0, a.h - 48.0, .Escape) { mut v =>
+        v.col("body", ui.Box { gap: 14.0, pad: ui.Insets { left: 24.0, top: 20.0, right: 24.0, bottom: 22.0 } }) { mut v =>
+            v.row("top", ui.Box { align: .Center }) { mut v => sheet_title(mut v, l, "Keyboard shortcuts"); knob(mut v, l, "close", "Close", "xmark", 26.0, false, .Escape) }
+            v.row("both", ui.Box { gap: 36.0 }) { mut v =>
+                for k in 0..2u64 {
+                    let list: view Vec<(str, str)> = if k == 0 { left } else { right }
+                    v.col_ix(k, ui.Box { gap: 0.0 }) { mut v =>
+                        for i in 0..list.len() { v.row_ix(i, ui.Box { h: .Fixed { pt: 25.0 }, align: .Center }) { mut v => words_fill(mut v, "what", list[i].0, 12.5, ui.FACE_REGULAR, l.ink); words(mut v, "keys", list[i].1, 12.5, ui.FACE_REGULAR, l.dim) } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- Lists that float
+
+pub fn draw_menus(mut v: ui.View<Msg>, a: App) {
+    let l: view Look = a.look
+    let close: Msg = .ShowMenu(.None)
+    match a.menu {
+        .None | .Engine => {}
+        .Session => popup(mut v, l, "menu", 8.0, TOP + 40.0, 270.0, a.h - 120.0, move close) { mut v =>
+            for i in 0..a.sessions.len() { let s: view Session = a.sessions[i]; menu_item(mut v, l, i, fit(mut v, s.profile.label(), face(12.5, ui.FACE_REGULAR), 170.0), s.profile.engine.name(), i == a.here, .Session(i)) }
+            menu_rule(mut v, l, "rule")
+            menu_item(mut v, l, 100, "All connections", "", false, .Do(.Home))
+            menu_item(mut v, l, 101, "New connection", "⌘N", false, .Do(.NewConnection))
+            if a.working() { menu_item(mut v, l, 102, "Disconnect", "", false, .Leave(a.here)) }
+        }
+        .Database => popup(mut v, l, "menu", 8.0, std.num.max<f32>(a.h - 40.0 - std.num.min<f32>(a.sessions[a.here].databases.len().to_f32() * 28.0 + 10.0, 360.0), 60.0), 270.0, 360.0, move close) { mut v =>
+            let s: view Session = a.sessions[a.here]
+            for i in 0..std.num.min<u64>(s.databases.len(), 500) { menu_item(mut v, l, i, fit(mut v, s.databases[i], face(12.5, ui.FACE_REGULAR), 230.0), "", s.databases[i] == s.profile.database, .Database(s.databases[i].clone())) }
+        }
+        .Column { filter, x, y } => popup(mut v, l, "menu", x, y, 230.0, std.num.max<f32>(a.h - y - 20.0, 120.0), move close) { mut v =>
+            let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+            let now = if filter < t.ask.filters.len() { t.ask.filters[filter].col.clone() } else { "" }
+            for i in 0..t.width() { let c: view Column = t.results[t.at].rows.cols[i]; menu_item(mut v, l, i, fit(mut v, c.name, face(12.5, ui.FACE_REGULAR), 130.0), short_type(c.type_name), c.name == now, .FilterCol(filter, c.name.clone())) }
+        }
+        .Op { filter, x, y } => popup(mut v, l, "menu", x, y, 180.0, std.num.max<f32>(a.h - y - 20.0, 120.0), move close) { mut v =>
+            let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+            let all = ops()
+            for i in 0..all.len() { menu_item(mut v, l, i, all[i].word(), "", filter < t.ask.filters.len() && t.ask.filters[filter].op == all[i], .FilterOp(filter, all[i])) }
+        }
+        .Thing { ix, x, y } => if a.working() && ix < a.sessions[a.here].things.len() {
+            let t: view Thing = a.sessions[a.here].things[ix]
+            let free = !a.sessions[a.here].profile.read_only
+            popup(mut v, l, "menu", std.num.min<f32>(x, a.w - 230.0), std.num.min<f32>(y, a.h - 190.0), 210.0, 300.0, move close) { mut v =>
+                menu_item(mut v, l, 0, "Open rows", "", false, .OpenThing(ix))
+                menu_item(mut v, l, 1, "Open structure", "", false, .Do(.Structure { ix }))
+                menu_item(mut v, l, 2, "Copy name", "", false, .CopyText(t.name.clone()))
+                if free && drop_sql(a.engine(), t, true) is .Some(_) { menu_rule(mut v, l, "rule"); menu_item(mut v, l, 4, "Empty…", "", false, .DropThing(ix, true)) }
+                if free && drop_sql(a.engine(), t, false) is .Some(_) { menu_item(mut v, l, 5, if t.sort is .Key { "Delete…" } else { "Drop…" }, "", false, .DropThing(ix, false)) }
+            }
+        }
+        .Cell { x, y } => if a.has_tab() {
+            let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+            let table = t.kind is .Table
+            let free = a.locked().len() == 0
+            popup(mut v, l, "menu", std.num.min<f32>(x, a.w - 240.0), std.num.max<f32>(std.num.min<f32>(y, a.h - (if free { 350.0 } else { 230.0 })), 40.0), 220.0, 400.0, move close) { mut v =>
+                menu_item(mut v, l, 0, "Whole value", "Space", false, .OpenValue)
+                if table && t.width() > t.grid.col && t.shape is .Some(s) && s.bond_at(t.results[t.at].rows.cols[t.grid.col].name) is .Some(b) { menu_item(mut v, l, 1, fit(mut v, "Go to ${b.table}", face(12.5, ui.FACE_REGULAR), 140.0), "⌘↩", false, .Follow) }
+                if table { menu_item(mut v, l, 2, "Only rows like this", "", false, .FilterByCell) }
+                menu_rule(mut v, l, "rule")
+                menu_item(mut v, l, 10, "Copy as CSV", "", false, .CopyCells(.Csv))
+                menu_item(mut v, l, 11, "Copy as JSON", "", false, .CopyCells(.Json))
+                menu_item(mut v, l, 12, "Copy as SQL", "", false, .CopyCells(.Sql))
+                menu_item(mut v, l, 13, "Copy as Markdown", "", false, .CopyCells(.Markdown))
+                if free {
+                    menu_rule(mut v, l, "rule2")
+                    menu_item(mut v, l, 20, "Set to NULL", "⌫", false, .SetNull)
+                    menu_item(mut v, l, 21, "Set to default", "", false, .SetDefault)
+                    menu_item(mut v, l, 22, "Take back changes", "⌘Z", false, .Undo2)
+                    menu_item(mut v, l, 23, "Delete rows", "⌘⌫", false, .DropRows)
+                }
+            }
+        }
+        .MapTo { col, x, y } => if a.sheet is .Import { rows, map, .. } {
+            popup(mut v, l, "menu", x, y, 230.0, std.num.max<f32>(a.h - y - 20.0, 120.0), move close) { mut v =>
+                menu_item(mut v, l, 0, "Nothing", "", map[col] is .None, .MapTo(col, .None))
+                for i in 0..rows.cols.len() { menu_item(mut v, l, i + 1, fit(mut v, rows.cols[i].name, face(12.5, ui.FACE_REGULAR), 190.0), "", map[col] == Option.Some(i), .MapTo(col, .Some(i))) }
+            }
+        }
+    }
+}
+
+priv fn menu_rule(mut v: ui.View<Msg>, l: Look, key: str) { v.col(key, ui.Box { pad: ui.Insets.xy(8.0, 4.0) }) { mut v => line_across(mut v, l, "line") } }
+
+pub fn draw_palette(mut v: ui.View<Msg>, a: App, p: Palette) {
+    let l: view Look = a.look
+    let all = a.offers()
+    let w: f32 = std.num.min<f32>(a.w - 60.0, 560.0)
+    v.stack("palette", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true, fade_enter: true }) }) { mut v =>
+        v.rect("away", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.on_click(.CloseMenu)
+        v.decorative()
+        v.col("frame", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top: std.num.max<f32>(a.h * 0.14, 40.0), right: 0.0, bottom: 0.0 } }) { mut v =>
+            let st = float_style(l)
+            st.pad = ui.Insets.zero()
+            st.radius = 13.0
+            st.shadow_blur = 50.0
+            st.shadow_dy = 18.0
+            st.enter_dy = -6.0
+            st.fade_enter = true
+            v.col("panel", ui.Box { w: .Fixed { pt: w }, style: v.style(st) }) { mut v =>
+                v.row("ask", ui.Box { h: .Fixed { pt: 48.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                    glyph(mut v, "sign", if p.hunt is .History { "clock.arrow.circlepath" } else { "magnifyingglass" }, 13.0, l.faint)
+                    let hint = match p.hunt { .Commands => "Do something", .Tables => "Go to table", .History => "Search what was run" }
+                    v.field("text", hint, p.text, ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: v.style(ui.Style { font: face(15.0, ui.FACE_REGULAR), color: .Some(l.ink), caret_ink: .Some(l.accent), bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(0.0, 5.5), border_w: 0.0, radius: 0.0 }) }) { move t => .PalText(t) }
+                    v.on_key(.Down, ui.Mods {}, .PalMove(1))
+                    v.on_key(.Up, ui.Mods {}, .PalMove(-1))
+                    v.on_key(.Char { ch: 110 }, ui.Mods { ctrl: true }, .PalMove(1))
+                    v.on_key(.Char { ch: 112 }, ui.Mods { ctrl: true }, .PalMove(-1))
+                    v.on_key(.Char { ch: 106 }, ui.Mods { ctrl: true }, .PalMove(1))
+                    v.on_key(.Char { ch: 107 }, ui.Mods { ctrl: true }, .PalMove(-1))
+                    v.on_key(.Enter, ui.Mods {}, .PalPick(p.at))
+                }
+                line_across(mut v, l, "rule")
+                let shown = std.num.min<u64>(all.len(), 11)
+                let from = std.num.min<u64>((p.sy / 32.0).round().to_u64(), all.len() - shown)
+                v.col("list", ui.Box { pad: ui.Insets.all(6.0) }) { mut v =>
+                    if all.is_empty() { v.col("none", ui.Box { pad: ui.Insets.xy(10.0, 8.0) }) { mut v => words(mut v, "text", if p.hunt is .History { "Nothing was run here yet" } else { "Nothing found" }, 12.5, ui.FACE_REGULAR, l.faint) } }
+                    for i in from..from + shown {
+                        let o: view Offer = all[i]
+                        let on = i == p.at
+                        v.stack_ix(i, ui.Box { h: .Fixed { pt: 32.0 } }) { mut v =>
+                            let id = v.scope_id().child("item")
+                            v.button_box("item", o.name, .Fill, .Fill, v.style(ui.Style { font: face(0.0, 0), radius: 7.0, bg: .Some(if on { l.pick } else { ui.Color.clear() }), hover_bg: .Some(if on { l.pick } else { l.hush }), pad: ui.Insets.zero(), focus_for: id }), .PalPick(i))
+                            v.row("over", ui.Box { h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                                v.decorative()
+                                let right = if o.keys.len() > 0 { o.keys.clone() } else { o.note.clone() }
+                                let mono_name = p.hunt is .History
+                                let f = if mono_name { mono(12.0) } else { face(13.0, ui.FACE_REGULAR) }
+                                let name = if mono_name { let most = ((w - 150.0) / (12.0 * a.cell)).to_u64(); if o.name.len() > most { "${o.name[0..o.name.floor_char_boundary(most)]}…" } else { o.name.clone() } } else { fit(mut v, o.name, f, w - 170.0) }
+                                v.text_box("name", name, .Fill, .Hug, v.style(ui.Style { font: f, color: .Some(l.ink) }))
+                                words(mut v, "note", fit(mut v, right, face(12.0, ui.FACE_REGULAR), 120.0), 12.0, ui.FACE_REGULAR, l.faint)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

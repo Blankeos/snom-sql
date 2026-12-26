@@ -1,0 +1,76 @@
+/// Lays SQL out again: one clause to a line, keywords in capitals, nothing else touched.
+namespace snom
+
+priv fn begins_clause(w: str) -> bool { is_one(w, ["select", "from", "where", "group", "order", "having", "limit", "offset", "union", "intersect", "except", "values", "set", "returning", "insert", "update", "delete", "with", "window", "fetch", "join", "left", "right", "inner", "full", "cross"]) }
+
+priv fn is_one(w: str, list: [str]) -> bool { for x in list { if x == w { return true } }; false }
+
+pub fn tidy_sql(text: str, e: Engine) -> str {
+    let ps: Vec<Piece> = []
+    for p in lex(text, e) { if !(p.part is .Space) { ps.push(p) } }
+    let out = std.bytes.Bytes.new()
+    // For every open bracket: whether a statement began in it, and so its lines go deeper.
+    let deep: Vec<bool> = []
+    let level: u64 = 0
+    let clause = ""
+    let last = ""
+    let last_part: Part = .Space
+    let line_start = true
+    for i in 0..ps.len() {
+        let p = ps[i]
+        let raw: str = text[p.at..p.end].clone()
+        let low = if p.part is .Keyword | .Word { lower_part(text, p) } else { "" }
+        let word = if p.part is .Keyword { upper_of(raw) } else { raw }
+        let flat = !deep.is_empty() && !deep[deep.len() - 1]
+        let joined = (low == "join" && (last == "left" || last == "right" || last == "inner" || last == "outer" || last == "full" || last == "cross")) || (low == "from" && (last == "delete" || last == "distinct"))
+        let call = i + 1 < ps.len() && text[ps[i + 1].at..ps[i + 1].end] == "("
+        let opens = p.part is .Keyword && begins_clause(low) && !flat && !joined && !((low == "left" || low == "right" || low == "values" && clause == "set") && call) && !(low == "set" && last == "update") && !(low == "update" && last == "for" || low == "delete" && last == "on" || low == "update" && last == "on" || low == "select" && last == "as" && false)
+        let also = !flat && (low == "and" && clause != "between" || low == "or") && (clause == "where" || clause == "having" || clause == "on")
+        if low == "between" { clause = "between" } else if low == "and" && clause == "between" { clause = "where" }
+        if p.part is .Note {
+            if !line_start { out.push_byte(if text[last_end(ps, i)..p.at].contains("\n") { '\n' } else { ' ' }) }
+            out.push_str(raw)
+            out.push_byte('\n')
+            for _ in 0..level { out.push_str("  ") }
+            line_start = true
+            last = ""
+            last_part = .Note
+            continue
+        }
+        if (opens || also) && !line_start {
+            out.push_byte('\n')
+            for _ in 0..level { out.push_str("  ") }
+            if also { out.push_str("  ") }
+            line_start = true
+        }
+        if opens { clause = low.clone() } else if low == "on" { clause = "on" }
+        if word == ")" {
+            let d = deep.pop() ?? false
+            if d { level -= 1; out.push_byte('\n'); for _ in 0..level { out.push_str("  ") }; line_start = true }
+        }
+        let tight = word == "," || word == ";" || word == ")" || word == "." || word == "::" || last == "(" || last == "." || last == "::" || last == "[" || word == "[" || word == "]" || (word == "(" && (last_part is .Word | .Name || is_call_word(last)))
+        if !line_start && !tight { out.push_byte(' ') }
+        out.push_str(word)
+        line_start = false
+        if word == "(" {
+            let nested = i + 1 < ps.len() && (lower_part(text, ps[i + 1]) == "select" || lower_part(text, ps[i + 1]) == "with")
+            deep.push(nested)
+            if nested { level += 1; out.push_byte('\n'); for _ in 0..level { out.push_str("  ") }; line_start = true }
+        }
+        if word == ";" && i + 1 < ps.len() { out.push_str("\n\n"); line_start = true; level = 0; deep.clear(); clause = "" }
+        last = if low.len() > 0 { low } else { word }
+        last_part = p.part
+    }
+    std.text.from_utf8_lossy(out.view_of()).trim().clone()
+}
+
+priv fn last_end(ps: Vec<Piece>, i: u64) -> u64 { if i == 0 { 0 } else { ps[i - 1].end } }
+
+priv fn is_call_word(w: str) -> bool { is_one(w, ["count", "sum", "avg", "min", "max", "coalesce", "cast", "left", "right", "replace", "date", "nullif", "exists", "char", "varchar", "numeric", "decimal"]) }
+
+priv fn upper_of(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = text
+    for c in b { out.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c }) }
+    std.text.from_utf8_lossy(out.view_of())
+}

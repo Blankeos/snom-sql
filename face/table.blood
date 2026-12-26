@@ -1,0 +1,304 @@
+/// One table: its rows, what they are made of, and the statement that made it.
+namespace snom
+
+/// Something went wrong, said where the rows would be.
+pub fn draw_fault(mut v: ui.View<Msg>, l: Look, f: Fault, w: f32, h: f32) {
+    v.col("fault", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, gap: 5.0, pad: ui.Insets { left: 18.0, top: 16.0, right: 18.0, bottom: 10.0 }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.row("top", ui.Box { gap: 8.0 }) { mut v =>
+            glyph(mut v, "sign", "exclamationmark.circle.fill", 13.0, l.bad)
+            v.col("words", ui.Box { gap: 5.0 }) { mut v =>
+                v.text_box("text", f.text, .Fill, .Hug, v.style(ui.Style { font: face(13.0, ui.FACE_MEDIUM), color: .Some(l.ink) }))
+                v.on_click(.CopyText(f.text.clone()))
+                if f.hint.len() > 0 { v.text_box("hint", f.hint, .Fill, .Hug, v.style(ui.Style { font: face(12.5, ui.FACE_REGULAR), color: .Some(l.dim) })) }
+                if f.code.len() > 0 { words(mut v, "code", f.code, 11.5, ui.FACE_MONO, l.faint) }
+            }
+        }
+    }
+}
+
+pub fn draw_table(mut v: ui.View<Msg>, a: App, t: Tab, f: Frame) {
+    let l: view Look = a.look
+    let w = f.w - f.detail
+    v.stack("table", ui.Box { h: .Fill }) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed { pt: BAR }, align: .Center, gap: 4.0, pad: ui.Insets { left: 9.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+            let ddl = t.shape is .Some(s) && s.ddl.len() > 0
+            let at: u64 = match t.side { .Data => 0, .Structure => 1, .Sql => 2 }
+            let names: Vec<str> = if ddl || t.side is .Sql { ["Rows", "Structure", "SQL"] } else { ["Rows", "Structure"] }
+            choices(mut v, l, "sides", names.view_of(), at) { i => .Show2(match i { 0 => .Data, 1 => .Structure, _ => .Sql }) }
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            if t.side is .Data {
+                let why = a.locked()
+                if why.len() == 0 { knob(mut v, l, "add", "Add a row", "plus", 28.0, false, .AddRow) }
+                knob(mut v, l, "filter", "Filter", "line.3.horizontal.decrease", 28.0, t.filtering, .Filters)
+                if why.len() == 0 { knob(mut v, l, "import", "Import rows", "square.and.arrow.down", 28.0, false, .Do(.Import)) }
+                knob(mut v, l, "export", "Export rows", "square.and.arrow.up", 28.0, false, .Do(.Export))
+                knob(mut v, l, "again", "Reload", "arrow.clockwise", 28.0, false, .Reload)
+                knob(mut v, l, "details", "Row details", "sidebar.right", 28.0, a.details, .Do(.Details))
+            }
+        }
+        match t.side {
+            .Data => {
+                if t.filtering { v.col("filters-at", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: BAR, right: 0.0, bottom: 0.0 } }) { mut v => v.spacer("x", .Fill, .Fixed { pt: 0.0 }) } }
+                draw_filters(mut v, a, t, f)
+                v.col("rows-at", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: BAR + f.filters - 1.0, right: 0.0, bottom: 0.0 } }) { mut v => v.decorative(); line_across(mut v, l, "rule") }
+                if t.fault is .Some(x) && t.results.is_empty() { v.col("fault-at", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: BAR + f.filters, right: 0.0, bottom: 0.0 } }) { mut v => draw_fault(mut v, l, x, w, f.grid) } }
+                else if t.results.is_empty() { waiting(mut v, a, t, BAR + f.filters) }
+                table_foot(mut v, a, t, f)
+            }
+            .Structure => draw_shape(mut v, a, t, f)
+            .Sql => v.col("sql-at", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: BAR, right: 0.0, bottom: 0.0 } }) { mut v => if t.shape is .Some(s) { draw_code(mut v, a, "ddl", s.ddl, f.w, f.h - BAR) } }
+        }
+        if t.side is .Data && !t.results.is_empty() {
+            // The grid places itself: its corner is at the bottom of whatever is above it.
+            v.col("grid-at", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: BAR + f.filters, right: 0.0, bottom: 0.0 } }) { mut v =>
+                draw_grid(mut v, a, t, w, f.grid)
+                cell_keys(mut v)
+            }
+            if f.detail > 0.0 { draw_details(mut v, a, t, f, BAR + f.filters) }
+        }
+    }
+}
+
+/// Keys while a cell is being typed in.
+pub fn cell_keys(mut v: ui.View<Msg>) { let _ = v.scope_id() }
+
+/// Nothing has come yet. Said only when it takes a moment, so quick answers do not flicker.
+pub fn waiting(mut v: ui.View<Msg>, a: App, t: Tab, top: f32) {
+    if !t.running || a.now < t.began + 250_000_000 { return }
+    v.row("waiting", ui.Box { gap: 9.0, align: .Center, pad: ui.Insets { left: 18.0, top: top + 14.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        words(mut v, "text", "Working… ${time_word((a.now - t.began) / 100_000_000 * 100_000_000)}", 12.5, ui.FACE_REGULAR, a.look.dim)
+        press(mut v, a.look, "stop", "Stop", .Soft, .Stop)
+    }
+}
+
+priv fn table_foot(mut v: ui.View<Msg>, a: App, t: Tab, f: Frame) {
+    let l: view Look = a.look
+    v.col("foot-at", ui.Box { h: .Fill, justify: .End }) { mut v =>
+        line_across(mut v, l, "rule")
+        v.row("foot", ui.Box { h: .Fixed { pt: FOOT - 1.0 }, align: .Center, gap: 10.0, pad: ui.Insets { left: 14.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
+            let n = if t.results.is_empty() { 0 } else { t.results[0].rows.count() }
+            let text = if t.results.is_empty() { "" } else if n == 0 { if t.ask.filters.is_empty() && t.ask.where.len() == 0 { "No rows" } else { "No rows match" } }
+                else if t.total is .Some(c) { if c > n { "${grouped(n)} of ${grouped(c)} rows" } else { "${grouped(n)} ${if n == 1 { "row" } else { "rows" }}" } }
+                else if t.results[0].rows.more { "${grouped(n)} rows, and more" } else { "${grouped(n)} rows" }
+            words(mut v, "count", text, 11.5, ui.FACE_REGULAR, l.dim)
+            if t.running && !t.results.is_empty() { words(mut v, "busy", "Loading…", 11.5, ui.FACE_REGULAR, l.faint) }
+            else if t.took_ns > 0 { words(mut v, "took", time_word(t.took_ns), 11.5, ui.FACE_REGULAR, l.faint) }
+            if t.fault is .Some(x) && !t.results.is_empty() { words(mut v, "bad", fit(mut v, x.text, face(11.5, ui.FACE_MEDIUM), f.w * 0.5), 11.5, ui.FACE_MEDIUM, l.bad) }
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            selection_note(mut v, l, t)
+            let c = t.draft.count()
+            if c > 0 {
+                words(mut v, "waiting", "${c} ${if c == 1 { "row" } else { "rows" }} changed", 11.5, ui.FACE_MEDIUM, l.warn)
+                foot_press(mut v, l, "drop", "Discard", l.dim, .Discard)
+                foot_press(mut v, l, "save", "Review ⌘S", l.accent, .Review)
+            }
+        }
+    }
+}
+
+pub fn foot_press(mut v: ui.View<Msg>, l: Look, key: str, label: str, color: ui.Color, move msg: Msg) {
+    let id = v.scope_id().child(key)
+    v.button_box(key, label, .Hug, .Fixed { pt: 20.0 }, v.style(ui.Style { font: centred(11.5, ui.FACE_MEDIUM), color: .Some(color), bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hush), radius: 5.0, pad: ui.Insets.xy(7.0, 3.0), focus_for: id }), move msg)
+}
+
+/// What several chosen cells come to.
+pub fn selection_note(mut v: ui.View<Msg>, l: Look, t: Tab) {
+    if t.count() == 0 || t.width() == 0 { return }
+    let (r0, r1, c0, c1) = t.grid.area()
+    if r0 == r1 && c0 == c1 || (r1 - r0 + 1) * (c1 - c0 + 1) > 20000 || r1 >= t.count() || c1 >= t.width() { return }
+    let sum: f64 = 0.0
+    let some: u64 = 0
+    for r in r0..r1 + 1 { for c in c0..c1 + 1 { let (k, text, _) = t.cell(r, c); if k == NUMBER { if json_number(text) { sum += std.num.parse_f64(text) ?? 0.0; some += 1 } } } }
+    let cells = (r1 - r0 + 1) * (c1 - c0 + 1)
+    let text = if some > 1 { "${cells} cells   sum ${round_word(sum)}   average ${round_word(sum / some.to_f64())}" } else { "${cells} cells" }
+    words(mut v, "chosen", text, 11.5, ui.FACE_REGULAR, l.dim)
+}
+
+/// A number with at most four digits after the point, and none that say nothing.
+pub fn round_word(x: f64) -> str {
+    if x.abs() > 1.0e15 { return "${x}" }
+    let n = (x.abs() * 10000.0).round().to_u64()
+    let after = "${10000 + n % 10000}"[1..].clone()
+    while after.len() > 0 && after.byte(after.len() - 1) == '0' { after = after[0..after.len() - 1].clone() }
+    let sign = if x < 0.0 && n > 0 { "-" } else { "" }
+    "${sign}${grouped(n / 10000)}${if after.len() > 0 { ".${after}" } else { "" }}"
+}
+
+priv fn draw_filters(mut v: ui.View<Msg>, a: App, t: Tab, f: Frame) {
+    if !t.filtering { return }
+    let l: view Look = a.look
+    v.col("filters", ui.Box { h: .Fixed { pt: BAR + f.filters }, pad: ui.Insets { left: 10.0, top: BAR, right: 10.0, bottom: 8.0 } }) { mut v =>
+        for i in 0..t.ask.filters.len() {
+            let x: view Filter = t.ask.filters[i]
+            v.row_ix(i, ui.Box { h: .Fixed { pt: FILTER }, align: .Center, gap: 6.0 }) { mut v =>
+                let at = v.scope_id()
+                drop_press(mut v, l, "col", fit(mut v, x.col, face(12.5, ui.FACE_MEDIUM), 130.0), 170.0, .ShowMenu(.Column { filter: i, x: f.x + 10.0, y: f.y + BAR + (i + 1).to_f32() * FILTER }))
+                drop_press(mut v, l, "op", x.op.word(), 130.0, .ShowMenu(.Op { filter: i, x: f.x + 186.0, y: f.y + BAR + (i + 1).to_f32() * FILTER }))
+                if x.op.wants_text() {
+                    input(mut v, l, "text", if x.op is .In { "a, b, c" } else { "Value" }, x.text, |move s| -> Msg { .FilterText(i, s) })
+                    v.on_key(.Enter, ui.Mods {}, .Filter2)
+                } else { v.spacer("gap", .Fill, .Fill) }
+                knob(mut v, l, "drop", "Remove this filter", "xmark", 26.0, false, .DropFilter(i))
+                let _ = at
+            }
+        }
+        v.row("last", ui.Box { h: .Fixed { pt: FILTER }, align: .Center, gap: 6.0 }) { mut v =>
+            press(mut v, l, "add", "Add filter", .Soft, .AddFilter)
+            if a.engine().traits().sql || a.engine() is .Mongo {
+                v.field("where", if a.engine() is .Mongo { "or your own: {\"total\": {\"$$gt\": 10}}" } else { "or your own condition: total > 10" }, t.ask.where, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: v.style(ui.Style { font: mono(12.0), ..field_style(l) }) }) { move s => .WhereText(s) }
+                v.on_key(.Enter, ui.Mods {}, .Filter2)
+            } else { v.spacer("gap", .Fill, .Fill) }
+            press(mut v, l, "clear", "Clear", .Soft, .ClearFilters)
+            press(mut v, l, "go", "Apply", .Main, .Filter2)
+        }
+    }
+}
+
+/// A button that opens a list.
+pub fn drop_press(mut v: ui.View<Msg>, l: Look, key: str, text: str, w: f32, move msg: Msg) {
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 28.0 } }) { mut v =>
+        let id = v.scope_id().child("press")
+        v.button_box("press", text, .Fill, .Fill, v.style(ui.Style { font: face(0.0, 0), radius: 7.0, bg: .Some(l.hush), hover_bg: .Some(l.pick), pad: ui.Insets.zero(), focus_for: id }), move msg)
+        v.row("over", ui.Box { h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+            v.decorative()
+            words_fill(mut v, "text", text, 12.5, ui.FACE_MEDIUM, l.ink)
+            glyph(mut v, "way", "chevron.up.chevron.down", 8.0, l.faint)
+        }
+    }
+}
+
+// ---- One row, in full
+
+pub fn draw_details(mut v: ui.View<Msg>, a: App, t: Tab, f: Frame, top: f32) {
+    let l: view Look = a.look
+    v.row("detail-at", ui.Box { h: .Fill, pad: ui.Insets { left: f.w - f.detail, top, right: 0.0, bottom: FOOT } }) { mut v =>
+        line_down(mut v, l, "rule")
+        v.scroll("detail", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets { left: 14.0, top: 12.0, right: 14.0, bottom: 14.0 } }) { mut v =>
+            if t.count() == 0 { words(mut v, "none", "No row chosen", 12.0, ui.FACE_REGULAR, l.faint); return }
+            let r = t.grid.row
+            for c in 0..std.num.min<u64>(t.width(), 200) {
+                let col: view Column = t.results[t.at].rows.cols[c]
+                let (kind, text, _) = t.cell(r, c)
+                v.col_ix(c, ui.Box { gap: 3.0 }) { mut v =>
+                    v.row("name", ui.Box { gap: 6.0 }) { mut v =>
+                        words(mut v, "text", fit(mut v, col.name, face(11.5, ui.FACE_SEMIBOLD), 180.0), 11.5, ui.FACE_SEMIBOLD, l.dim)
+                        words(mut v, "type", fit(mut v, short_type(col.type_name), face(11.0, ui.FACE_REGULAR), 80.0), 11.0, ui.FACE_REGULAR, l.faint)
+                    }
+                    let deep = (text.starts_with("{") || text.starts_with("[")) && text.len() < 60_000 && json_ok(text)
+                    let shown = if deep { std.json.format_pretty(text) ?? text } else { text }
+                    if shown.len() > 4000 { shown = "${shown[0..shown.floor_char_boundary(4000)]}…" }
+                    v.text_box("value", if shown.len() == 0 { "Empty" } else { shown }, .Fill, .Hug, v.style(ui.Style { font: if deep || kind == NUMBER || kind == TIME || kind == BYTES { mono(12.0) } else { face(12.5, ui.FACE_REGULAR) }, color: .Some(if shown.len() == 0 { l.faint } else { l.kind(kind) }) }))
+                    if kind != NULL && text.len() > 0 { v.on_click(.CopyText(text)) }
+                }
+            }
+            if t.shape is .Some(s) && !s.inbound.is_empty() {
+                words(mut v, "in-head", "Rows that point here", 11.5, ui.FACE_SEMIBOLD, l.dim)
+                v.col("in", ui.Box { gap: 2.0 }) { mut v =>
+                    for i in 0..std.num.min<u64>(s.inbound.len(), 40) { let b: view Bond = s.inbound[i]; menu_item(mut v, l, i, b.table, b.to_cols[0], false, .FollowBond(i, true)) }
+                }
+            }
+        }
+    }
+}
+
+// ---- What a table is made of
+
+priv fn cell_text(mut v: ui.View<Msg>, key: str, text: str, w: f32, size: f32, weight: u8, color: ui.Color) {
+    v.text_box(key, fit(mut v, text, face(size, weight), w - 10.0), .Fixed { pt: w }, .Hug, v.style(ui.Style { font: face(size, weight), color: .Some(color) }))
+}
+
+priv fn section(mut v: ui.View<Msg>, l: Look, key: str, name: str, body: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0 }) { mut v =>
+        v.text_box("name", name, .Fill, .Hug, v.style(ui.Style { font: face(13.0, ui.FACE_SEMIBOLD), color: .Some(l.ink) }))
+        v.describe_heading()
+        body(mut v)
+    }
+}
+
+priv fn draw_shape(mut v: ui.View<Msg>, a: App, t: Tab, f: Frame) {
+    let l: view Look = a.look
+    let e = a.engine()
+    let free = !a.sessions[a.here].profile.read_only && t.thing.sort is .Table
+    v.col("shape-at", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: BAR, right: 0.0, bottom: 0.0 } }) { mut v =>
+        line_across(mut v, l, "rule")
+        v.scroll("shape", ui.Box { h: .Fill, gap: 18.0, pad: ui.Insets { left: 18.0, top: 10.0, right: 18.0, bottom: 24.0 } }) { mut v =>
+            let .Some(s) = t.shape else { words(mut v, "wait", if t.running { "Loading…" } else { "Nothing is known about this table" }, 12.5, ui.FACE_REGULAR, l.faint); return }
+            let w = std.num.max<f32>(f.w - 36.0, 420.0)
+            let (wn, wt, wd) = (w * 0.28, w * 0.24, w * 0.24)
+            v.col("fields", ui.Box { gap: 0.0 }) { mut v =>
+                section(mut v, l, "head", if e is .Mongo { "Fields seen" } else { "Columns" }) { mut v =>
+                    if free && e.can_alter(.RenameTable) { press(mut v, l, "rename", "Rename table", .Soft, .Alter2(.RenameTable, "")) }
+                    if free && e.can_alter(.AddColumn) { press(mut v, l, "add", "Add column", .Soft, .Alter2(.AddColumn, "")) }
+                }
+                for i in 0..s.fields.len() {
+                    let x: view Field = s.fields[i]
+                    v.row_ix(i, ui.Box { h: .Fixed { pt: 31.0 }, align: .Center, style: v.style(ui.Style { hover_bg: .Some(l.hush), radius: 6.0 }) }) { mut v =>
+                        let over = v.hover_within(v.scope_id())
+                        v.row("sign", ui.Box { w: .Fixed { pt: 22.0 }, justify: .Center, align: .Center }) { mut v => if x.key > 0 { glyph(mut v, "key", "key.fill", 9.5, l.accent) } else if s.bond_at(x.name) is .Some(_) { glyph(mut v, "bond", "arrow.up.right", 9.0, l.accent) } }
+                        cell_text(mut v, "name", x.name, wn, 12.5, ui.FACE_MEDIUM, l.ink)
+                        cell_text(mut v, "type", short_type(x.type_name), wt, 12.0, ui.FACE_REGULAR, l.kind(x.kind))
+                        cell_text(mut v, "null", if x.auto { "Filled in" } else if x.default.len() > 0 { x.default.clone() } else if x.nullable { "" } else { "Required" }, wd, 12.0, ui.FACE_REGULAR, l.dim)
+                        v.row("last", ui.Box { h: .Fill, align: .Center, gap: 2.0, justify: .End }) { mut v =>
+                            if s.bond_at(x.name) is .Some(b) && !over { words(mut v, "to", fit(mut v, "${b.table}.${b.to_cols[0]}", face(12.0, ui.FACE_REGULAR), w * 0.2), 12.0, ui.FACE_REGULAR, l.dim) }
+                            else if x.note.len() > 0 && !over { words(mut v, "note", fit(mut v, x.note, face(12.0, ui.FACE_REGULAR), w * 0.2), 12.0, ui.FACE_REGULAR, l.faint) }
+                            if over && free {
+                                if e.can_alter(.RenameColumn) { knob(mut v, l, "rename", "Rename ${x.name}", "pencil", 26.0, false, .Alter2(.RenameColumn, x.name.clone())) }
+                                if e.can_alter(.DropColumn) { knob(mut v, l, "drop", "Drop ${x.name}", "trash", 26.0, false, .Alter2(.DropColumn, x.name.clone())) }
+                            }
+                        }
+                    }
+                }
+            }
+            if !s.indexes.is_empty() || free && e.can_alter(.AddIndex) {
+                v.col("indexes", ui.Box { gap: 0.0 }) { mut v =>
+                    section(mut v, l, "head", "Indexes") { mut v => if free && e.can_alter(.AddIndex) { press(mut v, l, "add", "Add index", .Soft, .Alter2(.AddIndex, "")) } }
+                    for i in 0..s.indexes.len() {
+                        let x: view Index = s.indexes[i]
+                        v.row_ix(i, ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, pad: ui.Insets { left: 22.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                            cell_text(mut v, "name", x.name, wn, 12.5, ui.FACE_REGULAR, l.ink)
+                            cell_text(mut v, "cols", std.text.join(x.cols, ", "), wt + wd, 12.0, ui.FACE_REGULAR, l.dim)
+                            words(mut v, "how", if x.primary { "Primary" } else if x.unique { "Unique" } else { x.how.clone() }, 12.0, ui.FACE_REGULAR, l.faint)
+                        }
+                    }
+                }
+            }
+            if !s.inbound.is_empty() {
+                v.col("inbound", ui.Box { gap: 0.0 }) { mut v =>
+                    section(mut v, l, "head", "Pointed at by") { mut v => v.spacer("none", .Fixed { pt: 0.0 }, .Fixed { pt: 0.0 }) }
+                    for i in 0..s.inbound.len() {
+                        let b: view Bond = s.inbound[i]
+                        v.row_ix(i, ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, pad: ui.Insets { left: 22.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                            cell_text(mut v, "name", b.table, wn, 12.5, ui.FACE_REGULAR, l.ink)
+                            cell_text(mut v, "cols", std.text.join(b.to_cols, ", "), wt + wd, 12.0, ui.FACE_REGULAR, l.dim)
+                        }
+                    }
+                }
+            }
+            if s.note.len() > 0 { words_fill(mut v, "note", s.note, 12.5, ui.FACE_REGULAR, l.dim) }
+        }
+    }
+}
+
+/// Text to read, in its colours, a line to a line.
+pub fn draw_code(mut v: ui.View<Msg>, a: App, key: str, text: str, w: f32, h: f32) {
+    let l: view Look = a.look
+    let size = a.store.settings.size.to_f32()
+    let s = Script.of(text)
+    let ps = lex(text, a.engine())
+    v.scroll(key, ui.Box { w: .Fixed { pt: w }, h: if h > 0.0 { .Fixed { pt: h } } else { .Hug }, pad: ui.Insets.xy(18.0, 14.0) }) { mut v =>
+        let k: u64 = 0
+        for line in 0..std.num.min<u64>(s.lines.len(), 2000) {
+            let (from, end) = (s.start(line), s.stop(line))
+            v.row_ix(line, ui.Box { h: .Fixed { pt: (size * 1.6).round() } }) { mut v =>
+                let ix: u64 = 0
+                while k < ps.len() && ps[k].at < end {
+                    let (x, y) = (std.num.max<u64>(ps[k].at, from), std.num.min<u64>(ps[k].end, end))
+                    if y > x { v.stack_ix(ix, ui.Box { w: .Hug, h: .Fill }) { mut v => v.text_box("t", text[x..y].clone(), .Fixed { pt: (y - x).to_f32() * size * a.cell }, .Fill, v.style(ui.Style { font: mono(size), color: .Some(l.part(ps[k].part)) })) }; ix += 1 }
+                    if ps[k].end > end { break }
+                    k += 1
+                }
+                while k < ps.len() && ps[k].end <= end { k += 1 }
+            }
+        }
+    }
+}

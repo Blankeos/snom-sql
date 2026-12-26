@@ -13,16 +13,16 @@ pub layer Stop.Never: Stop {
     fn asked() -> bool { false }
 }
 
-/// Stops once `flag` is not zero.
-pub layer Stop.On(flag: view std.sync.Atomic<u64>): Stop {
-    fn asked() -> bool { flag.load(.Acquire) != 0 }
+/// Stops once the flag of this lane is up.
+pub layer Stop.On(lane: u64): Stop needs { Embedded } {
+    fn asked() -> bool { Embedded.flag(lane) != 0 }
 }
 
 /// What a driver may use.
-pub bundle Line = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, MacTls, Embedded, SqliteLib, DuckLib, Stop, Way }
+pub bundle Line = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, MacTls, Embedded, SqliteLib, DuckLib, Stop, Way }
 
 /// The Mac's own TLS, over a socket that is already open.
-pub extern service MacTls {
+pub shareable extern service MacTls {
     /// `how` adds up: 1 checks the certificate, 2 wraps the handshake in SQL Server's packets.
     fn open(fd: i32, host: [u8], how: u64) -> u64 = "snom_tls_open"
     /// 0 done, 1 waits to read, 2 waits to write, 3 failed.

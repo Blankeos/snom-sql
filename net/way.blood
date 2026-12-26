@@ -15,7 +15,7 @@ pub layer Way.Tunnel(local: u16): Way {
     fn port_for(host: str, port: u16) -> Option<u16> { if local == 0 { .None } else { .Some(local) } }
 }
 
-pub extern service Ssh {
+pub shareable extern service Ssh {
     fn free_port() -> u64 = "snom_free_port"
     fn start(args: [u8], ask: [u8]) -> u64 = "snom_ssh_start"
     fn alive(h: u64) -> u64 = "snom_ssh_alive"

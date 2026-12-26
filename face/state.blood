@@ -84,6 +84,8 @@ pub struct Tab {
     total: Option<u64> = .None
     draft: Draft = Draft {}
     filtering: bool = false
+    /// Its structure is being changed, so what is known about it goes stale.
+    altering: bool = false
     /// Rows are being fetched to go below the ones already here.
     adding: bool = false
 }
@@ -183,11 +185,11 @@ pub enum Sheet {
     Alter { what: Alter, name: str, type_name: str, default: str, nullable: bool, field: str }
 }
 
-@derive(Copy, Eq, Show)
-pub enum Alter { AddColumn, RenameColumn, DropColumn, AddIndex, RenameTable }
-
 @derive(Eq, Show)
 pub enum Menu { None, Column { filter: u64, x: f32, y: f32 }, Op { filter: u64, x: f32, y: f32 }, Session, Database, Engine, Thing { ix: u64, x: f32, y: f32 }, Cell { x: f32, y: f32 }, MapTo { col: u64, x: f32, y: f32 } }
+
+@derive(Copy, Eq, Show)
+pub enum PasteTo { Editor, Grid }
 
 /// Things only the Mac can do, asked for by the state and done by the window's loop.
 @derive(Eq, Show)
@@ -196,8 +198,11 @@ pub enum Need {
     Job { lane: u64, job: u64 }, Stop { lane: u64 }
     SaveSettings, SaveProfiles, SaveKept, SavePast, SaveDesks
     PickFile, ImportFile, ExportFile { name: str }, DatabaseFile
-    Secret { name: str, text: str }, Title { text: str }, Shade, OpenUrl { url: str }, Reveal { path: str }, Quit
+    Secret { name: str, text: str }, Connect { id: u64 }, Test, Title { text: str }, Shade, OpenUrl { url: str }, Reveal { path: str }, Quit
 }
+
+@derive(Copy, Eq, Show)
+pub enum Flag { Show, ReadOnly, Tunnel, More }
 
 pub enum Msg {
     None
@@ -205,20 +210,20 @@ pub enum Msg {
     GridIn(ui.InputEvent), EditIn(ui.InputEvent), SideIn(ui.InputEvent), ValueIn(ui.InputEvent)
     Split(f32), SideDrag(f32)
     // Everywhere
-    Do(Act), Escape, Enter, CloseMenu, Zoom
+    Do(Act), Escape, Enter, CloseMenu, Zoom, SaveKey, FindKey, Tab(i64), Url(str)
     Pal(Option<Hunt>), PalText(str), PalMove(i64), PalPick(u64)
-    ShowMenu(Menu), Toasted
+    ShowMenu(Menu), Toasted, CopyText(str)
     // Home and the form
-    HomeText(str), Connect(u64), Edit(u64), Forget(u64), Double(u64), Fresh(Engine), Fill(Blank, str), FormEngine(Engine), FormSecure(Secure), FormStage(Stage), FormFlag(u64), FormTest, FormSave, FormGo, FormFile
+    HomeText(str), Connect(u64), Edit(u64), Forget(u64), Double(u64), Fresh(Engine), Fill(Blank, str), FormEngine(Engine), FormSecure(Secure), FormStage(Stage), FormFlag(Flag), FormTest, FormSave, FormGo, FormFile
     // Connection
-    Schema(str), OpenThing(u64), ThingMenu(u64, f32, f32), SideText(str), Session(u64), Leave(u64), Database(str), Retry
+    Schema(str), OpenThing(u64), ThingMenu(u64, f32, f32), SideText(str), SideMove(i64), SideGo, SideShut(str), DropThing(u64, bool), Session(u64), Leave(u64), Database(str), Retry
     Pick(u64), Close(u64), Move(u64, u64)
     // Query
-    RunHere, RunAll, Stop, Format2, Result(u64), Hint(u64), FindText(str), FindNext(bool), KeepName(str), KeepDone, OpenKept(u64), DropKept(u64)
+    RunHere, RunAll, Stop, Format2, Result(u64), Hint(u64), FindText(str), FindNext(bool), KeepName(str), KeepDone, DropKept(u64)
     // Table
     Show2(Side), Filters, AddFilter, DropFilter(u64), FilterCol(u64, str), FilterOp(u64, Op), FilterText(u64, str), WhereText(str), Filter2, ClearFilters, Reload
     AddRow, DropRows, SetNull, SetDefault, Undo2, Review, Discard, Apply, CellText(str), CellDone(i64, i64), Follow, OpenValue, SaveValue
-    CopyCells(Format), FilterByCell, Alter2(Alter, str), AlterName(str), AlterType(str), AlterDefault(str), AlterNull, AlterDo, FollowBond(u64, bool)
+    CopyCells(Format), FilterByCell, Alter2(Alter, str), AlterField(str), AlterName(str), AlterType(str), AlterDefault(str), AlterNull, AlterDo, FollowBond(u64, bool)
     // Sheets
     Yes, ExportAs(Format), ExportGo, MapTo(u64, Option<u64>), ImportGo, Pref(Pref), Pasted(str), GotFile(str), SaveTo(str)
 }
@@ -254,6 +259,7 @@ pub struct App {
     needs: Vec<Need> = []
     /// Jobs named by `Need.Job`. They wait here because they are not plain values.
     jobs: Vec<Job> = []
+    pasting: PasteTo = .Editor
     next_tab: u64 = 1
     focus: Option<ui.Id> = .None
     side_from: f32 = 0.0

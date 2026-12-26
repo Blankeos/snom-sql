@@ -1,0 +1,819 @@
+/// Every message, and what it changes.
+namespace snom
+
+/// The strip the window's own buttons live in. Nothing there can be clicked.
+pub const TOP: f32 = 32.0
+pub const TABS: f32 = 34.0
+/// The bar over a table, and the one between a query and its rows.
+pub const BAR: f32 = 42.0
+pub const FOOT: f32 = 28.0
+pub const EDGE: f32 = 8.0
+pub const DETAIL: f32 = 300.0
+pub const SIDE_ROW: f32 = 25.0
+pub const FILTER: f32 = 34.0
+
+/// Where the work sits in the window.
+@derive(Copy)
+pub struct Frame { side: f32, x: f32, y: f32, w: f32, h: f32, detail: f32, edit: f32, filters: f32, grid: f32 }
+
+pub fn App.frame(a: App) -> Frame {
+    let side = if a.side { std.num.clamp<f32>(a.store.settings.side.to_f32(), 180.0, std.num.max<f32>(a.w * 0.45, 180.0)) } else { 0.0 }
+    let x = if side > 0.0 { side } else { EDGE }
+    let y = TOP + TABS
+    let f = Frame { side, x, y, w: std.num.max<f32>(a.w - x - EDGE, 200.0), h: std.num.max<f32>(a.h - y - EDGE, 160.0), detail: 0.0, edit: 0.0, filters: 0.0, grid: 0.0 }
+    if !a.has_tab() { return f }
+    let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+    let rows = t.at < t.results.len() && t.width() > 0
+    if a.details && rows && f.w > 620.0 && !(t.kind is .Table && !(t.side is .Data)) { f.detail = DETAIL }
+    if t.kind is .Table {
+        if t.filtering { f.filters = FILTER * (t.ask.filters.len() + 1).to_f32() + 8.0 }
+        f.grid = f.h - BAR - FOOT - f.filters
+    } else {
+        let below = !t.results.is_empty() || t.running || t.fault is .Some(_)
+        f.edit = if below { ((f.h - BAR - FOOT) * std.num.clamp<f32>(t.split, 0.12, 0.88)).round() } else { f.h - BAR - FOOT }
+        f.grid = f.h - f.edit - BAR - FOOT
+    }
+    f.grid = std.num.max<f32>(f.grid, 40.0)
+    f
+}
+
+/// Tells the grid and the editor how much room they have.
+pub fn App.settle(mut a: App) {
+    if !a.has_tab() { return }
+    let f = a.frame()
+    let s = a.here
+    let i = a.sessions[s].tab
+    let e = a.engine()
+    let (size, letter) = (a.edit_size(), a.edit_size() * a.cell)
+    a.sessions[s].tabs[i].grid.w = f.w - f.detail
+    a.sessions[s].tabs[i].grid.h = f.grid
+    a.sessions[s].tabs[i].grid.limit(a.sessions[s].tabs[i].count())
+    a.sessions[s].tabs[i].ew = f.w
+    a.sessions[s].tabs[i].eh = f.edit
+    if a.sessions[s].tabs[i].kind is .Query { a.sessions[s].tabs[i].refresh(e); a.sessions[s].tabs[i].limit_edit(size, letter) }
+}
+
+/// A sheet or a menu is in front, so the rest keeps still.
+pub fn App.covered(a: App) -> bool { !(a.sheet is .None) || !(a.menu is .None) || a.pal is .Some(_) }
+
+/// Changes that wait would be lost by loading other rows.
+pub fn App.held(mut a: App) -> bool {
+    if !a.has_tab() || a.sessions[a.here].tabs[a.sessions[a.here].tab].draft.is_empty() { return false }
+    a.tell("Save or discard your changes first", true)
+    true
+}
+
+/// Puts the keyboard back where the work is.
+pub fn App.refocus(mut a: App) {
+    if !a.has_tab() { return }
+    let k = a.sessions[a.here].tabs[a.sessions[a.here].tab].kind
+    a.focus = .Some(if k is .Table { grid_id(.Table) } else { editor_id() })
+}
+
+impl ui.App<Msg> for App {
+    fn draw(a: App, mut v: ui.View<Msg>) { draw_window(mut v, a) }
+    fn on(mut a: App, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        a.hear_msg(msg)
+        a.settle()
+        if a.focus is .Some(id) { cmds.focus(id) }
+        a.focus = .None
+    }
+}
+
+/// Does what a message says. The window's loop uses it too, for menus and dialogs.
+pub fn App.hear_msg(mut a: App, msg: Msg) {
+    let s = a.here
+    let i = if a.working() { a.sessions[s].tab } else { 0 }
+    let has = a.has_tab()
+    match msg {
+        .None => {}
+        .GridIn(e) => if has { a.grid_in(e) }
+        .EditIn(e) => a.edit_in(e)
+        .SideIn(e) => if e.kind is .Wheel { dy, .. } && a.working() { a.sessions[s].sy = std.num.clamp<f64>(a.sessions[s].sy + dy.to_f64(), 0.0, a.side_most()) }
+        .ValueIn(_) => {}
+        .Split(y) => if has { let f = a.frame(); a.sessions[s].tabs[i].split = std.num.clamp<f32>((y - f.y) / (f.h - BAR - FOOT), 0.12, 0.88) }
+        .SideDrag(x) => { a.store.settings.side = std.num.clamp<f64>(x.to_f64(), 180.0, 520.0); a.need(.SaveSettings) }
+        .Do(x) => { a.menu = .None; a.pal = .None; a.act(x) }
+        .Escape => a.escape()
+        .Enter => a.enter()
+        .SaveKey => if has { if a.sheet is .Value { .. } { a.hear_msg(.SaveValue) } else if !(a.sheet is .None) { a.enter() } else if a.sessions[s].tabs[i].kind is .Table { a.review() } else { a.act(.Save) } }
+        .FindKey => if has { if a.sessions[s].tabs[i].kind is .Table { a.hear_msg(.Filters) } else { a.open_find() } }
+        .Tab(by) => if a.working() && !a.sessions[s].tabs.is_empty() { let n = a.sessions[s].tabs.len().to_i64(); a.pick_tab(((i.to_i64() + by + n) % n).to_u64()) }
+        .CloseMenu => { a.menu = .None; if a.pal is .Some(_) { a.pal = .None }; a.refocus() }
+        .Zoom => {}
+        .Pal(h) => { a.menu = .None; if h is .Some(x) { a.pal = .Some(Palette { hunt: x }); a.focus = .Some(ui.key("root").child("palette").child("frame").child("panel").child("ask").child("text")) } else { a.pal = .None; a.refocus() } }
+        .PalText(t) => if a.pal is .Some(p) { a.pal = .Some(Palette { hunt: p.hunt, text: t.clone() }) }
+        .PalMove(by) => if a.pal is .Some(p) {
+            let n = a.offers().len()
+            let q = p.clone()
+            if n > 0 { q.at = ((q.at.to_i64() + by + n.to_i64()) % n.to_i64()).to_u64() }
+            let y = q.at.to_f64() * 32.0
+            if y < q.sy { q.sy = y } else if y + 32.0 > q.sy + 352.0 { q.sy = y + 32.0 - 352.0 }
+            a.pal = .Some(q)
+        }
+        .PalPick(n) => {
+            let all = a.offers()
+            a.pal = .None
+            a.refocus()
+            if n < all.len() { a.act(all[n].act) }
+        }
+        .ShowMenu(m) => a.menu = m.clone()
+        .Toasted => { if a.toast_path.len() > 0 { a.need(.Reveal { path: a.toast_path.clone() }) }; a.toast = "" }
+        .CopyText(t) => { a.need(.Copy { text: t.clone() }); a.tell("Copied", false) }
+        .HomeText(t) => a.home_text = t.clone()
+        .Connect(id) => a.need(.Connect { id })
+        .Edit(id) => { a.menu = .None; if a.profile(id) is .Some(p) { a.sheet = .Form { form: Form { profile: p.clone(), keep: true, keep_ssh: true, port: "${p.port}", ssh_port: "${p.tunnel.port}" } } } }
+        .Double(id) => if a.profile(id) is .Some(p) {
+            p.name = "${p.label()} copy"
+            p.id = 0
+            a.sheet = .Form { form: Form { profile: p.clone(), port: "${p.port}", ssh_port: "${p.tunnel.port}" } }
+        }
+        .Forget(id) => { a.menu = .None; if a.profile(id) is .Some(p) { a.sheet = .Confirm { title: "Remove ${p.label()}?", text: "Its saved password goes too. The database is not touched.", code: "", yes: "Remove", wait: .Forget { id } } } }
+        .Fresh(e) => { a.menu = .None; a.fresh_form(e) }
+        .Url(t) => a.take_url(t)
+        .Fill(b, t) => a.fill(b, t)
+        .FormEngine(e) => { a.menu = .None; a.form_engine(e) }
+        .FormSecure(x) => a.with_form { mut f => f.profile.secure = x }
+        .FormStage(x) => a.with_form { mut f => f.profile.stage = x }
+        .FormFlag(x) => a.with_form { mut f => match x { .Show => f.show = !f.show, .ReadOnly => f.profile.read_only = !f.profile.read_only, .Tunnel => { f.profile.tunnel.on = !f.profile.tunnel.on; f.more = true }, .More => f.more = !f.more } }
+        .FormTest => { a.with_form { mut f => { f.testing = true; f.tried = .None; f.fault = .None } }; a.need(.Test) }
+        .FormSave => { let _ = a.save_form() }
+        .FormGo => { let id = a.save_form(); if id > 0 { a.need(.Connect { id }) } }
+        .FormFile => a.need(.DatabaseFile)
+        .Schema(name) => if a.working() { if a.sessions[s].shut.contains(name.clone()) { let _ = a.sessions[s].shut.remove(name) } else { let _ = a.sessions[s].shut.insert(name.clone()) } }
+        .SideShut(_) => {}
+        .OpenThing(n) => if a.working() && n < a.sessions[s].things.len() { a.menu = .None; a.open_thing(a.sessions[s].things[n].clone(), [], .Data) }
+        .ThingMenu(n, x, y) => a.menu = .Thing { ix: n, x, y }
+        .SideText(t) => if a.working() { a.sessions[s].find = t.clone(); a.sessions[s].line = 0; a.sessions[s].sy = 0.0 }
+        .SideMove(by) => if a.working() {
+            let n = a.sessions[s].side_lines().len().to_i64()
+            if n > 0 { a.sessions[s].line = std.num.clamp<i64>(a.sessions[s].line.to_i64() + by, 0, n - 1).to_u64() }
+            let y = a.sessions[s].line.to_f64() * SIDE_ROW.to_f64()
+            let room = a.side_room().to_f64()
+            if y < a.sessions[s].sy { a.sessions[s].sy = y } else if y + 26.0 > a.sessions[s].sy + room { a.sessions[s].sy = y + 26.0 - room }
+        }
+        .SideGo => if a.working() {
+            let all = a.sessions[s].side_lines()
+            if a.sessions[s].line < all.len() { match all[a.sessions[s].line] { .Item { ix } => a.hear_msg(.OpenThing(ix)), .Schema { name, .. } => a.hear_msg(.Schema(name.clone())) } }
+        }
+        .DropThing(n, empty) => if a.working() && n < a.sessions[s].things.len() {
+            a.menu = .None
+            let th = a.sessions[s].things[n].clone()
+            if a.sessions[s].profile.read_only { a.tell("This connection is read-only", true); return }
+            if drop_sql(a.engine(), th, empty) is .Some(sql) {
+                let what = if empty { "Empty ${th.name}?" } else { "Drop ${th.name}?" }
+                let about = if th.about is .Some(c) && c > 0 { "About ${grouped(c)} rows go with it. " } else { "" }
+                let where = if a.sessions[s].profile.stage is .Production { "This is production. " } else { "" }
+                a.sheet = .Confirm { title: what, text: "${where}${about}This cannot be undone.", code: sql, yes: if empty { "Empty" } else { "Drop" }, wait: .DropThing { thing: th.clone(), empty } }
+            }
+        }
+        .Session(n) => { a.menu = .None; if n < a.sessions.len() { a.here = n; a.home = false; a.need(.Title { text: a.sessions[n].profile.label() }); a.refocus() } }
+        .Leave(n) => { a.menu = .None; a.ask_leave(n) }
+        .Database(name) => if a.working() {
+            a.menu = .None
+            if a.sessions[s].profile.database == name { return }
+            if (a.sessions[s].tabs.any { t => !t.draft.is_empty() }) { a.tell("Save or discard your changes first", true); return }
+            a.sessions[s].profile.database = name.clone()
+            a.sessions[s].things = []
+            a.sessions[s].listed = false
+            a.sessions[s].shapes = Map.new()
+            a.sessions[s].asked = Set.new()
+            a.sessions[s].tabs.retain { t => t.kind is .Query }
+            a.sessions[s].tab = 0
+            a.reopen(s)
+        }
+        .Retry => if a.working() { a.reopen(s) }
+        .Pick(n) => a.pick_tab(n)
+        .Close(n) => a.close_tab(n, false)
+        .Move(_, _) => {}
+        .RunHere => a.run_here()
+        .RunAll => a.run_all()
+        .Stop => if has { a.stop_tab(i) }
+        .Format2 => a.act(.Format)
+        .Result(n) => if has && n < a.sessions[s].tabs[i].results.len() { a.sessions[s].tabs[i].at = n; a.sessions[s].tabs[i].grid = Grid { w: a.sessions[s].tabs[i].grid.w }; a.sessions[s].tabs[i].measure(a.letter()) }
+        .Hint(n) => if has { a.sessions[s].tabs[i].take_hint(n, a.now); a.focus = .Some(editor_id()) }
+        .FindText(t) => if has { a.sessions[s].tabs[i].find = .Some(t.clone()) }
+        .FindNext(back) => a.find_next(back)
+        .KeepName(t) => if a.sheet is .SaveQuery { .. } { a.sheet = .SaveQuery { name: t.clone() } }
+        .KeepDone => a.keep_query()
+        .DropKept(id) => { a.store.kept.retain { k => k.id != id }; a.need(.SaveKept) }
+        .Show2(x) => if has { a.sessions[s].tabs[i].side = x; if x is .Data { a.focus = .Some(grid_id(.Table)) } }
+        .Filters => if has && a.sessions[s].tabs[i].kind is .Table {
+            let on = !a.sessions[s].tabs[i].filtering
+            a.sessions[s].tabs[i].filtering = on
+            a.sessions[s].tabs[i].side = .Data
+            if on && a.sessions[s].tabs[i].ask.filters.is_empty() { a.hear_msg(.AddFilter) }
+        }
+        .AddFilter => if has && a.sessions[s].tabs[i].width() > 0 {
+            let c = std.num.min<u64>(a.sessions[s].tabs[i].grid.col, a.sessions[s].tabs[i].width() - 1)
+            let name = a.sessions[s].tabs[i].results[a.sessions[s].tabs[i].at].rows.cols[c].name.clone()
+            a.sessions[s].tabs[i].ask.filters.push(Filter { col: name, op: if a.sessions[s].tabs[i].results[a.sessions[s].tabs[i].at].rows.cols[c].kind == TEXT { .Has } else { .Is } })
+            a.focus = .Some(filter_id(a.sessions[s].tabs[i].ask.filters.len() - 1))
+        }
+        .DropFilter(n) => if has && n < a.sessions[s].tabs[i].ask.filters.len() {
+            if a.held() { return }
+            let kept: Vec<Filter> = []
+            for k in 0..a.sessions[s].tabs[i].ask.filters.len() { if k != n { kept.push(a.sessions[s].tabs[i].ask.filters[k].clone()) } }
+            let was = a.sessions[s].tabs[i].ask.filters[n].clone()
+            a.sessions[s].tabs[i].ask.filters = kept
+            if a.sessions[s].tabs[i].ask.filters.is_empty() && a.sessions[s].tabs[i].ask.where.len() == 0 { a.sessions[s].tabs[i].filtering = false }
+            if was.text.len() > 0 || !was.op.wants_text() { a.load(true) }
+        }
+        .FilterCol(n, name) => { a.menu = .None; if has && n < a.sessions[s].tabs[i].ask.filters.len() { a.sessions[s].tabs[i].ask.filters[n].col = name.clone() } }
+        .FilterOp(n, op) => { a.menu = .None; if has && n < a.sessions[s].tabs[i].ask.filters.len() { a.sessions[s].tabs[i].ask.filters[n].op = op; if !op.wants_text() { a.hear_msg(.Filter2) } } }
+        .FilterText(n, t) => if has && n < a.sessions[s].tabs[i].ask.filters.len() { a.sessions[s].tabs[i].ask.filters[n].text = t.clone() }
+        .WhereText(t) => if has { a.sessions[s].tabs[i].ask.where = t.clone() }
+        .Filter2 => if has && !a.held() {
+            // What is typed after WHERE goes to the database as it is, so it gets the same look as a statement.
+            let w = a.sessions[s].tabs[i].ask.where.clone()
+            if w.len() > 0 && a.engine().traits().sql && statements("SELECT 1 WHERE ${w}", a.engine()).len() != 1 { a.tell("One condition, without a semicolon", true); return }
+            a.top_of_table()
+            a.load(true)
+        }
+        .ClearFilters => if has && !a.held() { a.sessions[s].tabs[i].ask.filters = []; a.sessions[s].tabs[i].ask.where = ""; a.sessions[s].tabs[i].filtering = false; a.top_of_table(); a.load(true) }
+        .Reload => a.act(.Reload)
+        .AddRow => a.add_row()
+        .DropRows => { a.menu = .None; a.drop_rows() }
+        .SetNull => { a.menu = .None; a.set_area(.Null) }
+        .SetDefault => { a.menu = .None; a.set_area(.Default) }
+        .Undo2 => { a.menu = .None; a.undo_cells() }
+        .Review => a.review()
+        .Discard => if has { a.sessions[s].tabs[i].draft = Draft {}; a.sheet = .None; a.sessions[s].tabs[i].grid.limit(a.sessions[s].tabs[i].count()); let n = a.sessions[s].tabs[i].count(); if n > 0 { a.sessions[s].tabs[i].grid.go(std.num.min<u64>(a.sessions[s].tabs[i].grid.row, n - 1).to_i64(), a.sessions[s].tabs[i].grid.col.to_i64(), false, n) } }
+        .Apply => if a.sheet is .Review { orders } { let o = orders.clone(); a.apply(o) }
+        .CellText(t) => if has { a.sessions[s].tabs[i].grid.typing = .Some(t.clone()) }
+        .CellDone(d, r) => a.end_cell(true, d, r)
+        .Follow => { a.menu = .None; a.follow() }
+        .OpenValue => { a.menu = .None; a.open_value() }
+        .SaveValue => a.save_value()
+        .CopyCells(f) => { a.menu = .None; a.copy_cells(.Some(f)) }
+        .FilterByCell => if has && a.sessions[s].tabs[i].kind is .Table && a.sessions[s].tabs[i].count() > 0 {
+            a.menu = .None
+            if a.held() { return }
+            let (r, c) = (a.sessions[s].tabs[i].grid.row, a.sessions[s].tabs[i].grid.col)
+            let name = a.sessions[s].tabs[i].results[a.sessions[s].tabs[i].at].rows.cols[c].name.clone()
+            let f = if a.sessions[s].tabs[i].value(r, c) is .Some(text) { Filter { col: name, op: .Is, text } } else { Filter { col: name, op: .Null } }
+            a.sessions[s].tabs[i].ask.filters.push(f)
+            a.sessions[s].tabs[i].filtering = true
+            a.top_of_table()
+            a.load(true)
+        }
+        .Alter2(w, field) => a.sheet = .Alter { what: w, name: if w is .AddColumn | .AddIndex | .DropColumn { "" } else { if w is .RenameTable && has { a.sessions[s].tabs[i].thing.name.clone() } else { field.clone() } }, type_name: if w is .AddColumn { a.engine().first_type() } else { "" }, default: "", nullable: true, field: field.clone() }
+        .AlterName(t) => a.alter_with { x => x.0 = t.clone() }
+        .AlterType(t) => a.alter_with { x => x.1 = t.clone() }
+        .AlterDefault(t) => a.alter_with { x => x.2 = t.clone() }
+        .AlterField(t) => a.alter_with { x => x.4 = t.clone() }
+        .AlterNull => a.alter_with { x => x.3 = !x.3 }
+        .AlterDo => a.alter_do()
+        .FollowBond(n, back) => if has && a.sessions[s].tabs[i].shape is .Some(sh) {
+            let list = if back { sh.inbound.clone() } else { sh.bonds.clone() }
+            if n < list.len() && a.sessions[s].tabs[i].count() > 0 { a.go_bond(list[n], a.sessions[s].tabs[i].grid.row, back) }
+        }
+        .Yes => a.yes()
+        .ExportAs(f) => a.sheet = .Export { format: f }
+        .ExportGo => if a.sheet is .Export { format } && has {
+            let name = if a.sessions[s].tabs[i].kind is .Table { a.sessions[s].tabs[i].thing.name.clone() } else { a.sessions[s].tabs[i].title.clone() }
+            a.need(.ExportFile { name: "${name.replace("/", "-").replace(":", "-")}.${format.ext()}" })
+        }
+        .MapTo(c, from) => { a.menu = .None; if a.sheet is .Import { rows, map, name } { let m = map.clone(); if c < m.len() { m[c] = from }; a.sheet = .Import { rows: rows.clone(), map: m, name: name.clone() } } }
+        .ImportGo => a.import_go()
+        .Pref(p) => a.set_pref(p)
+        .Pasted(t) => a.pasted(t)
+        .GotFile(path) => a.got_file(path)
+        .SaveTo(path) => a.save_to(path)
+    }
+}
+
+pub fn filter_id(i: u64) -> ui.Id { ui.key("root").child("face").child("main").child("table").child("filters").index(i).child("text") }
+
+/// A type most columns could be, to begin with.
+pub fn Engine.first_type(e: Engine) -> str {
+    match e.traits().speech { .Tds => "nvarchar(255)", .MySql | .Fire => "varchar(255)", .Oracle => "VARCHAR2(255)", .Click => "String", .Snow | .Trino => "varchar", .Big => "STRING", _ => "text" }
+}
+
+pub fn App.top_of_table(mut a: App) {
+    let s = a.here
+    let i = a.sessions[s].tab
+    a.sessions[s].tabs[i].grid.y = 0.0
+    a.sessions[s].tabs[i].grid.row = 0
+    a.sessions[s].tabs[i].grid.to_row = 0
+    a.sessions[s].tabs[i].grid.to_col = a.sessions[s].tabs[i].grid.col
+}
+
+pub fn App.side_room(a: App) -> f32 { std.num.max<f32>(a.h - TOP - 86.0 - 34.0, 60.0) }
+pub fn App.side_most(a: App) -> f64 { std.num.max<f64>(a.sessions[a.here].side_lines().len().to_f64() * SIDE_ROW.to_f64() + 8.0 - a.side_room().to_f64(), 0.0) }
+
+// ---- Raw input for the grid and the editor
+
+pub fn App.grid_in(mut a: App, e: ui.InputEvent) {
+    let s = a.here
+    let i = a.sessions[s].tab
+    if a.sessions[s].tabs[i].grid.typing is .Some(_) && e.kind is .Down { .. } { a.end_cell(true, 0, 0) }
+    let vim = a.store.settings.vim
+    let w = a.sessions[s].tabs[i].grid_event(e, vim)
+    match w {
+        .None => {}
+        .Write { text, fresh } => a.begin_cell(text, fresh)
+        .Sort { col, more } => a.sort_by(col, more)
+        .Copy => a.copy_cells(.None)
+        .Paste => { a.pasting = .Grid; a.need(.Paste) }
+        .Null => if a.sessions[s].tabs[i].kind is .Table { a.set_area(.Null) }
+        .Drop => if a.sessions[s].tabs[i].kind is .Table { a.drop_rows() }
+        .Undo => a.undo_cells()
+        .Add => if a.sessions[s].tabs[i].kind is .Table { a.add_row() }
+        .Follow => a.follow()
+        .Open => a.open_value()
+        .Menu { x, y } => { let f = a.frame(); a.menu = .Cell { x: f.x + x, y: f.y + f.h - FOOT - f.grid + y } }
+        .More => a.load_more()
+        .Run => a.run_here()
+    }
+}
+
+/// Cycles a column through ascending, descending and as it came.
+pub fn App.sort_by(mut a: App, col: u64, more: bool) {
+    let s = a.here
+    let i = a.sessions[s].tab
+    if a.sessions[s].tabs[i].kind is .Query { a.tell("Order the rows of a query with ORDER BY", false); return }
+    if a.held() { return }
+    let name = a.sessions[s].tabs[i].results[a.sessions[s].tabs[i].at].rows.cols[col].name.clone()
+    let was: Option<By> = .None
+    for b in a.sessions[s].tabs[i].ask.sorts { if b.col == name { was = .Some(b.clone()) } }
+    let sorts: Vec<By> = []
+    if more { for b in a.sessions[s].tabs[i].ask.sorts { if b.col != name { sorts.push(b.clone()) } } }
+    match was { .None => sorts.push(By { col: name }), .Some(b) => if !b.down { sorts.push(By { col: name, down: true }) } }
+    a.sessions[s].tabs[i].ask.sorts = sorts
+    a.top_of_table()
+    a.load(false)
+}
+
+pub fn App.edit_in(mut a: App, e: ui.InputEvent) {
+    let vim = a.store.settings.vim
+    let (size, letter) = (a.edit_size(), a.edit_size() * a.cell)
+    if a.sheet is .Value { row, col, tab, raw } {
+        let t = tab.clone()
+        let w = t.edit_event(e, false, .Mongo, size, letter, a.now)
+        t.hints = .None
+        t.refresh(.Mongo)
+        let (r, c, old) = (row, col, raw.clone())
+        a.sheet = .Value { row: r, col: c, tab: t, raw: old }
+        match w { .Copy { text } => a.need(.Copy { text }), .Paste => { a.pasting = .Editor; a.need(.Paste) }, _ => {} }
+        return
+    }
+    if !a.has_tab() { return }
+    let s = a.here
+    let i = a.sessions[s].tab
+    let engine = a.engine()
+    let rev = a.sessions[s].tabs[i].script.rev
+    let w = a.sessions[s].tabs[i].edit_event(e, vim, engine, size, letter, a.now)
+    if a.sessions[s].tabs[i].script.rev != rev { a.sessions[s].tabs[i].wrong = .None; a.sessions[s].tabs[i].refresh(engine) }
+    match w {
+        .None => {}
+        .Copy { text } => a.need(.Copy { text })
+        .Paste => { a.pasting = .Editor; a.need(.Paste) }
+        .Suggest { eager } => a.ask_hints(eager)
+        .Find => a.open_find()
+        .Commands => a.hear_msg(.Pal(.Some(.Commands)))
+        .Next { back } => a.find_next(back)
+    }
+}
+
+pub fn find_id() -> ui.Id { ui.key("root").child("face").child("main").child("query").child("find").child("panel").child("text") }
+
+pub fn App.open_find(mut a: App) {
+    let s = a.here
+    let i = a.sessions[s].tab
+    let sel = a.sessions[s].tabs[i].script.selected()
+    let was = a.sessions[s].tabs[i].find.clone() ?? ""
+    a.sessions[s].tabs[i].find = .Some(if sel.len() > 0 && !sel.contains("\n") { sel } else { was })
+    a.focus = .Some(find_id())
+}
+
+/// Copies the selection. Without a format, one cell copies as itself and several as a table.
+pub fn App.copy_cells(mut a: App, f: Option<Format>) {
+    if !a.has_tab() { return }
+    let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+    if t.count() == 0 || t.width() == 0 { return }
+    let (r0, r1, c0, c1) = t.grid.area()
+    if f is .None && r0 == r1 && c0 == c1 { let text = t.value(r0, c0) ?? ""; a.need(.Copy { text }); return }
+    let form = f ?? Format.Tsv
+    let rows = t.taken()
+    let table = if t.kind is .Table { t.thing.name.clone() } else { "rows" }
+    let all = file_head(form, rows)
+    if f is .None { all = std.bytes.Bytes.new() }
+    all.push_bytes(file_rows(form, rows, 0, rows.count(), true, a.engine(), table).view_of())
+    all.push_str(file_tail(form))
+    a.need(.Copy { text: std.text.from_utf8_lossy(all.view_of()) })
+    a.tell("${grouped(rows.count())} ${if rows.count() == 1 { "row" } else { "rows" }} copied", false)
+}
+
+/// Text from the clipboard, for whoever asked.
+pub fn App.pasted(mut a: App, text: str) {
+    if text.len() == 0 { return }
+    if a.sheet is .Value { row, col, tab, raw } {
+        let t = tab.clone()
+        t.script.type_in(text, a.now)
+        t.refresh(.Mongo)
+        t.reveal_caret(a.edit_size(), a.edit_size() * a.cell)
+        let (r, c, old) = (row, col, raw.clone())
+        a.sheet = .Value { row: r, col: c, tab: t, raw: old }
+        return
+    }
+    if !a.has_tab() { return }
+    let s = a.here
+    let i = a.sessions[s].tab
+    if a.pasting is .Editor {
+        a.sessions[s].tabs[i].script.type_in(text.replace("\r\n", "\n"), a.now)
+        a.sessions[s].tabs[i].hints = .None
+        a.sessions[s].tabs[i].refresh(a.engine())
+        a.sessions[s].tabs[i].reveal_caret(a.edit_size(), a.edit_size() * a.cell)
+        return
+    }
+    if !(a.sessions[s].tabs[i].kind is .Table) || !a.edit_ok() { return }
+    let lines = text.replace("\r\n", "\n").split("\n")
+    let n = lines.len()
+    if n > 1 && lines[n - 1].len() == 0 { n -= 1 }
+    if n > 5000 { a.tell("That is ${grouped(n)} rows. Import them as a file instead.", true); return }
+    let (r0, _, c0, _) = a.sessions[s].tabs[i].grid.area()
+    for k in 0..n {
+        let c = c0
+        while r0 + k >= a.sessions[s].tabs[i].count() {
+            let row: Vec<Value> = []
+            for _ in 0..a.sessions[s].tabs[i].width() { row.push(.Default) }
+            a.sessions[s].tabs[i].draft.fresh.push(row)
+        }
+        for part in lines[k].split("\t") {
+            if c < a.sessions[s].tabs[i].width() { a.sessions[s].tabs[i].write(r0 + k, c, if part == "NULL" { .Null } else { .Text { text: "${part}" } }) }
+            c += 1
+        }
+        a.sessions[s].tabs[i].grid.to_col = std.num.min<u64>(std.num.max<u64>(c, 1) - 1, a.sessions[s].tabs[i].width() - 1)
+    }
+    a.sessions[s].tabs[i].grid.to_row = r0 + n - 1
+}
+
+// ---- Keys that depend on what is in front
+
+pub fn App.escape(mut a: App) {
+    if a.pal is .Some(_) { a.pal = .None; a.refocus(); return }
+    if !(a.menu is .None) { a.menu = .None; return }
+    if !(a.sheet is .None) { a.sheet = .None; a.refocus(); return }
+    if !a.has_tab() { if a.home && !a.sessions.is_empty() { a.home = false }; return }
+    let s = a.here
+    let i = a.sessions[s].tab
+    if a.sessions[s].tabs[i].hints is .Some(_) { a.sessions[s].tabs[i].hints = .None; return }
+    if a.sessions[s].tabs[i].grid.typing is .Some(_) { a.end_cell(false, 0, 0); return }
+    if a.sessions[s].tabs[i].find is .Some(_) { a.sessions[s].tabs[i].find = .None; a.focus = .Some(editor_id()); return }
+    if a.sessions[s].tabs[i].running { a.stop_tab(i); return }
+    if a.sessions[s].find.len() > 0 { a.sessions[s].find = ""; a.refocus() }
+}
+
+/// ⌘↩, and ↩ in a sheet: the main thing there is to do.
+pub fn App.enter(mut a: App) {
+    match a.sheet {
+        .Form { .. } => a.hear_msg(.FormGo)
+        .Review { .. } => a.hear_msg(.Apply)
+        .Confirm { .. } => a.yes()
+        .Export { .. } => a.hear_msg(.ExportGo)
+        .Import { .. } => a.import_go()
+        .Value { .. } => a.save_value()
+        .SaveQuery { .. } => a.keep_query()
+        .Alter { .. } => a.alter_do()
+        .Settings | .Keys => a.sheet = .None
+        .None => if a.has_tab() { if a.sessions[a.here].tabs[a.sessions[a.here].tab].kind is .Query { a.run_here() } else if a.sessions[a.here].tabs[a.sessions[a.here].tab].grid.typing is .Some(_) { a.end_cell(true, 0, 0) } else { a.review() } }
+    }
+}
+
+pub fn App.yes(mut a: App) {
+    let w: Wait = match a.sheet { .Confirm { wait, .. } => wait.clone(), _ => return }
+    a.sheet = .None
+    a.refocus()
+    match w {
+        .Run { parts, at } => a.run_parts(parts, at, true)
+        .Forget { id } => {
+            a.store.profiles.retain { p => p.id != id }
+            a.store.desks.retain { d => d.conn != id }
+            a.need(.Secret { name: secret_name(id), text: "" })
+            a.need(.Secret { name: ssh_name(id), text: "" })
+            a.need(.SaveProfiles)
+            a.need(.SaveDesks)
+        }
+        .CloseTab { ix } => a.close_tab(ix, true)
+        .Disconnect { ix } => a.leave(ix)
+        .Orders { orders } => a.apply(orders)
+        .DropThing { thing, empty } => {
+            if drop_sql(a.engine(), thing, empty) is .Some(sql) { a.job(a.sessions[a.here].lanes, .Apply { to: Ticket { tab: 0, turn: 0 }, orders: [Order { sql }] }) }
+            if !empty { a.sessions[a.here].tabs.retain { t => !(t.kind is .Table && t.thing.name == thing.name && t.thing.schema == thing.schema) }; a.sessions[a.here].tab = 0 }
+        }
+    }
+}
+
+pub fn App.ask_leave(mut a: App, n: u64) {
+    if n >= a.sessions.len() { return }
+    let waiting: u64 = 0
+    for t in a.sessions[n].tabs { waiting += t.draft.count() }
+    if waiting > 0 { a.sheet = .Confirm { title: "Disconnect ${a.sessions[n].profile.label()}?", text: "${waiting} changed ${if waiting == 1 { "row is" } else { "rows are" }} not saved.", code: "", yes: "Disconnect", wait: .Disconnect { ix: n } } } else { a.leave(n) }
+}
+
+// ---- The form
+
+pub fn App.with_form(mut a: App, change: |mut Form| -> ()) {
+    let f: Form = match a.sheet { .Form { form } => form.clone(), _ => return }
+    change(mut f)
+    a.sheet = .Form { form: f }
+}
+
+pub fn url_id() -> ui.Id { ui.key("root").child("form").child("frame").child("panel").child("body").child("url") }
+
+pub fn App.fresh_form(mut a: App, e: Engine) {
+    let p = Profile.fresh(e)
+    a.sheet = .Form { form: Form { profile: p, port: "${p.port}" } }
+    a.focus = .Some(url_id())
+}
+
+/// Reads a pasted URL into the form, opening it when there is none.
+pub fn App.take_url(mut a: App, text: str) {
+    if !(a.sheet is .Form { .. }) { a.fresh_form(.Postgres) }
+    let got = read_url(text)
+    a.with_form { mut f =>
+        f.url = text.clone()
+        if got is .Some(p) {
+            let q = p.profile.clone()
+            q.id = f.profile.id
+            q.name = f.profile.name.clone()
+            q.stage = f.profile.stage
+            q.read_only = f.profile.read_only
+            q.tunnel = f.profile.tunnel.clone()
+            f.port = "${q.port}"
+            f.profile = q
+            // A URL holds the password in plain sight, so it leaves the field once it has been read.
+            f.url = ""
+            if p.password.len() > 0 { f.password = p.password.clone(); f.keep = false }
+            f.tried = .None
+            f.fault = .None
+            f.more = f.more || f.profile.options.len() > 0
+        }
+    }
+}
+
+pub fn App.form_engine(mut a: App, e: Engine) {
+    a.with_form { mut f =>
+        let old = f.profile.engine.traits()
+        let q = Profile.fresh(e)
+        q.id = f.profile.id
+        q.name = f.profile.name.clone()
+        q.stage = f.profile.stage
+        q.read_only = f.profile.read_only
+        q.tunnel = f.profile.tunnel.clone()
+        // What the person typed stays; what the last engine suggested goes.
+        if f.profile.host.len() > 0 && f.profile.host != "localhost" && !e.traits().file { q.host = f.profile.host.clone() }
+        if f.profile.user.len() > 0 && f.profile.user != old.user { q.user = f.profile.user.clone() }
+        if f.profile.database.len() > 0 && f.profile.database != old.database { q.database = f.profile.database.clone() }
+        if e.traits().file { q.path = f.profile.path.clone() }
+        f.port = "${q.port}"
+        f.profile = q
+        f.tried = .None
+        f.fault = .None
+    }
+}
+
+/// What a field of hidden letters holds after a change. Letters are added where they were typed; taken from the end.
+pub fn unmask(old: str, shown: str) -> str {
+    let dot = "•"
+    let front: u64 = 0
+    let back: u64 = 0
+    let chars: Vec<str> = []
+    let i: u64 = 0
+    while i < shown.len() { let (_, n) = char_at(shown, i); chars.push(shown[i..i + n].clone()); i += n }
+    let was: Vec<str> = []
+    i = 0
+    while i < old.len() { let (_, n) = char_at(old, i); was.push(old[i..i + n].clone()); i += n }
+    while front < chars.len() && front < was.len() && chars[front] == dot { front += 1 }
+    if front == chars.len() { return std.text.join(was.view_of()[0..front].to_vec(), "") }
+    while back < chars.len() - front && back < was.len() - front && chars[chars.len() - 1 - back] == dot { back += 1 }
+    let out = ""
+    for k in 0..front { out.push(was[k]) }
+    for k in front..chars.len() - back { out.push(chars[k]) }
+    for k in was.len() - back..was.len() { out.push(was[k]) }
+    out
+}
+
+pub fn masked(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() { let (_, n) = char_at(text, i); out.push("•"); i += n }
+    out
+}
+
+pub fn App.fill(mut a: App, b: Blank, t: str) {
+    a.with_form { mut f =>
+        f.tried = .None
+        f.fault = .None
+        match b {
+            .Url => f.url = t.clone()
+            .Name => f.profile.name = t.clone()
+            .Host => f.profile.host = t.trim().clone()
+            .Port => { f.port = t.clone(); f.profile.port = std.num.min<u64>(std.num.parse_u64(t.trim()) ?? 0, 65535).to_u16() }
+            .User => f.profile.user = t.clone()
+            .Password => { f.password = if f.show { t.clone() } else { unmask(f.password, t) }; f.keep = false }
+            .Database => f.profile.database = t.clone()
+            .Path => f.profile.path = t.clone()
+            .Options => f.profile.options = t.clone()
+            .SshHost => f.profile.tunnel.host = t.trim().clone()
+            .SshPort => { f.ssh_port = t.clone(); f.profile.tunnel.port = std.num.min<u64>(std.num.parse_u64(t.trim()) ?? 22, 65535).to_u16() }
+            .SshUser => f.profile.tunnel.user = t.trim().clone()
+            .SshKey => f.profile.tunnel.key = t.clone()
+            .SshPassword => { f.ssh_password = if f.show { t.clone() } else { unmask(f.ssh_password, t) }; f.keep_ssh = false }
+        }
+    }
+}
+
+/// What is missing before a connection can be tried.
+pub fn Profile.missing(p: Profile) -> str {
+    let t = p.engine.traits()
+    if t.file { return if p.path.len() == 0 { "Choose a file first" } else { "" } }
+    if p.host.len() == 0 && !(p.engine is .Dynamo | .BigQuery) { return "The host is missing" }
+    if p.tunnel.on && p.tunnel.host.len() == 0 { return "The SSH host is missing" }
+    ""
+}
+
+/// Saves the form. Gives the connection's number, or 0 when something is missing.
+pub fn App.save_form(mut a: App) -> u64 {
+    let f: Form = match a.sheet { .Form { form } => form.clone(), _ => return 0 }
+    let why = f.profile.missing()
+    if why.len() > 0 { a.with_form { mut g => g.fault = .Some(Fault.of(why)) }; return 0 }
+    let p = f.profile.clone()
+    if p.id == 0 {
+        p.id = a.store.new_id()
+        a.store.profiles.push(p.clone())
+        a.need(.SaveSettings)
+    } else { for k in 0..a.store.profiles.len() { if a.store.profiles[k].id == p.id { a.store.profiles[k] = p.clone() } } }
+    a.need(.SaveProfiles)
+    if !f.keep { a.need(.Secret { name: secret_name(p.id), text: f.password.clone() }) }
+    if !f.keep_ssh { a.need(.Secret { name: ssh_name(p.id), text: f.ssh_password.clone() }) }
+    for k in 0..a.sessions.len() { if a.sessions[k].profile.id == p.id { a.sessions[k].profile.name = p.name.clone(); a.sessions[k].profile.stage = p.stage } }
+    a.sheet = .None
+    p.id
+}
+
+/// Tries the form's connection on a lane of its own.
+pub fn App.test_with(mut a: App, password: str, asks: str) {
+    let f: Form = match a.sheet { .Form { form } => form.clone(), _ => return }
+    let why = f.profile.missing()
+    if why.len() > 0 { a.with_form { mut g => { g.testing = false; g.fault = .Some(Fault.of(why)) } }; return }
+    a.job(LANES, .Open { profile: f.profile.clone(), password: password.clone(), asks: asks.clone(), quiet: false })
+    a.job(LANES, .Close)
+}
+
+// ---- Sheets
+
+pub fn App.save_value(mut a: App) {
+    let (r, c, text, raw) = match a.sheet { .Value { row, col, tab, raw } => (row, col, tab.script.text.clone(), raw.clone()), _ => return }
+    a.sheet = .None
+    a.refocus()
+    if text == raw { return }
+    if a.locked().len() > 0 || !a.edit_ok() { return }
+    let s = a.here
+    let i = a.sessions[s].tab
+    a.sessions[s].tabs[i].write(r, c, .Text { text })
+}
+
+pub fn App.keep_query(mut a: App) {
+    let name: str = match a.sheet { .SaveQuery { name } => name.trim().clone(), _ => return }
+    if name.len() == 0 || !a.has_tab() { return }
+    let s = a.here
+    let i = a.sessions[s].tab
+    let id = a.store.new_id()
+    let sql = a.sessions[s].tabs[i].script.text.clone()
+    a.store.kept.push(Kept { id, name: name.clone(), sql: sql.clone(), conn: a.sessions[s].profile.id })
+    a.sessions[s].tabs[i].kept = id
+    a.sessions[s].tabs[i].kept_text = sql
+    a.sessions[s].tabs[i].title = name
+    a.sheet = .None
+    a.need(.SaveKept)
+    a.need(.SaveSettings)
+    a.refocus()
+}
+
+pub fn App.alter_with(mut a: App, change: |mut (str, str, str, bool, str)| -> ()) {
+    if a.sheet is .Alter { what, name, type_name, default, nullable, field } {
+        let x = (name.clone(), type_name.clone(), default.clone(), nullable, field.clone())
+        let w = what
+        change(mut x)
+        a.sheet = .Alter { what: w, name: x.0.clone(), type_name: x.1.clone(), default: x.2.clone(), nullable: x.3, field: x.4.clone() }
+    }
+}
+
+/// The statement the sheet stands for, empty while something is missing.
+pub fn App.alter_text(a: App) -> str {
+    if !a.has_tab() { return "" }
+    let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+    match a.sheet {
+        .Alter { what, name, type_name, default, nullable, field } => {
+            if !(what is .DropColumn) && name.trim().len() == 0 || what is .AddColumn && type_name.trim().len() == 0 || what is .AddIndex && field.trim().len() == 0 { return "" }
+            if (what is .RenameColumn && name == field) || (what is .RenameTable && name == t.thing.name) { return "" }
+            alter_sql(a.engine(), t.thing, what, field, name.trim().clone(), type_name, nullable, default)
+        }
+        _ => ""
+    }
+}
+
+pub fn App.alter_do(mut a: App) {
+    let sql = a.alter_text()
+    if sql.len() == 0 { return }
+    let s = a.here
+    let i = a.sessions[s].tab
+    if a.sheet is .Alter { what, name, .. } {
+        if what is .RenameTable { a.sessions[s].tabs[i].thing.name = name.trim().clone(); a.sessions[s].tabs[i].ask.thing.name = name.trim().clone(); a.sessions[s].tabs[i].title = name.trim().clone() }
+    }
+    a.sessions[s].tabs[i].altering = true
+    a.apply([Order { sql }])
+}
+
+pub fn App.set_pref(mut a: App, p: Pref) {
+    match p {
+        .Shade(x) => a.store.settings.shade = x
+        .Light(id) => a.store.settings.light = id.clone()
+        .Dark(id) => a.store.settings.dark = id.clone()
+        .Vim => { a.store.settings.vim = !a.store.settings.vim }
+        .Size(x) => a.store.settings.size = std.num.clamp<f64>(x, 10.0, 18.0)
+        .Limit(n) => a.store.settings.limit = n
+        .Guard => a.store.settings.guard = !a.store.settings.guard
+        .History => a.store.settings.history = !a.store.settings.history
+        .ClearHistory => { a.store.past = []; a.need(.SavePast); a.tell("History cleared", false) }
+    }
+    if p is .Size(_) { for s in 0..a.sessions.len() { for i in 0..a.sessions[s].tabs.len() { a.sessions[s].tabs[i].measure(a.letter()) } } }
+    a.dress()
+    a.need(.Shade)
+    a.need(.SaveSettings)
+}
+
+// ---- Files
+
+/// A file was chosen or dropped on the window.
+pub fn App.got_file(mut a: App, path: str) {
+    let low = std.text.ascii_lower_str(path).clone()
+    if low.ends_with(".sqlite") || low.ends_with(".sqlite3") || low.ends_with(".db") || low.ends_with(".db3") || low.ends_with(".duckdb") || low.ends_with(".ddb") || a.sheet is .Form { .. } {
+        if a.sheet is .Form { .. } { a.with_form { mut f => { f.profile.path = path.clone(); f.fault = .None; if read_url(path) is .Some(g) { f.profile.engine = g.profile.engine } } }; return }
+        let .Some(g) = read_url(path) else { return }
+        for p in a.store.profiles { if p.path == path { a.need(.Connect { id: p.id }); return } }
+        let p = g.profile.clone()
+        p.id = a.store.new_id()
+        a.store.profiles.push(p.clone())
+        a.need(.SaveProfiles)
+        a.need(.SaveSettings)
+        a.connect(p, "")
+        return
+    }
+    a.tell("Drop a database file, or a CSV, JSON or SQL file on an open connection", false)
+}
+
+/// Text from a file, to run or to import.
+pub fn App.got_text(mut a: App, name: str, text: str) {
+    if !a.working() { a.tell("Connect to a database first", true); return }
+    let low = std.text.ascii_lower_str(name).clone()
+    if low.ends_with(".sql") || low.ends_with(".js") { a.query_tab(text, name); return }
+    if !a.has_tab() || !(a.sessions[a.here].tabs[a.sessions[a.here].tab].kind is .Table) { a.tell("Open the table these rows belong in first", true); return }
+    let why = a.locked()
+    if why.len() > 0 { a.tell(why, true); return }
+    let rows = try { if low.ends_with(".json") || low.ends_with(".jsonl") || low.ends_with(".ndjson") { read_json(text)? } else { read_csv(text) } } catch { f => { a.tell(f.text, true); return } }
+    if rows.count() == 0 { a.tell("${name} has no rows", true); return }
+    let map: Vec<Option<u64>> = []
+    let sh = a.sessions[a.here].tabs[a.sessions[a.here].tab].shape.clone()
+    if sh is .Some(x) { for f in x.fields { let at: Option<u64> = .None; for c in 0..rows.cols.len() { if std.text.ascii_lower_str(rows.cols[c].name) == std.text.ascii_lower_str(f.name) { at = .Some(c) } }; map.push(at) } }
+    a.sheet = .Import { rows, map, name: name.clone() }
+}
+
+pub fn App.import_go(mut a: App) {
+    if a.sheet is .Import { rows, map, .. } && a.has_tab() {
+        if !(map.any { m => m is .Some(_) }) { return }
+        let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+        let cols: Vec<Column> = []
+        if t.shape is .Some(sh) { for f in sh.fields { cols.push(Column { name: f.name.clone(), type_name: f.type_name.clone(), kind: f.kind }) } }
+        let target = Target { engine: a.engine(), schema: t.thing.schema.clone(), table: t.thing.name.clone(), cols, keys: [] }
+        let j: Job = .Import { target, rows: rows.clone(), map: map.clone() }
+        a.job(a.sessions[a.here].lanes, move j)
+        a.sheet = .None
+        a.tell("Importing…", false)
+        a.toast_until = a.now + 600_000_000_000
+    }
+}
+
+/// The person chose where an export goes.
+pub fn App.save_to(mut a: App, path: str) {
+    let f: Format = match a.sheet { .Export { format } => format, _ => return }
+    if !a.has_tab() { return }
+    let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+    let table = if t.kind is .Table { t.thing.name.clone() } else { "rows" }
+    let (ask, sql, shape): (Option<Ask>, str, Option<Shape>) = if t.kind is .Table { (.Some(t.ask.clone()), "", t.shape.clone()) } else { (.None, t.results[t.at].sql.clone(), .None) }
+    a.sheet = .None
+    let j: Job = .Export { ask, sql, shape, format: f, path: path.clone(), table }
+    a.job(a.sessions[a.here].lanes, move j)
+    a.tell("Exporting…", false)
+    a.toast_until = a.now + 600_000_000_000
+}
+
+/// Whether the result in view can be asked for again without changing anything.
+pub fn App.can_export(a: App) -> bool {
+    if !a.has_tab() { return false }
+    let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+    if t.at >= t.results.len() || t.width() == 0 { return false }
+    t.kind is .Table || danger_of(t.results[t.at].sql, a.engine()) is .None
+}

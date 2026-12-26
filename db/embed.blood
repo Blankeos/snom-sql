@@ -2,7 +2,7 @@
 /// cannot yet write to every file or run recursive queries.
 namespace snom
 
-pub extern service Embedded {
+pub shareable extern service Embedded {
     fn go(h: u64) -> u64 = "snom_embed_go"
     fn wait(h: u64, ms: u64) -> u64 = "snom_embed_wait"
     fn stop(h: u64) = "snom_embed_stop"
@@ -10,9 +10,12 @@ pub extern service Embedded {
     fn copy(h: u64, which: u64, mut out: [u8]) = "snom_embed_copy"
     fn fact(h: u64, which: u64) -> u64 = "snom_embed_fact"
     fn error(h: u64, mut out: [u8]) -> u64 = "snom_embed_error"
+    fn flag(lane: u64) -> u64 = "snom_flag"
+    fn raise(lane: u64, up: u64) = "snom_flag_raise"
+    fn home(mut out: [u8]) -> u64 = "snom_embed_home"
 }
 
-pub extern service SqliteLib {
+pub shareable extern service SqliteLib {
     fn open(path: [u8], how: u64, mut why: [u8]) -> u64 = "snom_lite_open"
     fn prepare(h: u64, sql: [u8], limit: u64) -> u64 = "snom_lite_prepare"
     fn bind(h: u64, at: u64, null: u64, text: [u8]) = "snom_lite_bind"
@@ -23,9 +26,11 @@ pub extern service SqliteLib {
 pub struct SqliteDb { priv h: u64 }
 
 /// `~/x` as a full path.
-pub fn full_path(path: str) -> str needs { std.sys.Env } {
+pub fn full_path(path: str) -> str needs { Embedded } {
     if !path.starts_with("~/") { return path.clone() }
-    let home = std.sys.Env.var("HOME") ?? ""
+    let b: Vec<u8> = Vec.filled(1024, 0u8)
+    let n = { let into: [u8] = b.slice_mut(0, 1024); Embedded.home(mut into) }
+    let home = std.text.from_utf8_lossy(b.view_of()[0..n])
     "${home}${path[1..]}"
 }
 

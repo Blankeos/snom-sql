@@ -1,0 +1,12 @@
+namespace snom
+
+test "tidying lays out clauses and keeps values as they are" {
+    let t = tidy_sql("select a.id,count(*) from orders a left join users u on u.id=a.user_id where a.total>10 and u.name='From  Here' order by 1 desc limit 5", .Postgres)
+    assert t == "SELECT a.id, count(*)\nFROM orders a\nLEFT JOIN users u ON u.id = a.user_id\nWHERE a.total > 10\n  AND u.name = 'From  Here'\nORDER BY 1 DESC\nLIMIT 5"
+    assert tidy_sql(t, .Postgres) == t
+}
+
+test "tidying goes deeper in a nested statement" {
+    let t = tidy_sql("select * from a where x in (select id from b where y between 1 and 2)", .Postgres)
+    assert t == "SELECT *\nFROM a\nWHERE x IN (\n  SELECT id\n  FROM b\n  WHERE y BETWEEN 1 AND 2\n)"
+}

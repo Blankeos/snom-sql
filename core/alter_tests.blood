@@ -1,0 +1,18 @@
+namespace snom
+
+test "structure changes are written the way each engine likes" {
+    let t = Thing { schema: "shop", name: "or\"ders" }
+    assert alter_sql(.Postgres, t, .AddColumn, "", "note", "text", false, "''") == "ALTER TABLE \"shop\".\"or\"\"ders\" ADD COLUMN \"note\" text NOT NULL DEFAULT ''"
+    assert alter_sql(.SqlServer, Thing { schema: "dbo", name: "a" }, .RenameColumn, "it's", "b", "", true, "") == "EXEC sp_rename N'dbo.a.it''s', N'b', 'COLUMN'"
+    assert alter_sql(.MySql, Thing { name: "a" }, .AddIndex, "x, y", "i", "", true, "") == "CREATE INDEX `i` ON `a` (`x`, `y`)"
+    assert alter_sql(.ClickHouse, Thing { name: "a" }, .AddColumn, "", "n", "Int32", true, "").contains("Nullable(Int32)")
+    assert !Engine.Cassandra.can_alter(.RenameTable)
+    assert !Engine.Mongo.can_alter(.AddColumn)
+}
+
+test "dropping says exactly what goes" {
+    assert drop_sql(.Postgres, Thing { schema: "a", name: "b", sort: .View }, false) == Option.Some("DROP VIEW \"a\".\"b\"")
+    assert drop_sql(.Sqlite, Thing { name: "b" }, true) == Option.Some("DELETE FROM \"b\"")
+    assert drop_sql(.Mongo, Thing { name: "b", sort: .Collection }, false) == Option.Some("db.getCollection(\"b\").drop()")
+    assert drop_sql(.Postgres, Thing { name: "b", sort: .View }, true) is .None
+}

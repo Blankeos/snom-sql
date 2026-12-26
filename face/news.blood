@@ -1,0 +1,174 @@
+/// What comes back from the lanes.
+namespace snom
+
+pub fn App.hear_note(mut a: App, move n: Note) {
+    if n.lane == LANES { a.hear_test(move n.news); return }
+    let at = a.sessions.len()
+    for k in 0..a.sessions.len() { if a.sessions[k].lanes == n.lane || a.sessions[k].lanes + 1 == n.lane { at = k } }
+    if at == a.sessions.len() { return }
+    match move n.news {
+        .Opened { greeting, databases } => if n.lane == a.sessions[at].lanes {
+            a.sessions[at].link = .Up
+            a.sessions[at].greeting = greeting
+            a.sessions[at].databases = databases
+            a.sessions[at].fault = .None
+            a.job(n.lane, .Things)
+            // Tabs that were open last time load again when they are looked at.
+            if a.sessions[at].tabs.is_empty() { let was = a.here; a.here = at; a.query_tab("", ""); a.here = was }
+            else if at == a.here { let t = a.sessions[at].tab; for i in 0..a.sessions[at].tabs.len() { if !a.sessions[at].tabs[i].loaded { a.sessions[at].tabs[i].running = false } }; a.pick_tab(t) }
+        }
+        .Shut { fault } => { a.sessions[at].link = .Down; a.sessions[at].fault = .Some(fault); for i in 0..a.sessions[at].tabs.len() { a.sessions[at].tabs[i].running = false } }
+        .Things { things } => {
+            a.sessions[at].things = things
+            if !a.sessions[at].listed && a.sessions[at].profile.engine is .Redis {
+                for t in a.sessions[at].things { if t.schema.len() > 0 { let _ = a.sessions[at].shut.insert(t.schema.clone()) } }
+            }
+            a.sessions[at].listed = true
+        }
+        .Shape { shape } => {
+            let k = shape_key(shape.thing)
+            a.sessions[at].shapes.insert(k, shape)
+            // The hints were waiting for these columns.
+            if at == a.here && a.has_tab() && a.sessions[at].tabs[a.sessions[at].tab].hints is .Some(_) { a.ask_hints(false) }
+        }
+        .Page { to, ask, got, shape, count } => a.hear_page(at, to, ask, move got, move shape, count)
+        .Ran { to, got } => {
+            let .Some(i) = a.tab_of(at, to) else { return }
+            a.store.remember(Past { sql: got.sql.clone(), conn: a.sessions[at].profile.id, when: a.today, ms: got.took_ns / 1_000_000, rows: got.rows.count() })
+            a.need(.SavePast)
+            let changes = got.rows.width() == 0 && !(danger_of(got.sql, a.sessions[at].profile.engine) is .None)
+            a.sessions[at].tabs[i].results.push(got)
+            // The last one with rows is the one to look at.
+            let n = a.sessions[at].tabs[i].results.len() - 1
+            if a.sessions[at].tabs[i].results[n].rows.width() > 0 || n == 0 {
+                a.sessions[at].tabs[i].at = n
+                a.sessions[at].tabs[i].grid = Grid { w: a.sessions[at].tabs[i].grid.w, h: a.sessions[at].tabs[i].grid.h }
+                let l = a.letter()
+                a.sessions[at].tabs[i].measure(l)
+            }
+            if changes && makes_things(a.sessions[at].tabs[i].results[n].sql) { a.job(a.sessions[at].lanes, .Things); a.sessions[at].shapes = Map.new(); a.sessions[at].asked = Set.new() }
+        }
+        .Finished { to, fault, sql, took_ns } => {
+            let .Some(i) = a.tab_of(at, to) else { return }
+            a.sessions[at].tabs[i].running = false
+            a.sessions[at].tabs[i].loaded = true
+            a.sessions[at].tabs[i].took_ns = took_ns
+            if fault is .Some(f) {
+                a.sessions[at].tabs[i].fault = .Some(f.clone())
+                if sql.len() > 0 {
+                    a.store.remember(Past { sql: sql.clone(), conn: a.sessions[at].profile.id, when: a.today, ms: took_ns / 1_000_000, ok: false })
+                    a.need(.SavePast)
+                    a.sessions[at].tabs[i].wrong = place_of(a.sessions[at].tabs[i].script.text, a.sessions[at].tabs[i].ran_at, sql, f.at)
+                }
+            }
+        }
+        .Applied { to, changed } => {
+            if to.tab == 0 { a.job(a.sessions[at].lanes, .Things); a.tell("Done", false); return }
+            let .Some(i) = a.tab_of(at, to) else { return }
+            let altered = a.sessions[at].tabs[i].altering
+            a.sessions[at].tabs[i].altering = false
+            a.sessions[at].tabs[i].draft = Draft {}
+            if altered {
+                a.sessions[at].tabs[i].shape = .None
+                a.sessions[at].shapes = Map.new()
+                a.sessions[at].asked = Set.new()
+                a.job(a.sessions[at].lanes, .Things)
+            }
+            a.tell(if altered { "Structure changed" } else if changed == 1 { "1 row saved" } else if changed == 0 { "Saved" } else { "${grouped(changed)} rows saved" }, false)
+            a.reload_tab(at, i)
+        }
+        .Failed { to, what, fault } => {
+            if to is .Some(t) {
+                if t.tab == 0 { a.tell(fault.text, true); return }
+                let .Some(i) = a.tab_of(at, t) else { return }
+                a.sessions[at].tabs[i].running = false
+                a.sessions[at].tabs[i].adding = false
+                a.sessions[at].tabs[i].altering = false
+                if what == "apply" { a.sheet = .Confirm { title: "Nothing was saved", text: if fault.hint.len() > 0 { "${fault.text}\n${fault.hint}" } else { fault.text.clone() }, code: "", yes: "", wait: .Run { parts: [], at: 0 } } }
+                else if fault.text != "Stopped" { a.sessions[at].tabs[i].fault = .Some(fault) }
+            } else if fault.text != "Stopped" {
+                a.tell(match what { "list" => "The tables could not be listed. ${fault.text}", "import" => "Nothing was imported. ${fault.text}", "export" => "Not exported. ${fault.text}", _ => fault.text.clone() }, true)
+                if what == "list" { a.sessions[at].listed = true }
+            }
+        }
+        .Told { text, path } => {
+            a.tell(text, false)
+            a.toast_path = path.clone()
+            if path.len() > 0 { a.toast_until = a.now + 8_000_000_000 }
+            else if at == a.here && a.has_tab() { let i = a.sessions[at].tab; if a.sessions[at].tabs[i].kind is .Table && a.sessions[at].tabs[i].draft.is_empty() { a.reload_tab(at, i) } }
+        }
+        .Progress { text } => { a.tell(text, false) }
+    }
+}
+
+priv fn App.hear_test(mut a: App, move n: News) {
+    let f: Form = match a.sheet { .Form { form } => form.clone(), _ => return }
+    if !f.testing { return }
+    match move n {
+        .Opened { greeting, .. } => { f.testing = false; f.tried = .Some(if greeting.len() > 0 { greeting } else { "It works" }) }
+        .Shut { fault } => { f.testing = false; f.fault = .Some(fault) }
+        _ => return
+    }
+    a.sheet = .Form { form: f }
+}
+
+/// The tab a note is for, unless it has asked for something else since.
+priv fn App.tab_of(a: App, at: u64, t: Ticket) -> Option<u64> {
+    for i in 0..a.sessions[at].tabs.len() { if a.sessions[at].tabs[i].id == t.tab { return if a.sessions[at].tabs[i].turn == t.turn { .Some(i) } else { .None } } }
+    .None
+}
+
+priv fn App.reload_tab(mut a: App, at: u64, i: u64) {
+    let (was, tab) = (a.here, a.sessions[at].tab)
+    a.here = at
+    a.sessions[at].tab = i
+    let g = a.sessions[at].tabs[i].grid.clone()
+    a.load(true)
+    a.sessions[at].tabs[i].grid = g
+    a.sessions[at].tab = tab
+    a.here = was
+}
+
+priv fn App.hear_page(mut a: App, at: u64, to: Ticket, ask: Ask, move got: Outcome, move shape: Shape, count: Option<u64>) {
+    let .Some(i) = a.tab_of(at, to) else { return }
+    if count is .Some(n) { a.sessions[at].tabs[i].total = .Some(n); return }
+    a.sessions[at].tabs[i].running = false
+    a.sessions[at].tabs[i].loaded = true
+    a.sessions[at].tabs[i].fault = .None
+    if ask.offset > 0 {
+        a.sessions[at].tabs[i].adding = false
+        let had = a.sessions[at].tabs[i].results[0].rows.count()
+        // Rows not saved yet sit below the last loaded one, so nothing of the draft moves.
+        a.sessions[at].tabs[i].results[0].rows.append(got.rows)
+        a.sessions[at].tabs[i].results[0].rows.more = got.rows.more
+        let _ = had
+        return
+    }
+    let k = shape_key(shape.thing)
+    a.sessions[at].shapes.insert(k, shape.clone())
+    a.sessions[at].tabs[i].shape = .Some(shape)
+    a.sessions[at].tabs[i].took_ns = got.took_ns
+    let same = !a.sessions[at].tabs[i].results.is_empty() && a.sessions[at].tabs[i].results[0].rows.width() == got.rows.width() && !a.sessions[at].tabs[i].grid.widths.is_empty()
+    if !got.rows.more { a.sessions[at].tabs[i].total = .Some(got.rows.count()) }
+    a.sessions[at].tabs[i].results = [got]
+    a.sessions[at].tabs[i].at = 0
+    if !same { let l = a.letter(); a.sessions[at].tabs[i].measure(l) }
+    let n = a.sessions[at].tabs[i].count()
+    a.sessions[at].tabs[i].grid.limit(n)
+    if n > 0 && a.sessions[at].tabs[i].grid.row >= n { a.sessions[at].tabs[i].grid.go(n.to_i64() - 1, a.sessions[at].tabs[i].grid.col.to_i64(), false, n) }
+    if n == 0 { a.sessions[at].tabs[i].grid.row = 0; a.sessions[at].tabs[i].grid.to_row = 0 }
+}
+
+/// Whether a statement changes what tables there are.
+priv fn makes_things(sql: str) -> bool { let w = first_word(sql); w == "create" || w == "drop" || w == "alter" || w == "rename" || w == "attach" || w == "detach" || w == "db" }
+
+/// Where a mistake is in the script. `at` counts bytes from 1 in the statement that failed.
+pub fn place_of(script: str, ran_at: u64, sql: str, at: u64) -> Option<Span> {
+    if at == 0 || ran_at > script.len() { return .None }
+    let start = ran_at + (script[ran_at..script.len()].find(sql) ?? return .None)
+    let from = std.num.min<u64>(start + at - 1, start + sql.len())
+    if from >= script.len() { return .Some(Span { at: std.num.max<u64>(script.len(), 1) - 1, end: script.len() }) }
+    let end = from
+    while end < script.len() && word_kind(script.byte(end)) == word_kind(script.byte(from)) && script.byte(end) != '\n' && word_kind(script.byte(from)) > 0 { end += 1 }
+    .Some(Span { at: from, end: std.num.max<u64>(end, from + 1) })
+}

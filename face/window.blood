@@ -1,0 +1,180 @@
+/// The window as a whole: what sits where, and what floats over it.
+namespace snom
+
+pub fn mod_cmd() -> ui.Mods { ui.Mods { cmd: true } }
+pub fn mod_both() -> ui.Mods { ui.Mods { cmd: true, shift: true } }
+
+pub fn draw_window(mut v: ui.View<Msg>, a: App) {
+    let l: view Look = a.look
+    window_keys(mut v, a)
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(l.paper), clip_children: true }) }) { mut v =>
+        if a.home || !a.working() { draw_home(mut v, a) } else { draw_work(mut v, a) }
+        draw_sheets(mut v, a)
+        draw_menus(mut v, a)
+        if a.pal is .Some(p) { draw_palette(mut v, a, p) }
+        draw_toast(mut v, a)
+    }
+}
+
+priv fn key_do(mut v: ui.View<Msg>, k: u8, m: ui.Mods, move x: Act) { v.key(.Char { ch: k.to_u32() }, m, .Do(x)) }
+
+priv fn window_keys(mut v: ui.View<Msg>, a: App) {
+    v.key(.Escape, ui.Mods {}, .Escape)
+    v.key(.Enter, mod_cmd(), .Enter)
+    v.key(.Enter, mod_both(), .RunAll)
+    v.key(.Tab, ui.Mods { ctrl: true }, .Tab(1))
+    v.key(.Tab, ui.Mods { ctrl: true, shift: true }, .Tab(-1))
+    for i in 0..9u64 { v.key(.Char { ch: 49 + i.to_u32() }, mod_cmd(), .Pick(i)) }
+    key_do(mut v, 't', mod_cmd(), .NewQuery)
+    key_do(mut v, 'n', mod_cmd(), .NewConnection)
+    key_do(mut v, 'w', mod_cmd(), .CloseTab)
+    key_do(mut v, 'y', mod_cmd(), .History)
+    key_do(mut v, 'b', mod_cmd(), .SideBar)
+    key_do(mut v, 'i', mod_cmd(), .Details)
+    key_do(mut v, 'r', mod_cmd(), .Reload)
+    key_do(mut v, 'l', mod_both(), .Shade)
+    key_do(mut v, 'e', mod_both(), .Export)
+    key_do(mut v, 'f', mod_both(), .Format)
+    key_do(mut v, ',', mod_cmd(), .Settings)
+    key_do(mut v, '/', mod_cmd(), .Keys)
+    v.key(.Char { ch: 107 }, mod_cmd(), .Pal(.Some(.Commands)))
+    v.key(.Char { ch: 112 }, mod_cmd(), .Pal(.Some(.Tables)))
+    v.key(.Char { ch: 112 }, mod_both(), .Pal(.Some(.Commands)))
+    v.key(.Char { ch: 115 }, mod_cmd(), .SaveKey)
+    v.key(.Char { ch: 102 }, mod_cmd(), .FindKey)
+    v.key(.Char { ch: 46 }, mod_cmd(), .Stop)
+    let _ = a
+}
+
+/// The strip at the top, where the window's own buttons are: whose data this is, and how careful to be.
+pub fn draw_strip(mut v: ui.View<Msg>, a: App, text: str) {
+    let l: view Look = a.look
+    v.row("strip", ui.Box { h: .Fixed { pt: TOP }, align: .Center, justify: .Center, gap: 8.0, pad: ui.Insets.xy(80.0, 0.0) }) { mut v =>
+        if a.working() && !a.home {
+            let p: view Profile = a.sessions[a.here].profile
+            words(mut v, "name", p.label(), 12.5, ui.FACE_SEMIBOLD, l.ink)
+            let more = if p.engine.traits().file { "" } else if p.name.len() > 0 { p.place() } else { p.user.clone() }
+            if more.len() > 0 { words(mut v, "place", fit(mut v, more, face(12.0, ui.FACE_REGULAR), a.w * 0.4), 12.0, ui.FACE_REGULAR, l.faint) }
+            stage_mark(mut v, l, p.stage)
+            if p.read_only { mark(mut v, l, "only", "Read-only", l.dim) }
+        } else { words(mut v, "name", text, 12.5, ui.FACE_SEMIBOLD, l.dim) }
+    }
+}
+
+pub fn stage_color(l: Look, s: Stage) -> ui.Color { match s { .Production => l.bad, .Staging => l.warn, .Dev => l.good, .None => l.dim } }
+
+/// A word with a dot in its colour.
+pub fn stage_mark(mut v: ui.View<Msg>, l: Look, s: Stage) { if !(s is .None) { mark(mut v, l, "stage", s.word(), stage_color(l, s)) } }
+
+pub fn mark(mut v: ui.View<Msg>, l: Look, key: str, text: str, color: ui.Color) {
+    let _ = l
+    v.row(key, ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+        v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { bg: .Some(color), radius: 3.0 }) })
+        words(mut v, "word", text, 11.5, ui.FACE_MEDIUM, color)
+    }
+}
+
+priv fn draw_work(mut v: ui.View<Msg>, a: App) {
+    let l: view Look = a.look
+    let f = a.frame()
+    let s: view Session = a.sessions[a.here]
+    v.stack("face", ui.Box { h: .Fill }) { mut v =>
+        draw_strip(mut v, a, "")
+        if f.side > 0.0 { draw_side(mut v, a, f.side) }
+        v.col("tabs-at", ui.Box { h: .Fill, pad: ui.Insets { left: f.x, top: TOP, right: EDGE, bottom: 0.0 } }) { mut v => draw_tabs(mut v, a, f.w) }
+        // The panel the work is on. It is drawn under `main` so that its corners stay round.
+        v.col("panel-at", ui.Box { h: .Fill, pad: ui.Insets { left: f.x, top: f.y, right: EDGE, bottom: EDGE } }) { mut v =>
+            v.rect("panel", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(l.card), radius: 10.0, squircle: true, shadow_blur: if l.dark { 0.0 } else { 10.0 }, shadow_dy: 1.0, shadow_alpha: if l.dark { 0.0 } else { 0.08 } }) })
+        }
+        v.col("main", ui.Box { h: .Fill, pad: ui.Insets { left: f.x, top: f.y, right: EDGE, bottom: EDGE } }) { mut v =>
+            if s.link is .Down { draw_down(mut v, a, s) }
+            else if !a.has_tab() { draw_nothing(mut v, a, s) }
+            else {
+                let t: view Tab = s.tabs[s.tab]
+                if t.kind is .Table { draw_table(mut v, a, t, f) } else { draw_query(mut v, a, t, f) }
+            }
+        }
+        if a.has_tab() && s.tabs[s.tab].kind is .Query && !(s.link is .Down) { draw_hints(mut v, a, s.tabs[s.tab], f.x, f.y) }
+    }
+}
+
+priv fn draw_tabs(mut v: ui.View<Msg>, a: App, w: f32) {
+    let l: view Look = a.look
+    let s: view Session = a.sessions[a.here]
+    let n = s.tabs.len()
+    let each = if n == 0 { 0.0 } else { std.num.clamp<f32>((w - 70.0) / n.to_f32() - 2.0, 44.0, 190.0) }
+    v.row("tabs", ui.Box { h: .Fixed { pt: TABS }, align: .Center, gap: 2.0, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        if !a.side { knob(mut v, l, "side", "Show the sidebar", "sidebar.left", 26.0, false, .Do(.SideBar)) }
+        for i in 0..n {
+            let t: view Tab = s.tabs[i]
+            let on = i == s.tab
+            v.stack_ix(t.id, ui.Box { w: .Fixed { pt: each }, h: .Fixed { pt: 27.0 } }) { mut v =>
+                let id = v.scope_id().child("item")
+                let st = ui.Style { font: face(0.0, 0), radius: 7.0, bg: .Some(if on { l.pick } else { ui.Color.clear() }), hover_bg: .Some(if on { l.pick } else { l.hush }), pad: ui.Insets.zero(), focus_for: id, animate: true }
+                v.button_box("item", t.title, .Fill, .Fill, v.style(st), .Pick(i))
+                v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                let over = v.hover_within(v.scope_id())
+                v.row("over", ui.Box { h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets { left: 9.0, top: 0.0, right: 4.0, bottom: 0.0 } }) { mut v =>
+                    let dirty = t.draft.count() > 0 || t.kept > 0 && t.kept_text != t.script.text
+                    v.row("words", ui.Box { h: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                        v.decorative()
+                        glyph(mut v, "kind", if t.kind is .Table { "tablecells" } else { "chevron.left.forwardslash.chevron.right" }, 10.0, if on { l.accent } else { l.faint })
+                        let room = each - 60.0
+                        if room > 12.0 { words(mut v, "title", fit(mut v, t.title, face(12.0, ui.FACE_MEDIUM), room), 12.0, ui.FACE_MEDIUM, if on { l.ink } else { l.dim }) }
+                    }
+                    if over || on && !dirty { knob(mut v, l, "close", "Close ${t.title}", "xmark", 19.0, false, .Close(i)) }
+                    else if dirty { v.row("dirty", ui.Box { w: .Fixed { pt: 19.0 }, h: .Fixed { pt: 19.0 }, align: .Center, justify: .Center }) { mut v => v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { bg: .Some(l.warn), radius: 3.0 }) }) } }
+                }
+            }
+        }
+        knob(mut v, l, "new", "New query", "plus", 26.0, false, .Do(.NewQuery))
+    }
+}
+
+/// The connection broke, or never opened.
+priv fn draw_down(mut v: ui.View<Msg>, a: App, s: Session) {
+    let l: view Look = a.look
+    v.col("down", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 10.0, pad: ui.Insets.all(40.0) }) { mut v =>
+        let f = s.fault ?? Fault.of("Disconnected")
+        glyph(mut v, "sign", "bolt.horizontal.circle", 26.0, l.faint)
+        v.text_box("text", f.text, .Hug, .Hug, v.style(ui.Style { font: centred(15.0, ui.FACE_SEMIBOLD), color: .Some(l.ink) }))
+        if f.hint.len() > 0 { v.col("hint-at", ui.Box { w: .Fixed { pt: 460.0 } }) { mut v => v.text_box("hint", f.hint, .Fill, .Hug, v.style(ui.Style { font: centred(12.5, ui.FACE_REGULAR), color: .Some(l.dim) })) } }
+        v.row("do", ui.Box { w: .Hug, gap: 8.0, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+            press(mut v, l, "again", "Try again", .Main, .Retry)
+            if s.profile.id > 0 { press(mut v, l, "edit", "Edit connection", .Soft, .Edit(s.profile.id)) }
+            press(mut v, l, "close", "Close", .Soft, .Leave(a.here))
+        }
+    }
+}
+
+priv fn draw_nothing(mut v: ui.View<Msg>, a: App, s: Session) {
+    let l: view Look = a.look
+    v.col("nothing", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 9.0 }) { mut v =>
+        if s.link is .Opening { words(mut v, "wait", "Connecting…", 13.0, ui.FACE_REGULAR, l.dim) } else {
+            for x in [("Go to table", "⌘P"), ("New query", "⌘T"), ("Everything else", "⌘K")] {
+                v.row(x.0, ui.Box { w: .Fixed { pt: 200.0 } }) { mut v =>
+                    words_fill(mut v, "what", x.0, 12.5, ui.FACE_REGULAR, l.dim)
+                    words(mut v, "keys", x.1, 12.5, ui.FACE_REGULAR, l.faint)
+                }
+            }
+        }
+    }
+}
+
+/// A line that says what just happened, and goes away by itself.
+priv fn draw_toast(mut v: ui.View<Msg>, a: App) {
+    if a.toast.len() == 0 { return }
+    let l: view Look = a.look
+    v.col("toast", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 40.0, top: 0.0, right: 40.0, bottom: 46.0 }, style: v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 6.0 }) }) { mut v =>
+        let bg = if l.dark { ui.Color.over_srgb(l.card, l.ink, 0.14) } else { l.ink }
+        let ink = if l.dark { l.ink } else { l.card }
+        v.row("body", ui.Box { w: .Hug, max_w: 620.0, align: .Center, gap: 9.0, style: v.style(ui.Style { bg: .Some(bg), radius: 9.0, squircle: true, pad: ui.Insets.xy(13.0, 8.0), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.25, overlay: true }) }) { mut v =>
+            if a.toast_bad { glyph(mut v, "sign", "exclamationmark.circle.fill", 12.0, if l.dark { l.bad } else { ui.Color.from_rgb(0xF2A29C, 1.0) }) }
+            v.text_box("text", a.toast, .Hug, .Hug, v.style(ui.Style { font: face(12.5, ui.FACE_MEDIUM), color: .Some(ink) }))
+            if a.toast_path.len() > 0 {
+                let id = v.scope_id().child("show")
+                v.button_box("show", "Show in Finder", .Hug, .Hug, v.style(ui.Style { font: face(12.5, ui.FACE_MEDIUM), color: .Some(ui.Color.with_alpha(ink, 0.7)), hover_color: .Some(ink), bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(2.0, 0.0), focus_for: id }), .Toasted)
+            }
+        }
+    }
+}

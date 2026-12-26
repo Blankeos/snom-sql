@@ -1,0 +1,293 @@
+/// Opens the window and keeps it fed: events in, answers from the lanes in, one picture out, then sleep.
+namespace snom
+
+priv const SECOND: u64 = 1_000_000_000
+
+/// How the app was started.
+pub struct Start {
+    /// Where settings are kept instead of the usual folder, for trying things out.
+    home: str = ""
+    /// Draw off screen and save pictures here.
+    watch: str = ""
+    script: Vec<Cue> = []
+    open: Vec<str> = []
+    w: f32 = 1180.0
+    h: f32 = 760.0
+}
+
+/// One step of a script: `key cmd+k`, `type text`, `click 40,200`, `wait 300`, `shot name`, `idle`.
+pub struct Cue { what: str, with: str }
+
+pub fn steps_of(text: str) -> Vec<Cue> {
+    let out: Vec<Cue> = []
+    for line in text.split("\n") {
+        let t = line.trim().clone()
+        if t.len() == 0 || t.starts_with("#") { continue }
+        if cut_at(t, " ") is .Some((a, b)) { out.push(Cue { what: a, with: b.replace("\\n", "\n") }) } else { out.push(Cue { what: t, with: "" }) }
+    }
+    out
+}
+
+priv fn key_of(word: str) -> (ui.KeyIn, ui.Mods) {
+    let m = ui.Mods {}
+    let last = ""
+    for part in word.split("+") { match "${part}" { "cmd" => m.cmd = true, "shift" => m.shift = true, "ctrl" => m.ctrl = true, "opt" => m.opt = true, _ => last = "${part}" } }
+    let k: ui.KeyIn = match last {
+        "enter" => .Enter, "tab" => .Tab, "esc" => .Escape, "back" => .Backspace, "del" => .Delete, "space" => .Space, "up" => .Up, "down" => .Down, "left" => .Left, "right" => .Right
+        "home" => .Home, "end" => .End, "pgup" => .PageUp, "pgdn" => .PageDown
+        _ => { let (c, _) = char_at(last, 0); .Char { ch: c } }
+    }
+    (k, m)
+}
+
+priv fn point_of(text: str) -> (f32, f32) {
+    let .Some((a, b)) = cut_at(text, ",") else { return (0.0, 0.0) }
+    ((std.num.parse_f64(a.trim()) ?? 0.0).to_f32(), (std.num.parse_f64(b.trim()) ?? 0.0).to_f32())
+}
+
+/// Things that have to reach the disk soon.
+priv struct Dirty { settings: bool = false, profiles: bool = false, kept: bool = false, past: bool = false, desks: bool = false, since: u64 = 0 }
+
+priv fn Dirty.any(d: Dirty) -> bool { d.settings || d.profiles || d.kept || d.past || d.desks }
+
+priv fn save_all(a: App, mut d: Dirty) needs { std.sys.Fs } {
+    if d.settings { a.store.save_settings() }
+    if d.profiles { a.store.save_profiles() }
+    if d.kept { a.store.save_kept() }
+    if d.past { a.store.save_past() }
+    if d.desks { a.store.save_desks() }
+    d = Dirty {}
+}
+
+/// Passwords for a scripted run live here and nowhere else, so trying things out never touches the Keychain.
+priv struct Vault { real: bool, items: Map<str, str> = Map.new(), board: str = "" }
+
+priv fn Vault.get(v: Vault, name: str) -> str needs { Shell } { if v.real { read_secret(name) } else if v.items.get_view(name) is .Some(s) { s.to_owned() } else { "" } }
+priv fn Vault.put(mut v: Vault, name: str, text: str) needs { Shell } { if v.real { let _ = Shell.secret_set(name, text) } else { v.items.insert(name.clone(), text.clone()) } }
+
+priv const READ_MOST: u64 = 256 * 1024 * 1024
+
+priv fn read_whole(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+}
+
+/// Opens a file that was dropped or chosen: a database, or text to run or import.
+priv fn take_file(mut a: App, path: str) needs { std.sys.Fs } {
+    let low = std.text.ascii_lower_str(path).clone()
+    let words_in = low.ends_with(".sql") || low.ends_with(".js") || low.ends_with(".csv") || low.ends_with(".tsv") || low.ends_with(".json") || low.ends_with(".jsonl") || low.ends_with(".ndjson")
+    if !words_in || a.sheet is .Form { .. } { a.hear_msg(.GotFile(path.clone())); return }
+    if read_whole(path) is .Some(t) { a.got_text(std.path.file_name(path) ?? path.clone(), t) } else { a.tell("${path} could not be read as text", true) }
+}
+
+/// Does what the app asked for. False when it asked to quit.
+priv fn serve(mut a: App, mut sh: ui.Window, mut d: Dirty, mut vault: Vault, lanes: Vec<std.sync.Channel<Job>>, watching: bool) -> bool needs { ui.WindowHost, Shell, Embedded, std.sys.Fs } {
+    let go_on = true
+    while !a.needs.is_empty() {
+        let needs_now = std.mem.take(mut a.needs)
+        // Jobs are not plain values, so they are handed over in the order they were made.
+        let jobs: Vec<Job> = std.mem.take(mut a.jobs)
+        let lane_of: Vec<u64> = []
+        for n in needs_now { if n is .Job { lane, .. } { lane_of.push(lane) } }
+        let k: u64 = 0
+        for j in move jobs { let _ = lanes[lane_of[k]].send(j); k += 1 }
+        for n in needs_now {
+            match n {
+                .Job { .. } => {}
+                .Stop { lane } => Embedded.raise(lane, 1)
+                .Copy { text } => if watching { vault.board = text.clone() } else { let _ = sh.clipboard_write(text) }
+                .Paste => { let text = if watching { vault.board.clone() } else { sh.clipboard_read() ?? "" }; a.hear_msg(.Pasted(text)) }
+                .SaveSettings => d.settings = true
+                .SaveProfiles => d.profiles = true
+                .SaveKept => d.kept = true
+                .SavePast => d.past = true
+                .SaveDesks => d.desks = true
+                .Secret { name, text } => vault.put(name, text)
+                .Connect { id } => { let secret = vault.get(secret_name(id)); if a.profile(id) is .Some(p) { a.connect(p, secret) } }
+                .Test => {
+                    let f: Form = match a.sheet { .Form { form } => form.clone(), _ => continue }
+                    let password = if f.keep { vault.get(secret_name(f.profile.id)) } else { f.password.clone() }
+                    let asks = ""
+                    if f.profile.tunnel.on {
+                        asks = if f.keep_ssh { ssh_name(f.profile.id) } else { "ssh-test" }
+                        if !f.keep_ssh { vault.put("ssh-test", f.ssh_password) }
+                    }
+                    a.test_with(password, asks)
+                }
+                .Title { text } => if !watching { Shell.window_title(if text == "snom-sql" { text.clone() } else { "${text} · snom-sql" }) }
+                .Shade => { a.dress(); let _ = sh.set_theme(if a.look.dark { .Dark } else { .Light }) }
+                .DatabaseFile | .PickFile => { let p = choose_file(); if p.len() > 0 { a.hear_msg(.GotFile(p)) } }
+                .ImportFile => { let p = choose_file(); if p.len() > 0 { take_file(mut a, p) } }
+                .ExportFile { name } => { let p = if watching { std.path.join(a.store.folder, name) } else { choose_place(name) }; if p.len() > 0 { a.hear_msg(.SaveTo(p)) } }
+                .OpenUrl { url } => Shell.open_url(url)
+                .Reveal { path } => Shell.reveal(path)
+                .Quit => go_on = false
+            }
+        }
+        a.settle()
+    }
+    go_on
+}
+
+/// What the menu's numbers mean.
+priv fn menu_msg(n: u64) -> Msg {
+    match n {
+        1 => .Do(.Settings), 2 => .Do(.NewQuery), 3 => .Do(.NewConnection), 4 => .Do(.Import), 5 => .Do(.Export), 6 => .Do(.CloseTab), 7 => .Do(.Disconnect)
+        10 => .Pal(.Some(.Commands)), 11 => .Pal(.Some(.Tables)), 12 => .Do(.History), 13 => .Do(.SideBar), 14 => .Do(.Details), 15 => .Do(.Reload), 16 => .Do(.Shade), 20 => .Do(.Keys)
+        _ => .None
+    }
+}
+
+/// Whether an answer is on its way, so the loop looks more often.
+priv fn App.awaits(a: App) -> bool {
+    if a.sheet is .Form { form } { if form.testing { return true } }
+    for s in a.sessions { if s.link is .Opening || !s.listed && s.link is .Up { return true }; for t in s.tabs { if t.running || t.adding { return true } } }
+    a.toast_until > a.now + 60 * SECOND
+}
+
+pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.sync.Channel<Note>) -> u8 needs { ui.WindowHost, ui.MacUnsafeHost, Shell, Embedded, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let watching = start.watch.len() > 0
+    let folder = if start.home.len() > 0 { start.home.clone() } else { app_folder() }
+    let store = Store.open(folder)
+    let dark = !watching && Shell.system_dark() != 0
+    let is_dark = match store.settings.shade { .System => dark, .Light => false, .Dark => true }
+    let theme: ui.tokens.Theme = if is_dark { .Dark } else { .Light }
+    let sh = if watching { ui.Window.open(start.w, start.h, "snom-sql", theme, ui.SurfaceMode.Headless {}) } else { ui.Window.open(start.w, start.h, "snom-sql", theme, ui.SurfaceMode.Standard { min_w_pt: 760.0, min_h_pt: 480.0 }) }
+    if !sh.is_open() { return 2 }
+    defer sh.close()
+    if !watching {
+        Shell.window_setup()
+        Shell.menu_setup()
+        Shell.drop_setup()
+    }
+    let letter = sh.measure_text("mmmmmmmmmmmmmmmmmmmm", 100.0, ui.FACE_MONO, "") / 2000.0
+    let a = App.new(move store, dark, if letter > 0.3 { letter } else { 0.6 })
+    let vault = Vault { real: !watching }
+    let d = Dirty {}
+    let began = std.sys.Clock.now()
+    a.today = (std.time.wall_ns() / 1_000_000_000).to_u64()
+    for path in start.open {
+        if read_url(path) is .Some(p) && !p.profile.engine.traits().file {
+            let q = p.profile.clone()
+            if watching { q.id = a.store.new_id(); a.store.profiles.push(q.clone()); vault.put(secret_name(q.id), p.password) }
+            a.connect(q, p.password)
+        } else { take_file(mut a, path) }
+    }
+    let scene = ui.Scene.open<Msg>(8192, start.w, start.h)
+    let none = ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }
+    let events: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(64, none)
+    let text = ui.OutlineText {}
+    let cue: u64 = 0
+    let pause: u64 = 0
+    let shot = ""
+    let first = true
+    let drawn: u64 = 0
+    let looked: u64 = 0
+    let last_clock: u64 = 0
+    loop {
+        let wait: u64 = if first || watching && cue < start.script.len() { 0 } else if scene.wants_frame() { 4 } else if a.awaits() { 12 } else { 250 }
+        let n = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 64)
+            sh.poll_window(wait, mut into, mut scene, text)
+        }
+        let now = std.sys.Clock.now() - began + SECOND
+        a.now = now
+        a.today = (std.time.wall_ns() / 1_000_000_000).to_u64()
+        let touched = n > 0 || first
+        let open = true
+        for i in 0..n { let e = events.get(i); if !sh.route_event(e, mut scene, mut a) { open = false } }
+        if !open || scene.quit || Shell.quitting() != 0 { break }
+
+        // A script plays the part of the person.
+        if watching && !(a.awaits() && now < pause + 20 * SECOND) && now >= pause {
+            if cue >= start.script.len() { if shot.len() == 0 { break } }
+            else {
+                let s: view Cue = start.script[cue]
+                cue += 1
+                touched = true
+                match s.what {
+                    "key" => { let (k, m) = key_of(s.with); scene.input(mut a, .Key { key: k, mods: m }) }
+                    "type" => scene.input(mut a, .Commit { text: s.with.clone() })
+                    "click" => { let (x, y) = point_of(s.with); scene.input(mut a, .Move { x, y }); scene.input(mut a, .Down { x, y }); scene.input(mut a, .Up { x, y }) }
+                    "move" => { let (x, y) = point_of(s.with); scene.input(mut a, .Move { x, y }) }
+                    "drag" => if cut_at(s.with, " ") is .Some((p, q)) { let (x, y) = point_of(p); let (x2, y2) = point_of(q); scene.input(mut a, .Down { x, y }); scene.input(mut a, .Move { x: x2, y: y2 }); scene.input(mut a, .Up { x: x2, y: y2 }) }
+                    "wheel" => { let (x, y) = point_of(s.with); scene.input(mut a, .Wheel { x: a.w * 0.6, y: a.h * 0.7, dy: y, dx: x, precise: true }) }
+                    "menu" => { a.hear_msg(menu_msg(std.num.parse_u64(s.with) ?? 0)); a.settle() }
+                    "drop" => take_file(mut a, s.with)
+                    "shot" => shot = "${start.watch}/${s.with}.png"
+                    "idle" => {}
+                    "wait" => pause = now + (std.num.parse_u64(s.with) ?? 100) * 1_000_000
+                    "say" => std.sys.Stdio.write_out("${a.report()}\n") ?? ()
+                    _ => std.sys.Stdio.write_out("unknown step ${s.what}\n") ?? ()
+                }
+            }
+        }
+
+        if !watching {
+            let chosen = Shell.menu_take()
+            if chosen > 0 { a.hear_msg(menu_msg(chosen)); a.settle(); touched = true }
+            let path = take_drop()
+            if path.len() > 0 { take_file(mut a, path); touched = true }
+            if now > looked + SECOND {
+                looked = now
+                let sys = Shell.system_dark() != 0
+                if sys != a.dark { a.dark = sys; a.need(.Shade); touched = true }
+            }
+        }
+        if a.focus is .Some(id) { a.focus = .None; scene.input(mut a, .Focus { id }) }
+        if !serve(mut a, mut sh, mut d, mut vault, lanes, watching) { break }
+        while out.len() > 0 {
+            let got: Option<Note> = match move out.try_recv() { .Ok(x) => .Some(x), .Err(_) => .None }
+            if got is .None { break }
+            if move got is .Some(x) { a.hear_note(x); touched = true }
+        }
+        if !serve(mut a, mut sh, mut d, mut vault, lanes, watching) { break }
+        if d.any() { if d.since == 0 { d.since = now } else if now > d.since + SECOND { save_all(a, mut d) } }
+        if a.toast.len() > 0 && now > a.toast_until { a.toast = ""; touched = true }
+
+        let size = scene.vp()
+        if a.w != size.w || a.h != size.h { touched = true }
+        a.w = size.w
+        a.h = size.h
+        a.settle()
+        a.calm = watching || Shell.reduce_motion() != 0
+        scene.prefer(if a.calm { .Reduced } else { .Full })
+        // The clock of a running statement ticks ten times a second.
+        if a.awaits() && now > last_clock + SECOND / 10 { last_clock = now; touched = true }
+        if !watching && !first && Shell.visible() == 0 { continue }
+        if touched || scene.wants_frame() {
+            if touched { scene.invalidate() }
+            let kind = scene.step_host(a, mut sh)
+            let shown: ui.engine.FrameKind = if kind is .Idle && touched { .Paint } else { kind }
+            if !(shown is .Idle) {
+                sh.encode(scene, shown)
+                if watching { let _ = sh.present_offscreen(mut scene, shown, false) } else { let _ = sh.present(mut scene, shown, false) }
+                drawn += 1
+            }
+            if first && start.watch == "-" { std.sys.Stdio.write_out("first picture after ${(std.sys.Clock.now() - began) / 1_000_000} ms\n") ?? () }
+        }
+        // What was asked to have the keyboard may only exist now that it has been drawn.
+        if shot.len() > 0 && !a.awaits() { if scene.wants_frame() { continue }; let _ = sh.screenshot(shot); shot = "" }
+        first = false
+    }
+    for i in 0..a.sessions.len() { a.note_desk(i) }
+    let _ = serve(mut a, mut sh, mut d, mut vault, lanes, watching)
+    save_all(a, mut d)
+    0
+}
+
+/// One line about where things stand, for scripts that check the app.
+pub fn App.report(a: App) -> str {
+    if !a.working() { return "home connections=${a.store.profiles.len()} toast=${a.toast}" }
+    let s: view Session = a.sessions[a.here]
+    let head = "${s.profile.engine.name()} up=${s.link is .Up} things=${s.things.len()} tabs=${s.tabs.len()}"
+    if s.fault is .Some(f) { head.push(" fault=${f.text}") }
+    if a.has_tab() {
+        let t: view Tab = s.tabs[s.tab]
+        head.push(" tab=${t.title} rows=${t.count()} cols=${t.width()} at=${t.grid.row},${t.grid.col} draft=${t.draft.count()}")
+        if t.count() > 0 && t.width() > 0 { head.push(" cell=${one_space(t.value(t.grid.row, t.grid.col) ?? "NULL")}") }
+        if t.total is .Some(n) { head.push(" total=${n}") }
+        if t.fault is .Some(f) { head.push(" error=${f.text}") }
+    }
+    if a.toast.len() > 0 { head.push(" toast=${a.toast}") }
+    head
+}

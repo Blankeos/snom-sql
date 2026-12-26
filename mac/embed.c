@@ -69,3 +69,17 @@ uint64_t snom_embed_error(uint64_t h, uint8_t *out, size_t cap) {
     memcpy(out, e->error, n);
     return n;
 }
+
+// Where `~` is. Threads of Blood may not read the environment themselves.
+uint64_t snom_embed_home(uint8_t *out, size_t cap) {
+    const char *h = getenv("HOME");
+    size_t n = h ? strlen(h) : 0;
+    if (n > cap) return 0;
+    if (n) memcpy(out, h, n);
+    return n;
+}
+
+// One flag for each lane. The window raises it and the lane's thread looks at it, so it has to be atomic.
+static _Atomic uint64_t flags[64];
+uint64_t snom_flag(uint64_t lane) { return lane < 64 ? flags[lane] : 0; }
+void snom_flag_raise(uint64_t lane, uint64_t up) { if (lane < 64) flags[lane] = up; }

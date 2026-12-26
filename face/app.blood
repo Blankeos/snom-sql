@@ -47,7 +47,7 @@ pub fn secret_name(id: u64) -> str { "connection-${id}" }
 pub fn ssh_name(id: u64) -> str { "ssh-${id}" }
 
 /// A pair of lanes nobody uses.
-priv fn App.free_lanes(a: App) -> Option<u64> {
+pub fn App.free_lanes(a: App) -> Option<u64> {
     let n: u64 = 0
     while n < LANES { if !(a.sessions.any { s => s.lanes == n }) { return .Some(n) }; n += 2 }
     .None
@@ -88,7 +88,7 @@ pub fn App.reopen(mut a: App, i: u64) {
 }
 
 /// The lane for queries, told whom to call the first time it is used. Files in memory have only one.
-priv fn App.query_lane(mut a: App, i: u64) -> u64 {
+pub fn App.query_lane(mut a: App, i: u64) -> u64 {
     let lane = a.sessions[i].lanes
     let p = a.sessions[i].profile.clone()
     if p.engine is .DuckDb || p.path == ":memory:" { return lane }
@@ -129,7 +129,7 @@ pub fn App.note_desk(mut a: App, i: u64) {
     a.need(.SaveDesks)
 }
 
-priv fn App.restore(mut a: App, id: u64) {
+pub fn App.restore(mut a: App, id: u64) {
     if id == 0 { return }
     let desk: Option<Desk> = .None
     for d in a.store.desks { if d.conn == id { desk = .Some(d.clone()) } }
@@ -241,7 +241,7 @@ pub fn App.load(mut a: App, count: bool) {
     a.job(a.sessions[s].lanes, move j)
 }
 
-priv fn App.load_more(mut a: App) {
+pub fn App.load_more(mut a: App) {
     let s = a.here
     let i = a.sessions[s].tab
     let t: view Tab = a.sessions[s].tabs[i]
@@ -303,7 +303,7 @@ pub fn danger_words(sql: str, e: Engine, d: Danger) -> str {
     "It changes data or structure."
 }
 
-priv fn App.run_here(mut a: App) {
+pub fn App.run_here(mut a: App) {
     if !a.has_tab() { return }
     let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
     if !(t.kind is .Query) { a.load(true); return }
@@ -319,7 +319,7 @@ priv fn App.run_here(mut a: App) {
     if statement_at(t.script.text, e, t.script.caret) is .Some(s) { a.run_parts([t.script.text[s.at..s.end].clone()], s.at, false) }
 }
 
-priv fn App.run_all(mut a: App) {
+pub fn App.run_all(mut a: App) {
     if !a.has_tab() { return }
     let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
     if !(t.kind is .Query) { return }
@@ -354,14 +354,14 @@ pub fn Tab.target(t: Tab, e: Engine) -> Target {
 }
 
 /// Sets a value in the draft, in rows that exist and in new ones.
-priv fn Tab.write(mut t: Tab, row: u64, col: u64, move v: Value) {
+pub fn Tab.write(mut t: Tab, row: u64, col: u64, move v: Value) {
     let n = t.results[t.at].rows.count()
     if row >= n { if row - n < t.draft.fresh.len() { t.draft.fresh[row - n][col] = v }; return }
     if t.draft.is_gone(row) { return }
     t.draft.set(t.results[t.at].rows, row, col, v)
 }
 
-priv fn App.edit_ok(mut a: App) -> bool {
+pub fn App.edit_ok(mut a: App) -> bool {
     let why = a.locked()
     if why.len() > 0 { a.tell(why, true); return false }
     let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
@@ -373,7 +373,7 @@ priv fn App.edit_ok(mut a: App) -> bool {
 }
 
 /// Sets every selected cell.
-priv fn App.set_area(mut a: App, v: Value) {
+pub fn App.set_area(mut a: App, v: Value) {
     if !a.edit_ok() { return }
     let s = a.here
     let i = a.sessions[s].tab
@@ -381,7 +381,7 @@ priv fn App.set_area(mut a: App, v: Value) {
     for r in r0..r1 + 1 { for c in c0..c1 + 1 { a.sessions[s].tabs[i].write(r, c, v.clone()) } }
 }
 
-priv fn App.add_row(mut a: App) {
+pub fn App.add_row(mut a: App) {
     let why = a.locked()
     if why.len() > 0 { a.tell(why, true); return }
     let s = a.here
@@ -398,7 +398,7 @@ priv fn App.add_row(mut a: App) {
     a.focus = .Some(grid_id(.Table))
 }
 
-priv fn App.drop_rows(mut a: App) {
+pub fn App.drop_rows(mut a: App) {
     if !a.edit_ok() { return }
     let s = a.here
     let i = a.sessions[s].tab
@@ -414,7 +414,7 @@ priv fn App.drop_rows(mut a: App) {
 }
 
 /// Takes back the changes in the selected cells.
-priv fn App.undo_cells(mut a: App) {
+pub fn App.undo_cells(mut a: App) {
     if !a.has_tab() || !(a.sessions[a.here].tabs[a.sessions[a.here].tab].kind is .Table) { return }
     let s = a.here
     let i = a.sessions[s].tab
@@ -427,7 +427,7 @@ priv fn App.undo_cells(mut a: App) {
     if n == m && m > 0 { a.sessions[s].tabs[i].draft.tweaks.truncate(m - 1) }
 }
 
-priv fn App.begin_cell(mut a: App, text: str, fresh: bool) {
+pub fn App.begin_cell(mut a: App, text: str, fresh: bool) {
     let s = a.here
     let i = a.sessions[s].tab
     if a.sessions[s].tabs[i].kind is .Query { if !fresh { a.open_value() }; return }
@@ -443,7 +443,7 @@ priv fn App.begin_cell(mut a: App, text: str, fresh: bool) {
 }
 
 /// Ends typing in a cell. `down` and `right` say where to go next.
-priv fn App.end_cell(mut a: App, keep: bool, down: i64, right: i64) {
+pub fn App.end_cell(mut a: App, keep: bool, down: i64, right: i64) {
     if !a.has_tab() { return }
     let s = a.here
     let i = a.sessions[s].tab
@@ -459,7 +459,7 @@ priv fn App.end_cell(mut a: App, keep: bool, down: i64, right: i64) {
     a.focus = .Some(grid_id(.Table))
 }
 
-priv fn App.open_value(mut a: App) {
+pub fn App.open_value(mut a: App) {
     if !a.has_tab() { return }
     let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
     if t.count() == 0 { return }
@@ -482,12 +482,12 @@ pub fn App.orders(a: App) -> Vec<Order> fails { Fault } {
     t.draft.orders(t.target(a.engine()), t.results[t.at].rows)?
 }
 
-priv fn App.review(mut a: App) {
+pub fn App.review(mut a: App) {
     if !a.has_tab() || a.sessions[a.here].tabs[a.sessions[a.here].tab].draft.is_empty() { return }
     try { let o = a.orders()?; a.sheet = .Review { orders: o } } catch { f => a.tell(f.text, true) }
 }
 
-priv fn App.apply(mut a: App, orders: Vec<Order>) {
+pub fn App.apply(mut a: App, orders: Vec<Order>) {
     let s = a.here
     let i = a.sessions[s].tab
     a.sheet = .None
@@ -498,7 +498,7 @@ priv fn App.apply(mut a: App, orders: Vec<Order>) {
 }
 
 /// Goes where a foreign key points.
-priv fn App.follow(mut a: App) {
+pub fn App.follow(mut a: App) {
     if !a.has_tab() { return }
     let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
     if t.count() == 0 { return }
@@ -509,7 +509,7 @@ priv fn App.follow(mut a: App) {
 }
 
 /// Opens the other end of a foreign key for one row. `back` goes from a table to the rows that point at it.
-priv fn App.go_bond(mut a: App, b: Bond, row: u64, back: bool) {
+pub fn App.go_bond(mut a: App, b: Bond, row: u64, back: bool) {
     let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
     let filters: Vec<Filter> = []
     for k in 0..b.cols.len() {
@@ -574,7 +574,7 @@ pub fn App.ask_hints(mut a: App, eager: bool) {
 }
 
 /// Finds the next place of the search text, and goes round at the end.
-priv fn App.find_next(mut a: App, back: bool) {
+pub fn App.find_next(mut a: App, back: bool) {
     if !a.has_tab() { return }
     let s = a.here
     let i = a.sessions[s].tab

@@ -1,0 +1,138 @@
+/// What can be done from anywhere: the palette's lines, the menus, and what each one does.
+namespace snom
+
+pub fn App.act(mut a: App, x: Act) {
+    let s = a.here
+    match x {
+        .None => {}
+        .NewQuery => a.query_tab("", "")
+        .NewConnection => a.fresh_form(.Postgres)
+        .Home => { a.home = true; a.need(.Title { text: "snom-sql" }) }
+        .Settings => a.sheet = .Settings
+        .Keys => a.sheet = .Keys
+        .History => a.hear_msg(.Pal(.Some(.History)))
+        .Tables => if a.working() { a.hear_msg(.Pal(.Some(.Tables))) }
+        .Export => if a.can_export() { a.sheet = .Export { format: .Csv } } else { a.tell("Only the rows of a table or a reading query can be exported", true) }
+        .Import => { let why = a.locked(); if why.len() > 0 { a.tell(if why == "No table" { "Open the table to import into first" } else { why }, true) } else { a.need(.ImportFile) } }
+        .Reload => if a.working() {
+            if a.sessions[s].link is .Down { a.reopen(s); return }
+            if a.has_tab() && a.sessions[s].tabs[a.sessions[s].tab].kind is .Table {
+                if a.held() { return }
+                a.sessions[s].tabs[a.sessions[s].tab].shape = .None
+                a.load(true)
+            }
+            a.sessions[s].shapes = Map.new()
+            a.sessions[s].asked = Set.new()
+            a.job(a.sessions[s].lanes, .Things)
+        }
+        .SideBar => a.side = !a.side
+        .Details => a.details = !a.details
+        .Vim => a.set_pref(.Vim)
+        .Shade => a.set_pref(.Shade(if a.look.dark { .Light } else { .Dark }))
+        .CloseTab => if a.has_tab() { a.close_tab(a.sessions[s].tab, false) } else if a.working() { a.act(.Home) }
+        .Disconnect => if a.working() { a.ask_leave(s) }
+        .Run => a.run_here()
+        .RunAll => a.run_all()
+        .Save => if a.has_tab() && a.sessions[s].tabs[a.sessions[s].tab].kind is .Query {
+            let i = a.sessions[s].tab
+            let id: u64 = a.sessions[s].tabs[i].kept
+            let text = a.sessions[s].tabs[i].script.text.clone()
+            if text.trim().len() == 0 { return }
+            if holds_secret(text) { a.tell("This looks like it holds a password, so it is not saved to a file", true); return }
+            if id > 0 && (a.store.kept.any { k => k.id == id }) {
+                for k in 0..a.store.kept.len() { if a.store.kept[k].id == id { a.store.kept[k].sql = text.clone() } }
+                a.sessions[s].tabs[i].kept_text = text
+                a.need(.SaveKept)
+                a.tell("Saved", false)
+            } else { a.sheet = .SaveQuery { name: "" }; a.focus = .Some(ui.key("root").child("save").child("frame").child("panel").child("body").child("name")) }
+        }
+        .Format => if a.has_tab() && a.sessions[s].tabs[a.sessions[s].tab].kind is .Query && a.engine().traits().sql {
+            let i = a.sessions[s].tab
+            let text = a.sessions[s].tabs[i].script.text.clone()
+            let nice = tidy_sql(text, a.engine())
+            if nice != text { a.sessions[s].tabs[i].script.replace(0, text.len(), nice, a.now); a.sessions[s].tabs[i].script.go(0, false); a.sessions[s].tabs[i].refresh(a.engine()) }
+        }
+        .Look { id } => { let l = look_of(id); a.set_pref(if l.dark { .Dark(id.clone()) } else { .Light(id.clone()) }); a.set_pref(.Shade(if l.dark { .Dark } else { .Light })) }
+        .Open { ix } => a.hear_msg(.OpenThing(ix))
+        .Structure { ix } => if a.working() && ix < a.sessions[s].things.len() { a.open_thing(a.sessions[s].things[ix].clone(), [], .Structure) }
+        .Past { ix } => if a.working() && ix < a.store.past.len() { let sql = a.store.past[ix].sql.clone(); a.query_tab(sql, "") }
+        .Kept { id } => if a.working() {
+            for i in 0..a.sessions[s].tabs.len() { if a.sessions[s].tabs[i].kept == id { a.pick_tab(i); return } }
+            let found: Option<Kept> = .None
+            for k in a.store.kept { if k.id == id { found = .Some(k.clone()) } }
+            if found is .Some(k) { a.query_tab(k.sql, k.name); let n = a.sessions[s].tab; a.sessions[s].tabs[n].kept = id; a.sessions[s].tabs[n].kept_text = k.sql.clone() }
+        }
+        .Connect { id } => a.need(.Connect { id })
+        .Session { ix } => a.hear_msg(.Session(ix))
+        .Database { name } => a.hear_msg(.Database(name.clone()))
+    }
+}
+
+/// Everything the palette could offer now, best first.
+pub fn App.offers(a: App) -> Vec<Offer> {
+    let .Some(p) = a.pal else { return [] }
+    let all: Vec<Offer> = []
+    let on = a.working()
+    let find = p.text.trim().clone()
+    if p.hunt is .History {
+        let n = a.store.past.len()
+        for k in 0..n {
+            let x: view Past = a.store.past[n - 1 - k]
+            if on && x.conn != a.sessions[a.here].profile.id { continue }
+            if find.len() > 0 && !std.text.ascii_lower_str(x.sql).contains(std.text.ascii_lower_str(find)) { continue }
+            all.push(Offer { name: one_space(x.sql), note: if x.ok { ago(a.today, x.when) } else { "failed" }, act: .Past { ix: n - 1 - k } })
+            if all.len() >= 200 { break }
+        }
+        return all
+    }
+    if on && (p.hunt is .Tables || find.len() > 0) {
+        for i in 0..a.sessions[a.here].things.len() { let t: view Thing = a.sessions[a.here].things[i]; all.push(Offer { name: t.name.clone(), note: if t.schema.len() > 0 { t.schema.clone() } else { t.sort.word() }, act: .Open { ix: i } }) }
+    }
+    if p.hunt is .Commands {
+        if on {
+            let t = a.has_tab()
+            let q = t && a.sessions[a.here].tabs[a.sessions[a.here].tab].kind is .Query
+            all.push(Offer { name: "New query", keys: "⌘T", act: .NewQuery })
+            all.push(Offer { name: "Go to table", keys: "⌘P", act: .Tables })
+            if q {
+                all.push(Offer { name: "Run statement", keys: "⌘↩", act: .Run })
+                all.push(Offer { name: "Run everything", keys: "⇧⌘↩", act: .RunAll })
+                if a.engine().traits().sql { all.push(Offer { name: "Tidy up the SQL", keys: "⇧⌘F", act: .Format }) }
+                all.push(Offer { name: "Save query", keys: "⌘S", act: .Save })
+            }
+            all.push(Offer { name: "History", keys: "⌘Y", act: .History })
+            if a.can_export() { all.push(Offer { name: "Export rows", keys: "⇧⌘E", act: .Export }) }
+            if t && !q { all.push(Offer { name: "Import rows", act: .Import }) }
+            all.push(Offer { name: "Reload", keys: "⌘R", act: .Reload })
+            all.push(Offer { name: "Show or hide row details", keys: "⌘I", act: .Details })
+            all.push(Offer { name: "Show or hide the sidebar", keys: "⌘B", act: .SideBar })
+            for k in a.store.kept { if k.conn == a.sessions[a.here].profile.id || k.conn == 0 { all.push(Offer { name: k.name.clone(), note: "saved query", act: .Kept { id: k.id } }) } }
+            for d in a.sessions[a.here].databases { if d != a.sessions[a.here].profile.database { all.push(Offer { name: d.clone(), note: "database", act: .Database { name: d.clone() } }) } }
+        }
+        for i in 0..a.sessions.len() { if !on || i != a.here { all.push(Offer { name: a.sessions[i].profile.label(), note: "open connection", act: .Session { ix: i } }) } }
+        for c in a.store.profiles { if !(a.sessions.any { x => x.profile.id == c.id }) { all.push(Offer { name: c.label(), note: "connect", act: .Connect { id: c.id } }) } }
+        all.push(Offer { name: "New connection", keys: "⌘N", act: .NewConnection })
+        if on { all.push(Offer { name: "All connections", act: .Home }); all.push(Offer { name: "Disconnect", act: .Disconnect }) }
+        all.push(Offer { name: if a.store.settings.vim { "Turn vim keys off" } else { "Turn vim keys on" }, act: .Vim })
+        all.push(Offer { name: if a.look.dark { "Go light" } else { "Go dark" }, keys: "⇧⌘L", act: .Shade })
+        for l in looks() { all.push(Offer { name: l.name.clone(), note: "theme", act: .Look { id: l.id.clone() } }) }
+        all.push(Offer { name: "Settings", keys: "⌘,", act: .Settings })
+        all.push(Offer { name: "Keyboard shortcuts", keys: "⌘/", act: .Keys })
+    }
+    if find.len() == 0 { return all }
+    let found: Vec<(u64, u64)> = []
+    for i in 0..all.len() { let m = match_score(all[i].name, find); if m > 0 { found.push((m, i)) } }
+    found.sort_by { x, y => if x.0 > y.0 { .Less } else if x.0 < y.0 { .Greater } else if x.1 < y.1 { .Less } else { .Greater } }
+    let out: Vec<Offer> = []
+    for f in found { if out.len() >= 200 { break }; out.push(all[f.1].clone()) }
+    out
+}
+
+/// Text on one line, with every run of space as one.
+pub fn one_space(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let gap = false
+    let b: [u8] = text
+    for c in b { if c == ' ' || c == '\n' || c == '\t' || c == '\r' { gap = out.len() > 0 } else { if gap { out.push_byte(' '); gap = false }; out.push_byte(c) }; if out.len() > 400 { break } }
+    std.text.from_utf8_lossy(out.view_of())
+}

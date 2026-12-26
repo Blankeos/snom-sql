@@ -1,15 +1,54 @@
-/// A database app: `snom-sql` opens the window. `--query URL SQL`, `--look URL` and `--probe URL` work without one.
+/// A database app: `snom-sql` opens the window, and `snom-sql URL` opens it on a database.
+///
+/// `--query URL SQL`, `--look URL` and `--probe URL` work without a window. `--watch DIR --press FILE` plays a script
+/// off screen and saves pictures, keeping passwords in memory and settings in `--home DIR`.
 namespace snom
 
 /// What drivers need from outside, when nothing stops them and nothing is in between.
 pub bundle Plain = { MacTls, Embedded, SqliteLib, DuckLib, Stop.Never, Way.Direct }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    // `ssh` starts this same program to ask for a password, naming the Keychain item that holds it.
+    let ask = std.sys.Env.var("SNOM_ASK") ?? ""
+    if ask.len() > 0 {
+        provide { Shell } { std.sys.Stdio.write_out("${read_secret(ask)}\n") ?? () }
+        return 0
+    }
     let args = std.os.args()
     let first = if args.len() > 0 { args[0].clone() } else { "" }
     if first == "--probe" && args.len() >= 2 { return provide { Plain } { probe(args[1]) } }
-    if first == "--query" && args.len() >= 3 { return provide { Plain } { query(args[1], args[2], if args.len() > 3 { whole(args[3]) ?? 100 } else { 100 }) } }
+    if first == "--query" && args.len() >= 3 { return provide { Plain } { query(args[1], args[2], 100) } }
     if first == "--look" && args.len() >= 2 { return provide { Plain } { look(args[1], if args.len() > 2 { args[2] } else { "" }) } }
-    if first == "--spike" && args.len() >= 2 { return provide { ui.WindowHost } { spike(args[1]) } }
-    0
+    let start = Start {}
+    let i: u64 = 0
+    while i < args.len() {
+        let more = i + 1 < args.len()
+        match args[i] {
+            "--home" => if more { start.home = args[i + 1].clone(); i += 1 }
+            "--watch" => if more { start.watch = args[i + 1].clone(); i += 1 }
+            "--size" => if more { if cut_at(args[i + 1], "x") is .Some((w, h)) { start.w = (std.num.parse_f64(w) ?? 1180.0).to_f32(); start.h = (std.num.parse_f64(h) ?? 760.0).to_f32() }; i += 1 }
+            "--press" => if more { start.script = steps_of(try { std.sys.Fs.read_text(args[i + 1])? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }); i += 1 }
+            _ => if !args[i].starts_with("-") { start.open.push(args[i].clone()) }
+        }
+        i += 1
+    }
+    if start.watch.len() > 0 && start.home.len() == 0 { std.sys.Stdio.eprintln("--watch needs --home, so that it never touches your own settings"); return 1 }
+    let lanes: Vec<std.sync.Channel<Job>> = []
+    for _ in 0..LANES + 1 { lanes.push(std.sync.Channel.unbounded<Job>()) }
+    let out = std.sync.Channel.unbounded<Note>()
+    let code: u8 = 0
+    provide { std.tasks.PoolTasks, Embedded } {
+        // Every connection works on threads of its own. This one only ever draws.
+        scope {
+            let hands: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            for i in 0..LANES + 1 { hands.push(fork { provide { MacTls, Embedded, SqliteLib, DuckLib, Ssh } { lane(i, lanes[i], out) } }) }
+            code = provide { ui.WindowHost, ui.MacUnsafeHost, Shell } { window_loop(start, lanes, out) }
+            for i in 0..LANES + 1 { Embedded.raise(i, 1); lanes[i].close() }
+            for t in move hands { t.join_ok() }
+        }
+    }
+    for c in move lanes { c.release() }
+    out.release()
+    if code != 0 { std.sys.Stdio.eprintln("snom-sql: this Mac could not open a window (${code})") }
+    code
 }
