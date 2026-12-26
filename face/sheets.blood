@@ -288,7 +288,7 @@ pub fn draw_menus(mut v: ui.View<Msg>, a: App) {
         }
         .Op { filter, x, y } => popup(mut v, l, "menu", x, y, 180.0, std.num.max<f32>(a.h - y - 20.0, 120.0), move close) { mut v =>
             let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
-            let all = ops()
+            let all = a.engine().ops()
             for i in 0..all.len() { menu_item(mut v, l, i, all[i].word(), "", filter < t.ask.filters.len() && t.ask.filters[filter].op == all[i], .FilterOp(filter, all[i])) }
         }
         .Thing { ix, x, y } => if a.working() && ix < a.sessions[a.here].things.len() {

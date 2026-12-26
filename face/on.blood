@@ -211,7 +211,7 @@ pub fn App.hear_msg(mut a: App, msg: Msg) {
         .AddFilter => if has && a.sessions[s].tabs[i].width() > 0 {
             let c = std.num.min<u64>(a.sessions[s].tabs[i].grid.col, a.sessions[s].tabs[i].width() - 1)
             let name = a.sessions[s].tabs[i].results[a.sessions[s].tabs[i].at].rows.cols[c].name.clone()
-            a.sessions[s].tabs[i].ask.filters.push(Filter { col: name, op: if a.sessions[s].tabs[i].results[a.sessions[s].tabs[i].at].rows.cols[c].kind == TEXT { .Has } else { .Is } })
+            a.sessions[s].tabs[i].ask.filters.push(Filter { col: name, op: if a.sessions[s].tabs[i].results[a.sessions[s].tabs[i].at].rows.cols[c].kind == TEXT && a.engine().ops().contains(.Has) { .Has } else { .Is } })
             a.focus = .Some(filter_id(a.sessions[s].tabs[i].ask.filters.len() - 1))
         }
         .DropFilter(n) => if has && n < a.sessions[s].tabs[i].ask.filters.len() {
