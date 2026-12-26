@@ -1,0 +1,119 @@
+namespace snom
+
+/// A connection with something private in every place where something private can be.
+priv fn full_app(stage: Stage) -> App {
+    let a = App.new(Store { folder: "/none", settings: Settings { helper: Helper { kind: .Agent, command: "agent" } } }, false, 0.6)
+    let p = Profile { id: 7, name: "SECRET-name", host: "SECRET-host.example.com", user: "SECRET-user", database: "SECRET-database", path: "/SECRET-path", options: "k=SECRET-option", stage }
+    a.store.profiles.push(p.clone())
+    let s = Session { lanes: 0, profile: p, password: "SECRET-password", link: .Up, greeting: "PostgreSQL 17.2 on SECRET-greeting 10.1.2.3", listed: true }
+    let th = Thing { schema: "shop", name: "orders" }
+    s.things.push(th.clone())
+    s.things.push(Thing { schema: "shop", name: "customers" })
+    s.shapes.insert(shape_key(th), Shape { thing: th, fields: [Field { name: "id", type_name: "bigint", key: 1 }, Field { name: "email", type_name: "text", default: "'SECRET-default'", note: "SECRET-note" }], ddl: "SECRET-ddl", note: "SECRET-table-note" })
+    s.shapes.insert(shape_key(s.things[1]), Shape { thing: s.things[1].clone(), fields: [Field { name: "id", type_name: "int", key: 1 }] })
+    a.sessions.push(s)
+    a.home = false
+    a.query_tab("select emial from shop.orders", "")
+    a.sessions[0].tabs[0].fault = .Some(Fault { text: "invalid value: \"SECRET-value\" for Key (email)=(SECRET@example.com)", hint: "SECRET-hint" })
+    let r = Rows.new([Column { name: "email" }])
+    r.put_str(TEXT, "SECRET-cell")
+    a.sessions[0].tabs[0].results.push(Outcome { rows: r, sql: "select 'SECRET-before'" })
+    a.store.past.push(Past { sql: "SECRET-history" })
+    a.jobs = []
+    a.needs = []
+    a
+}
+
+priv fn told(a: App) -> str { if a.asking is .Some(x) { "${x.rules}\n${x.sent}" } else { "" } }
+
+test "nothing private is ever in what an agent is told" {
+    for wish in [AskFor.Write, AskFor.Fix, AskFor.Explain] {
+        let a = full_app(.None)
+        a.ask_open()
+        a.ask_msg(.Text("newest first"))
+        a.ask_msg(.Go(wish))
+        assert a.needs.any { n => n is .Errand }
+        let all = told(a)
+        assert all.contains("shop.orders(id bigint key, email text)") && all.contains("select emial from shop.orders") && all.contains("PostgreSQL 17.2")
+        assert !all.contains("SECRET") && !all.contains("10.1.2.3")
+        a.errand_with("SECRET-key")
+        assert !told(a).contains("SECRET")
+    }
+}
+
+test "production has to be allowed first" {
+    let a = full_app(.Production)
+    a.ask_open()
+    a.ask_msg(.Text("newest first"))
+    a.ask_msg(.Go(.Write))
+    assert told(a).trim() == "" && !(a.needs.any { n => n is .Errand })
+    a.ask_msg(.Allow)
+    a.ask_msg(.Go(.Write))
+    assert a.needs.any { n => n is .Errand }
+    assert a.store.profiles[0].asks is .Yes
+}
+
+test "a statement with a password in it stays here" {
+    let a = full_app(.None)
+    a.sessions[0].tabs[0].script = Script.of("create user x with password 'hunter2'")
+    a.ask_open()
+    a.ask_msg(.Go(.Explain))
+    assert told(a).trim() == "" && !(a.needs.any { n => n is .Errand })
+}
+
+test "an answer waits for a yes, does not run, and can be undone" {
+    let a = full_app(.None)
+    a.sessions[0].tabs[0].results = []
+    a.ask_open()
+    a.ask_msg(.Text("only ids"))
+    a.ask_msg(.Go(.Write))
+    a.errand_with("")
+    let to = Ticket { tab: a.sessions[0].tabs[0].id, turn: a.ask_turn }
+    a.hear_ask(.Said { to, text: "```sql\ndrop table", doing: "Writing" })
+    a.hear_ask(.Answered { to, text: "```sql\ndrop table shop.orders;\n```", name: "x", tools: 0, fault: .None })
+    let was = "select emial from shop.orders"
+    assert a.sessions[0].tabs[0].script.text == was
+    assert a.proposing()
+    a.jobs = []
+    a.enter()
+    assert a.sessions[0].tabs[0].script.text == "drop table shop.orders;"
+    assert a.jobs.is_empty() && a.asking is .None && !a.sessions[0].tabs[0].running
+    let _ = a.sessions[0].tabs[0].script.go_back()
+    assert a.sessions[0].tabs[0].script.text == was
+    // Running it is a step of its own, and it still asks.
+    let _ = a.sessions[0].tabs[0].script.go_forward()
+    a.enter()
+    assert a.sheet is .Confirm { .. } && a.jobs.is_empty()
+}
+
+test "an answer to an older question is dropped" {
+    let a = full_app(.None)
+    a.ask_open()
+    a.ask_msg(.Text("x"))
+    a.ask_msg(.Go(.Write))
+    a.errand_with("")
+    let old = Ticket { tab: a.sessions[0].tabs[0].id, turn: a.ask_turn }
+    a.ask_drop()
+    assert a.needs.any { n => n is .Stop { .. } }
+    a.hear_ask(.Answered { to: old, text: "SELECT 1", name: "", tools: 0, fault: .None })
+    assert a.asking is .None
+}
+
+test "a proposal shows the whole script with every line marked" {
+    let s = Script.of("-- one\nselect a\nfrom t;\n-- two")
+    let (text, marks) = proposal(s, 7, 22, "select b\nfrom t\nlimit 1;", false)
+    assert text == "-- one
+select a
+from t;
+select b
+from t
+limit 1;
+-- two"
+    assert marks[0] is .Same && marks[marks.len() - 1] is .Same && marks.len() == text.split("\n").len()
+}
+
+test "only the version is taken from a greeting" {
+    assert server_word(.Postgres, "PostgreSQL 16.4 (Debian) on 10.0.0.5") == "PostgreSQL 16.4"
+    assert server_word(.MySql, "me@10.0.0.5") == "MySQL"
+    assert server_word(.Mongo, "") == "MongoDB"
+}
