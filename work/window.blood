@@ -200,8 +200,12 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
     let looked: u64 = 0
     let last_clock: u64 = 0
     let near = ui.Id.none()
+    // A long scroll by a script, and how long each picture of it took.
+    let glide: u64 = 0
+    let slide: f32 = 0.0
+    let took: Vec<u64> = []
     loop {
-        let wait: u64 = if shot.len() > 0 { 4 } else if first || again || cue < start.script.len() { 0 } else if scene.wants_frame() { if watching { 4 } else { 50 } } else if a.awaits() { 12 } else { 250 }
+        let wait: u64 = if shot.len() > 0 { 4 } else if first || again || cue < start.script.len() || glide > 0 { 0 } else if scene.wants_frame() { if watching { 4 } else { 50 } } else if a.awaits() { 12 } else { 250 }
         let n = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 64)
             sh.poll_window(wait, mut into, mut scene, text)
@@ -220,7 +224,9 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
         if watching { let _ = sh.route_event(ui.engine.HostEvent { kind: 1, mods: 0, a: 0, b: 0, t_ns: std.sys.Clock.now() }, mut scene, mut a) }
 
         // A script plays the part of the person. In a real window it leaves the app open for one.
-        if (watching || cue < start.script.len()) && shot.len() == 0 && (rush || !(a.awaits() && now < pause + 20 * SECOND)) && now >= pause {
+        let woke = std.sys.Clock.now()
+        if glide > 0 { scene.input(mut a, .Wheel { x: a.w * 0.6, y: a.h * 0.7, dy: slide, dx: 0.0, precise: true }); touched = true }
+        if (watching || cue < start.script.len()) && glide == 0 && shot.len() == 0 && (rush || !(a.awaits() && now < pause + 20 * SECOND)) && now >= pause {
             if cue >= start.script.len() { break }
             else {
                 let s: view Cue = start.script[cue]
@@ -241,6 +247,7 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
                     "move" => { let (x, y) = point_of(s.with); scene.input(mut a, .Move { x, y }) }
                     "drag" => if cut_at(s.with, " ") is .Some((p, q)) { let (x, y) = point_of(p); let (x2, y2) = point_of(q); scene.input(mut a, .Down { x, y }); scene.input(mut a, .Move { x: x2, y: y2 }); scene.input(mut a, .Up { x: x2, y: y2 }) }
                     "wheel" => { let (x, y) = point_of(s.with); scene.input(mut a, .Wheel { x: a.w * 0.6, y: a.h * 0.7, dy: y, dx: x, precise: true }) }
+                    "glide" => { let (n, dy) = point_of(s.with); glide = n.to_u64(); slide = dy; took = [] }
                     "menu" => { a.hear_msg(menu_msg(std.num.parse_u64(s.with) ?? 0)); a.settle() }
                     "drop" => take_file(mut a, s.with)
                     "shot" => shot = "${start.watch}/${s.with}.png"
@@ -297,6 +304,16 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
             if watching { if !(shown is .Idle) { let _ = sh.present_offscreen(mut scene, shown, active) } }
             else if !(shown is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) { let _ = sh.present(mut scene, shown, active) }
             if first && start.watch == "-" { std.sys.Stdio.write_out("first picture after ${(std.sys.Clock.now() - began) / 1_000_000} ms\n") ?? () }
+        }
+        if glide > 0 {
+            took.push(std.sys.Clock.now() - woke)
+            glide -= 1
+            if glide == 0 {
+                took.sort()
+                let all: u64 = 0
+                for t in took { all += t }
+                std.sys.Stdio.write_out("${took.len()} pictures: ${all / took.len() / 1000} µs each, ${took[took.len() / 2] / 1000} in the middle, ${took[took.len() * 99 / 100] / 1000} at the 99th, ${took[took.len() - 1] / 1000} at worst\n") ?? ()
+            }
         }
         // Tab only reaches what can be seen, so a form keeps the field after this one in sight.
         if scene.focused() != near {
