@@ -169,9 +169,9 @@ pub fn draw_form(mut v: ui.View<Msg>, a: App, f: Form) {
                     input(mut v, l, "text", host_hint(p.engine), p.host, |move s| -> Msg { .Fill(.Host, s) })
                     if !(p.engine is .Snowflake | .BigQuery | .Dynamo) { v.field("port", "Port", f.port, ui.FieldSpec { w: .Fixed { pt: 72.0 }, h: .Fixed { pt: 28.0 }, style: v.style(field_style(l, f.port)) }) { move s => .Fill(.Port, s) } }
                 }
-                if !(p.engine is .LibSql) { labelled(mut v, l, "user", user_word(p.engine)) { mut v => input(mut v, l, "text", if t.user.len() > 0 { t.user } else { "Optional" }, p.user, |move s| -> Msg { .Fill(.User, s) }) } }
+                if !(p.engine is .LibSql | .BigQuery) { labelled(mut v, l, "user", user_word(p.engine)) { mut v => input(mut v, l, "text", if t.user.len() > 0 { t.user } else { "Optional" }, p.user, |move s| -> Msg { .Fill(.User, s) }) } }
                 labelled(mut v, l, "password", pass_word(p.engine)) { mut v =>
-                    secret_field(mut v, l, if f.keep { "Unchanged" } else { "Optional" }, f.password, f.show, .Password)
+                    secret_field(mut v, l, if f.keep { "Unchanged" } else if p.engine is .BigQuery | .Snowflake { "A token, or the path of a key file" } else { "Optional" }, f.password, f.show, .Password)
                     knob(mut v, l, "show", if f.show { "Hide passwords" } else { "Show passwords" }, if f.show { "eye.slash" } else { "eye" }, 28.0, false, .FormFlag(.Show))
                 }
                 if !(p.engine is .LibSql) { labelled(mut v, l, "database", base_word(p.engine)) { mut v => input(mut v, l, "text", if t.database.len() > 0 { t.database } else { "Optional" }, p.database, |move s| -> Msg { .Fill(.Database, s) }) } }
@@ -220,7 +220,7 @@ priv fn secret_field(mut v: ui.View<Msg>, l: Look, hint: str, value: str, show: 
 
 priv fn host_word(e: Engine) -> str { match e { .Snowflake => "Account", .BigQuery => "Endpoint", .Dynamo => "Endpoint", _ => "Host" } }
 priv fn host_hint(e: Engine) -> str { match e { .Snowflake => "xy12345.eu-central-1", .BigQuery => "Google's own", .Dynamo => "Amazon's own", .LibSql => "name-org.turso.io", _ => "localhost" } }
-priv fn user_word(e: Engine) -> str { match e { .Dynamo => "Access key", .BigQuery => "Project", _ => "User" } }
-priv fn pass_word(e: Engine) -> str { match e { .Dynamo => "Secret key", .LibSql | .BigQuery => "Token", _ => "Password" } }
-priv fn base_word(e: Engine) -> str { match e { .Dynamo => "Region", .BigQuery => "Dataset", .Trino => "Catalog", .Surreal => "Namespace", .Oracle => "Service", .Cassandra | .Scylla => "Keyspace", _ => "Database" } }
-priv fn option_hint(e: Engine) -> str { match e { .Snowflake => "warehouse=…&role=…", .Mongo => "authSource=admin&replicaSet=…", _ => "key=value&…" } }
+priv fn user_word(e: Engine) -> str { match e { .Dynamo => "Access key", _ => "User" } }
+priv fn pass_word(e: Engine) -> str { match e { .Dynamo => "Secret key", .LibSql => "Token", .BigQuery | .Snowflake => "Token or key", _ => "Password" } }
+priv fn base_word(e: Engine) -> str { match e { .Dynamo => "Region", .BigQuery => "Project", .Trino => "Catalog", .Surreal => "Namespace", .Oracle => "Service", .Cassandra | .Scylla => "Keyspace", _ => "Database" } }
+priv fn option_hint(e: Engine) -> str { match e { .Snowflake => "warehouse=…&role=…", .BigQuery => "dataset=…&location=EU", .Mongo => "authSource=admin&replicaSet=…", _ => "key=value&…" } }
