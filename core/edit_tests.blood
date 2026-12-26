@@ -1,0 +1,61 @@
+namespace snom
+
+priv fn people() -> Rows {
+    let r = Rows.new([Column { name: "id", type_name: "int4", kind: NUMBER }, Column { name: "name", type_name: "text" }])
+    r.put_str(NUMBER, "7"); r.put_str(TEXT, "Ana")
+    r.put_str(NUMBER, "8"); r.put_null()
+    r
+}
+
+priv fn aim(e: Engine, rows: Rows) -> Target { Target { engine: e, schema: "", table: "people", cols: rows.cols.clone(), keys: [0] } }
+
+test "an edit becomes one update by key, with its values apart" {
+    let rows = people()
+    let d = Draft {}
+    d.set(rows, 0, 1, .Text { text: "O'Neil" })
+    let o = d.orders(aim(.Postgres, rows), rows)?
+    assert o.len() == 1 && o[0].single
+    assert o[0].sql == "UPDATE \"people\" SET \"name\" = $$1::text WHERE \"id\" = $$2::int4"
+    assert o[0].args == [.Some("O'Neil"), .Some("7")]
+    assert o[0].preview(.Postgres) == "UPDATE \"people\" SET \"name\" = 'O''Neil'::text WHERE \"id\" = '7'::int4"
+}
+
+test "putting a value back forgets the change" {
+    let rows = people()
+    let d = Draft {}
+    d.set(rows, 0, 1, .Null)
+    assert d.count() == 1
+    d.set(rows, 0, 1, .Text { text: "Ana" })
+    assert d.is_empty()
+    d.set(rows, 1, 1, .Null)
+    assert d.is_empty()
+}
+
+test "a removed row is not also updated" {
+    let rows = people()
+    let d = Draft {}
+    d.set(rows, 0, 1, .Text { text: "x" })
+    d.toggle_gone(0)
+    let o = d.orders(aim(.MySql, rows), rows)?
+    assert o.len() == 1 && o[0].sql == "DELETE FROM `people` WHERE `id` = ?"
+}
+
+test "new rows leave defaults out" {
+    let rows = people()
+    let d = Draft {}
+    d.fresh.push([.Default, .Text { text: "Bo" }])
+    d.fresh.push([.Default, .Default])
+    let o = d.orders(aim(.Sqlite, rows), rows)?
+    assert o[0].sql == "INSERT INTO \"people\" (\"name\") VALUES (?)"
+    assert o[1].sql == "INSERT INTO \"people\" DEFAULT VALUES"
+}
+
+test "without a key nothing can be changed" {
+    let rows = people()
+    let d = Draft {}
+    d.set(rows, 0, 1, .Null)
+    let t = aim(.Postgres, rows)
+    t.keys = []
+    let refused = try { let _ = d.orders(t, rows)?; false } catch { Fault { .. } => true }
+    assert refused
+}
