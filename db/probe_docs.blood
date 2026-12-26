@@ -1,0 +1,164 @@
+/// The same trial for databases without SQL: documents and keys.
+namespace snom
+
+/// The columns of a page, for the changes made in it.
+priv fn target_of(e: Engine, thing: Thing, page: Outcome) -> Target {
+    let cols: Vec<Column> = []
+    for c in page.rows.cols { cols.push(Column { name: c.name.clone(), type_name: c.type_name.clone(), kind: c.kind }) }
+    Target { engine: e, schema: thing.schema.clone(), table: thing.name.clone(), cols, keys: [0] }
+}
+
+priv fn at_col(o: Outcome, name: str) -> u64 { o.rows.column(name) ?? 99 }
+
+priv fn probe_mongo(mut d: Db) needs { Line, std.sys.Stdio } fails { Fault } {
+    let none: Vec<Option<str>> = []
+    try { let _ = d.run("db.snom_probe.drop()", none, 0)? } catch { f => if f.gone { fail f } }
+    let made = d.run("db.snom_probe.insertMany([{name: 'it\\'s \"né\" 雪 $$1', n: NumberLong('9007199254740993'), price: NumberDecimal('12345678.0123456789'), at: ISODate('2026-02-03T04:05:06.789Z'), tags: ['a', {b: 1}]}, {name: 'two', n: 2, ok: true}, {name: 'three', n: 3.5, u: UUID('61f0c404-5cb3-11e7-907b-a6006ad3dba0'), raw: BinData(0, 'Af8=')}])", none, 0)?
+    expect(made.changed == .Some(3), "three documents added")?
+    let _ = d.run("db.snom_probe.createIndex({name: 1}, {unique: true})", none, 0)?
+    let seen: Option<Thing> = .None
+    for x in d.things()? { if x.name == "snom_probe" { seen = .Some(x.clone()) } }
+    let .Some(thing) = seen else { fail Fault.of("the new collection is not in the list") }
+    expect(thing.about == .Some(3), "the list knows how many")?
+    let shape = d.shape(thing)?
+    let kinds: Vec<str> = []
+    for f in shape.fields { kinds.push("${f.name} ${f.type_name}") }
+    say("  ok shape: ${std.text.join(kinds, ", ")}; ${shape.indexes.len()} indexes; ${shape.note}")
+    let page = d.page(Ask { thing: thing.clone(), sorts: [By { col: "name" }], limit: 2 }, shape)?
+    grid(page)
+    expect(page.rows.count() == 2 && page.rows.more, "a page of two, and more to come")?
+    expect(page.rows.cell(0, at_col(page, "n")) == "9007199254740993", "a big whole number survives")?
+    expect(page.rows.cell(0, at_col(page, "price")) == "12345678.0123456789", "a decimal keeps its digits")?
+    expect(page.rows.cell(0, at_col(page, "tags")) == "[\"a\",{\"b\":1}]", "what is nested reads as JSON")?
+    let next = d.page(Ask { thing: thing.clone(), sorts: [By { col: "name" }], limit: 2, offset: 2 }, shape)?
+    expect(next.rows.count() == 1 && !next.rows.more, "the second page ends")?
+    let tries: Vec<(Filter, u64)> = [
+        (Filter { col: "name", op: .Has, text: "\" 雪 $$" }, 1), (Filter { col: "name", op: .Starts, text: "T" }, 2), (Filter { col: "name", op: .HasNot, text: "t" }, 0)
+        (Filter { col: "n", op: .More, text: "2" }, 2), (Filter { col: "n", op: .In, text: "2, 3.5" }, 2), (Filter { col: "ok", op: .Is, text: "true" }, 1), (Filter { col: "ok", op: .Null }, 2)
+        (Filter { col: "price", op: .Has, text: "0123" }, 1), (Filter { col: "u", op: .Is, text: "61f0c404-5cb3-11e7-907b-a6006ad3dba0" }, 1), (Filter { col: "raw", op: .Is, text: "0x01ff" }, 1)
+        (Filter { col: "at", op: .Less, text: "2026-03-01" }, 1), (Filter { col: "_id", op: .Is, text: page.rows.cell(0, 0) }, 1)
+    ]
+    for one in tries {
+        let ask = Ask { thing: thing.clone(), filters: [Filter { col: one.0.col.clone(), op: one.0.op, text: one.0.text.clone() }] }
+        let n = d.page(ask, shape)?.rows.count()
+        let m = d.count(ask, shape)?
+        expect(n == one.1 && m == n, "${one.0.col} ${one.0.op.word()} ${one.0.text}: ${n}")?
+    }
+    let all = d.page(Ask { thing: thing.clone(), sorts: [By { col: "name" }], where: "{n: {$$exists: true}}" }, shape)?
+    let change = Draft {}
+    change.set(all.rows, 1, at_col(all, "name"), .Text { text: "3" })
+    change.set(all.rows, 1, at_col(all, "n"), .Text { text: "4.5" })
+    change.set(all.rows, 1, at_col(all, "tags"), .Text { text: "[1, {c: 2}]" })
+    change.set(all.rows, 1, at_col(all, "raw"), .Default)
+    change.toggle_gone(2)
+    let line: Vec<Value> = []
+    for c in all.rows.cols { line.push(if c.name == "name" { .Text { text: "new" } } else { .Default }) }
+    change.fresh.push(line)
+    let orders = change.orders(target_of(.Mongo, thing, all), all.rows)?
+    for o in orders { say("    ${o.preview(.Mongo)}") }
+    let _ = d.apply(orders)?
+    let after = d.page(Ask { thing: thing.clone(), sorts: [By { col: "name" }] }, shape)?
+    grid(after)
+    expect(after.rows.count() == 3 && after.rows.cell(0, at_col(after, "name")) == "3" && after.rows.cell(0, at_col(after, "n")) == "4.5" && after.rows.cell(0, at_col(after, "tags")) == "[1,{\"c\":2}]" && after.rows.column("raw") is .None, "one changed, one removed, one new")?
+    let gone = try { let _ = d.apply([Order { sql: "db.snom_probe.updateOne({_id: 5}, {$$set: {a: 1}})", single: true }])?; false } catch { f => { say("    ${f.text}"); true } }
+    expect(gone, "changing a document that is gone is noticed")?
+    let groups = d.run("db.snom_probe.aggregate([{$$group: {_id: null, total: {$$sum: 1}}}])", none, 100)?
+    expect(groups.rows.cell(0, 1) == "3", "aggregate")?
+    let twice = try { let _ = d.run("db.snom_probe.insertOne({name: 'new'})", none, 0)?; "" } catch { f => f.text }
+    say("    ${twice}")
+    expect(twice.len() > 0, "a broken rule is explained")?
+    let from = std.sys.Clock.now()
+    let ended = provide { Stop.After(from + 400_000_000) } { try { let _ = d.run("db.snom_probe.find({$$where: 'sleep(20000) || true'})", none, 10)?; "finished" } catch { f => f.text } }
+    let took = (std.sys.Clock.now() - from) / 1_000_000
+    say("    ${ended} after ${took} ms")
+    expect(ended == "Stopped" && took < 6000, "a slow statement stops")?
+    expect(d.count(Ask { thing: thing.clone() }, shape)? == 3, "and the connection still works")?
+    // Enough for several batches.
+    let many: Vec<str> = []
+    for i in 0..1000u64 { many.push("{i: ${i}, name: 'm${i}'}") }
+    let _ = d.run("db.snom_probe.insertMany([${std.text.join(many, ",")}])", none, 0)?
+    expect(d.run("db.snom_probe.find()", none, 0)?.rows.count() == 1003, "every batch is read")?
+    let some = d.run("db.snom_probe.find()", none, 500)?
+    expect(some.rows.count() == 500 && some.rows.more, "a limit holds")?
+    let _ = d.run("db.snom_probe.drop()", none, 0)?
+    say("  ok cleaned up; databases: ${std.text.join(d.databases()?, ", ")}")
+}
+
+priv fn one_key(name: str) -> Thing { Thing { name: name.clone(), sort: .Key } }
+
+/// Loads a key, changes it, and loads it again.
+priv fn change_key(mut d: Db, name: str, change: Draft) -> Outcome needs { Line, std.sys.Stdio } fails { Fault } {
+    let shape = d.shape(one_key(name))?
+    let page = d.page(Ask { thing: one_key(name) }, shape)?
+    let orders = change.orders(target_of(.Redis, one_key(name), page), page.rows)?
+    for o in orders { say("    ${o.preview(.Redis)}") }
+    let _ = d.apply(orders)?
+    d.page(Ask { thing: one_key(name) }, shape)?
+}
+
+priv fn probe_redis(mut d: Db) needs { Line, std.sys.Stdio } fails { Fault } {
+    let none: Vec<Option<str>> = []
+    let lines: Vec<str> = ["DEL snom:s snom:h snom:l snom:z snom:m snom:x snom:new snom:t2 snom:raw", "SET snom:s \"it's \\\"né\\\" 雪\\n\" EX 500", "HSET snom:h a 1 b 'two words' c 3", "RPUSH snom:l one two three two", "ZADD snom:z 1.5 low 20 high 3 mid", "SADD snom:m red green", "XADD snom:x * a 1 b 2", "SET snom:raw \"\\xff\\x00\""]
+    for line in lines { let _ = d.run(line, none, 0)? }
+    let folder = Thing { name: "" }
+    let grouped = false
+    for t in d.things()? { if t.name == "snom:*" { folder = t.clone() }; if t.name == "snom:h" && t.schema == "snom" { grouped = true } }
+    expect(grouped && folder.name.len() > 0, "keys are grouped")?
+    let shape = d.shape(folder)?
+    let page = d.page(Ask { thing: folder.clone(), sorts: [By { col: "key" }], limit: 3 }, shape)?
+    grid(page)
+    expect(page.rows.count() == 3 && page.rows.more, "a page of keys, and more to come")?
+    expect(d.count(Ask { thing: folder.clone() }, shape)? == 7 && d.count(Ask { thing: folder.clone(), filters: [Filter { col: "type", op: .Is, text: "string" }] }, shape)? == 2, "counting, with a filter")?
+    let s = Draft {}
+    s.tweaks.push(Tweak { row: 0, col: 0, value: .Text { text: "new \"text\"\\ 雪" } })
+    expect(change_key(mut d, "snom:s", s)?.rows.cell(0, 0) == "new \"text\"\\ 雪", "a text is changed")?
+    expect(d.shape(one_key("snom:s"))?.note.contains("expires in"), "and still expires")?
+    let h = Draft {}
+    h.tweaks.push(Tweak { row: 0, col: 1, value: .Text { text: "" } })
+    h.tweaks.push(Tweak { row: 1, col: 0, value: .Text { text: "bee" } })
+    h.toggle_gone(2)
+    h.fresh.push([.Text { text: "d d" }, .Text { text: "4" }])
+    let after = change_key(mut d, "snom:h", h)?
+    grid(after)
+    expect(after.rows.count() == 3, "a hash is changed")?
+    let l = Draft {}
+    l.toggle_gone(1)
+    l.tweaks.push(Tweak { row: 3, col: 1, value: .Text { text: "last" } })
+    l.fresh.push([.Default, .Text { text: "more" }])
+    let list = change_key(mut d, "snom:l", l)?
+    expect(list.rows.count() == 4 && list.rows.cell(1, 1) == "three" && list.rows.cell(2, 1) == "last" && list.rows.cell(3, 1) == "more", "a list loses the right entry")?
+    let z = Draft {}
+    z.tweaks.push(Tweak { row: 0, col: 1, value: .Text { text: "99" } })
+    let scores = change_key(mut d, "snom:z", z)?
+    expect(scores.rows.cell(2, 0) == "low" && scores.rows.cell(2, 1) == "99", "a score is changed")?
+    let m = Draft {}
+    m.toggle_gone(0)
+    expect(change_key(mut d, "snom:m", m)?.rows.count() == 1, "a set loses a member")?
+    grid(change_key(mut d, "snom:x", Draft {})?)
+    let raw_shape = d.shape(one_key("snom:raw"))?
+    expect(d.page(Ask { thing: one_key("snom:raw") }, raw_shape)?.rows.cell(0, 0) == "0xff00", "raw bytes read as hex")?
+    let keys = d.page(Ask { thing: folder.clone(), sorts: [By { col: "key" }] }, shape)?
+    let at_raw: u64 = 0
+    for i in 0..keys.rows.count() { if keys.rows.cell(i, 0) == "snom:raw" { at_raw = i } }
+    let k = Draft {}
+    k.tweaks.push(Tweak { row: at_raw, col: 0, value: .Text { text: "snom:t2" } })
+    k.tweaks.push(Tweak { row: at_raw, col: 2, value: .Text { text: "60" } })
+    k.fresh.push([.Text { text: "snom:new" }, .Default, .Text { text: "30" }, .Text { text: "hi" }])
+    let _ = d.apply(k.orders(target_of(.Redis, folder, keys), keys.rows)?)?
+    expect(d.run("GET snom:new", none, 0)?.rows.cell(0, 0) == "hi" && d.run("TTL snom:t2", none, 0)?.rows.cell(0, 0) == "60", "a key is made, another renamed")?
+    grid(d.run("HGETALL snom:h", none, 2)?)
+    grid(d.run("INFO clients", none, 0)?)
+    let wrong = try { let _ = d.run("HGET snom:s x", none, 0)?; Fault.of("") } catch { f => f }
+    say("    ${wrong.text} [${wrong.code}]")
+    expect(wrong.text.len() > 0 && !wrong.gone, "a mistake is explained and the connection lives")?
+    let slow: Vec<str> = ["BLPOP snom:nothing 20", "EVAL \"while true do end\" 0"]
+    for line in slow {
+        let from = std.sys.Clock.now()
+        let ended = provide { Stop.After(from + 400_000_000) } { try { let _ = d.run(line, none, 10)?; "finished" } catch { f => "${f.text} ${f.hint}" } }
+        let took = (std.sys.Clock.now() - from) / 1_000_000
+        say("    ${line}: ${ended} after ${took} ms")
+        expect(ended.starts_with("Stopped") && took < 6000, "a slow command stops")?
+    }
+    let _ = d.run("DEL snom:s snom:h snom:l snom:z snom:m snom:x snom:new snom:t2", none, 0)?
+    say("  ok cleaned up; databases: ${std.text.join(d.databases()?, ", ")}")
+}

@@ -19,8 +19,7 @@ pub layer Stop.On(flag: view std.sync.Atomic<u64>): Stop {
 }
 
 /// What a driver may use.
-pub bundle Line = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, MacTls, Embedded, SqliteLib, Stop, Way }
-pub bundle Line = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, MacTls, Embedded, SqliteLib, Stop }
+pub bundle Line = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, MacTls, Embedded, SqliteLib, Stop, Way }
 
 /// The Mac's own TLS, over a socket that is already open.
 pub extern service MacTls {

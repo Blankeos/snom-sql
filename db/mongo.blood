@@ -18,6 +18,9 @@ pub fn MongoDb.open(p: Profile, password: str) -> MongoDb needs { Line } fails {
     let secure = p.secure
     let q = p.clone()
     let hosts: Vec<SrvHost> = []
+    if Way.port_for(p.host, p.port) is .Some(_) && (p.option("srv") == "1" || p.host.contains(",")) {
+        fail Fault { text: "A tunnel leads to one server, and this address names several", hint: "Give the host and port of the primary alone.", gone: true }
+    }
     if p.option("srv") == "1" {
         let (found, options) = find_srv(p.host)?
         hosts = found

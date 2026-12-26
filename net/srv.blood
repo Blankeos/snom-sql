@@ -93,7 +93,8 @@ priv fn dns_ask(name: str, sort: u16) -> Vec<u8> needs { Line } fails { Fault } 
 }
 
 priv fn dns_try(server: str, name: str, sort: u16) -> Vec<u8> needs { Line } fails { Fault } {
-    let w = Wire.dial(server, 53, 3000)?
+    // Name servers are asked directly, even when the database is behind a tunnel.
+    let w = provide { Way.Direct } { Wire.dial(server, 53, 3000)? }
     errdefer w.close()
     w.patience_ms = 4000
     let q = dns_question(name, sort, 0x51AB)
