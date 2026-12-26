@@ -1,0 +1,61 @@
+namespace snom
+
+priv fn heard(parts: Vec<str>) -> Listen { let l = Listen {}; for p in parts { l.hear(p) }; l }
+
+test "a streamed answer is read however it is cut" {
+    let l = heard([": waiting\n\nda", "ta: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"SEL\"}}]}\r\n\r\nda", "ta:{\"choices\":[{\"delta\":{\"content\":\"ECT 1\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"])
+    assert l.done && l.text == "SELECT 1" && l.fault is .None
+}
+
+test "an answer in one piece works too" {
+    let l = heard(["{\n \"choices\": [{\"message\": {\"content\": \"x\"}}]\n}"])
+    l.end()
+    assert l.fault is .None && l.text == "x"
+    let one = heard(["{\"choices\":[{\"message\":{\"content\":\"SELECT 1\"},\"finish_reason\":\"stop\"}]}"])
+    one.end()
+    assert one.text == "SELECT 1" && one.fault is .None
+}
+
+test "a stream can fail halfway" {
+    let l = heard(["data: {\"error\":{\"code\":502,\"message\":\"Provider went away\"},\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"error\"}]}\n\n"])
+    assert l.fault is .Some(f) && f.text == "The model stopped: Provider went away"
+}
+
+test "nothing, or not enough, is said to be so" {
+    let l = heard(["data: [DONE]\n"])
+    l.end()
+    assert l.fault is .Some(_)
+    let cut = heard(["data: {\"choices\":[{\"delta\":{\"content\":\"SELECT\"},\"finish_reason\":\"length\"}]}\n"])
+    cut.end()
+    assert cut.fault is .Some(f) && f.text == "The answer got too long for the model"
+}
+
+test "a refused key is not repeated" {
+    let f = api_fault(401, "{\"error\":{\"message\":\"Incorrect API key provided: sk-secret.\"}}", "sk-secret")
+    assert f.text == "The key was refused" && f.hint == "Incorrect API key provided: …."
+    assert api_fault(500, "<html>", "").text == "The API answered with 500"
+}
+
+test "addresses of an API" {
+    assert read_base("https://openrouter.ai/api/v1/") == .Some(Base { safe: true, host: "openrouter.ai", port: 443, path: "/api/v1" })
+    assert read_base("http://localhost:11434/v1/chat/completions") == .Some(Base { safe: false, host: "localhost", port: 11434, path: "/v1" })
+    assert read_base("example.com") == .Some(Base { safe: true, host: "example.com", port: 443, path: "" })
+    for bad in ["", "https://", "https://me:secret@example.com/v1", "https://example.com/v1?key=1", "http://x:y"] { assert read_base(bad) is .None }
+}
+
+test "which hosts are near" {
+    for h in ["localhost", "127.0.0.1", "::1"] { assert is_here(h) }
+    for h in ["127.evil.com", "example.com", "192.168.1.4", "localhost.evil.com"] { assert !is_here(h) }
+    for h in ["192.168.1.4", "10.0.0.2", "172.20.0.1", "box.local"] { assert is_near(h) }
+    for h in ["172.40.0.1", "8.8.8.8", "10.evil.com"] { assert !is_near(h) }
+}
+
+test "a key belongs to one host" {
+    assert helper_key_name("https://openrouter.ai/api/v1") == "ask@openrouter.ai:443"
+    assert helper_key_name("https://evil.example/v1") != helper_key_name("https://openrouter.ai/v1")
+}
+
+test "every known agent and API is usable" {
+    for k in agents() { assert !command_words(k.command).is_empty() && Helper { kind: .Agent, command: k.command.clone() }.label() == k.name }
+    for k in apis() { assert read_base(k.base) is .Some(b) && (b.safe || is_here(b.host)) }
+}

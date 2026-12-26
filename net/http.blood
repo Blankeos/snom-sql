@@ -100,6 +100,9 @@ pub fn Web.host_field(web: Web) -> str {
 /// Whether TLS hides what is said.
 pub fn Web.is_secret(web: Web) -> bool { web.w.secured }
 
+/// How long to wait for the next part of an answer.
+pub fn Web.patience(mut web: Web, ms: u64) { web.w.patience_ms = ms }
+
 /// Gives up on the answer that is still arriving. Closing the connection tells the server.
 pub fn Web.abandon(mut web: Web) { web.spent = true; web.body = .None }
 

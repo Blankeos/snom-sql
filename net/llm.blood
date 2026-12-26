@@ -1,0 +1,95 @@
+/// The chat API that most places with a model copy from OpenAI: one request, and an answer that arrives in pieces.
+namespace snom
+
+pub fn llm_body(model: str, rules: str, text: str) -> str {
+    "{\"model\":${json_text(model)},\"stream\":true,\"messages\":[{\"role\":\"system\",\"content\":${json_text(rules)}},{\"role\":\"user\",\"content\":${json_text(text)}}]}"
+}
+
+/// Reads the answer, whether it comes as events or in one piece.
+pub struct Listen { priv held: std.bytes.Bytes = std.bytes.Bytes.new(), text: str = "", why: str = "", fault: Option<Fault> = .None, done: bool = false, priv events: bool = false }
+
+pub fn Listen.hear(mut l: Listen, bytes: [u8]) {
+    l.held.push_bytes(bytes)
+    if l.held.len() > 4_000_000 { l.fault = .Some(Fault { text: "The answer never ended, so it was stopped" }); return }
+    let all = l.held.view_of().to_vec()
+    // An answer in one piece may be written over many lines, so it waits for its end.
+    if !l.events && std.text.from_utf8_lossy(all.view_of()[0..std.num.min<u64>(all.len(), 32)]).trim().starts_with("{") { return }
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < all.len() && !l.done {
+        if all[i] == '\n' { let line = std.text.from_utf8_lossy(all.view_of()[at..i]).trim().clone(); at = i + 1; l.line(line) }
+        i += 1
+    }
+    if at > 0 { l.held = std.bytes.Bytes.new(); l.held.push_bytes(all.view_of()[at..all.len()]) }
+}
+
+priv fn Listen.line(mut l: Listen, line: str) {
+    // Everything else, like `: still working`, only keeps the connection awake.
+    if !line.starts_with("data:") { return }
+    l.events = true
+    let what = line[5..line.len()].trim().clone()
+    if what == "[DONE]" { l.done = true; return }
+    l.piece(what)
+}
+
+/// The end of the connection. A plain answer has no line end, so it is read now.
+pub fn Listen.end(mut l: Listen) {
+    let rest = std.text.from_utf8_lossy(l.held.view_of()).trim().clone()
+    l.held = std.bytes.Bytes.new()
+    if rest.starts_with("{") { l.piece(rest) } else if rest.len() > 0 && !l.done { l.line(rest) }
+    l.done = true
+    if l.fault is .None && l.text.trim().len() == 0 { l.fault = .Some(Fault { text: if l.why == "length" { "The model ran out of room before it answered" } else { "The model gave no answer" } }) }
+    else if l.fault is .None && l.why == "length" { l.fault = .Some(Fault { text: "The answer got too long for the model" }) }
+}
+
+priv fn Listen.piece(mut l: Listen, text: str) {
+    let v = try { std.json.Value.parse(text)? } catch { _ => return }
+    if v.get_view("error") is .Some(e) { if !e.is_null() { l.fault = .Some(Fault { text: "The model stopped: ${short_name(api_message(v))}" }); return } }
+    let .Some(list) = v.get_view("choices") else { return }
+    let .Some(c) = list.at_view(0) else { return }
+    for part in ["delta", "message"] {
+        let .Some(d) = c.get_view(part) else { continue }
+        l.text.push(json_word(d, "content"))
+        // Some send a list of parts instead of a text.
+        if d.get_view("content") is .Some(x) { if x.is_array() { for i in 0..x.len() { if x.at_view(i) is .Some(p) { l.text.push(json_word(p, "text")) } } } }
+    }
+    let why = json_word(c, "finish_reason")
+    if why.len() > 0 { l.why = why }
+    if l.text.len() > ANSWER_MOST { l.fault = .Some(Fault { text: "The answer never ended, so it was stopped" }) }
+}
+
+/// What a refusal says, wherever it put it.
+pub fn api_message(v: std.json.Value) -> str {
+    if v.get_view("error") is .Some(e) { let m = json_word(e, "message"); if m.len() > 0 { return m }; if e.as_str() is .Some(s) { return s } }
+    json_word(v, "message")
+}
+
+/// What went wrong, from a status and a body. A key that came back in a message is taken out.
+pub fn api_fault(status: u64, body: str, key: str) -> Fault {
+    let v: std.json.Value = try { std.json.Value.parse(body)? } catch { _ => .Null }
+    let said = short_name(api_message(v))
+    if key.len() > 0 { said = said.replace(key, "…") }
+    match status {
+        401 | 403 => Fault { text: "The key was refused", hint: said }
+        402 => Fault { text: "There is no credit left", hint: said }
+        404 => Fault { text: "That model or address is not there", hint: said }
+        429 => Fault { text: "Too many requests right now", hint: said }
+        x if x >= 300 && x < 400 => Fault { text: "That address sends you somewhere else", hint: "Fill in the address it really is at." }
+        _ => Fault { text: "The API answered with ${status}", hint: said }
+    }
+}
+
+/// Opens a connection that is safe for what is going to be said.
+pub fn llm_open(b: Base, key: str) -> Web needs { Line } fails { Fault } {
+    if !b.safe && !is_here(b.host) {
+        if key.len() > 0 { fail Fault { text: "The key is not sent without https", hint: "Anyone in between could read it." } }
+        if !is_near(b.host) { fail Fault { text: "That address needs https" } }
+    }
+    Web.open(b.host, b.port, if b.safe { .Check } else { .Off })?
+}
+
+pub fn llm_fields(key: str) -> Vec<(str, str)> {
+    let f: Vec<(str, str)> = [("Content-Type", "application/json"), ("Accept", "text/event-stream, application/json")]
+    if key.len() > 0 { f.push(("Authorization", "Bearer ${key}")) }
+    f
+}
