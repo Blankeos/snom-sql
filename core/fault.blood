@@ -1,0 +1,41 @@
+/// Why something did not work, in words a person can act on.
+namespace snom
+
+@derive(Eq, Show)
+pub struct Fault {
+    text: str
+    hint: str = ""
+    /// The database's own code, like `42P01`.
+    code: str = ""
+    /// Where in the statement, in bytes from 1. 0 when unknown.
+    at: u64 = 0
+    /// The connection cannot be used any more.
+    gone: bool = false
+}
+
+pub fn Fault.of(text: str) -> Fault { Fault { text: text.clone() } }
+
+/// The connection broke, or never opened.
+pub fn Fault.lost(text: str) -> Fault { Fault { text: text.clone(), gone: true } }
+
+pub fn Fault.stopped() -> Fault { Fault { text: "Stopped", gone: true } }
+
+/// The server sent something this app does not understand.
+pub fn Fault.odd(what: str) -> Fault { Fault { text: "The server sent something unexpected: ${what}", gone: true } }
+
+/// An operating system error, without its jargon.
+pub fn Fault.from_io(e: std.sys.IoError) -> Fault {
+    let text = match e.kind {
+        .TimedOut => "The server did not answer in time"
+        .Denied => "macOS did not allow it"
+        .NotFound => "Not found: ${e.path}"
+        .BrokenPipe => "The server closed the connection"
+        .Other { code } => if code == std.os.ECONNREFUSED { "Nothing is listening at that address" }
+            else if code == std.os.ECONNRESET { "The server closed the connection" }
+            else if code == std.os.ETIMEDOUT { "The server did not answer in time" }
+            else if code == std.os.EHOSTUNREACH || code == std.os.ENETUNREACH { "That address cannot be reached from here" }
+            else { "Network error ${code}" }
+        _ => "Input or output failed"
+    }
+    Fault { text, gone: true }
+}
