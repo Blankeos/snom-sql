@@ -93,11 +93,25 @@ pub fn give(e: Engine, ty: str, kind: u8, text: str, mut args: Vec<Option<str>>)
     if ty.len() == 0 { return slot }
     match speech {
         .Pg | .Duck => "${slot}::${ty}"
+        .MySql => my_slot(slot, ty, mut args)
         .Click | .Trino | .Snow | .Big => "CAST(${slot} AS ${ty})"
         // A column without a declared type compares text with text only.
         .Sqlite | .Hrana => if kind == NUMBER { "CAST(${slot} AS NUMERIC)" } else { slot }
         _ => slot
     }
+}
+
+/// MySQL compares a number with text as floats, which mixes up numbers above 2^53. A cast keeps them whole.
+priv fn my_slot(slot: str, type_name: str, mut args: Vec<Option<str>>) -> str {
+    let ty = std.text.ascii_lower_str(type_name).clone()
+    if ty.starts_with("bit") || ty == "tinyint(1)" {
+        let last = args.len() - 1
+        if args[last] is .Some(t) { if t == "true" { args[last] = .Some("1") } else if t == "false" { args[last] = .Some("0") } }
+        return "CAST(${slot} AS UNSIGNED)"
+    }
+    if ty.contains("int") { return if ty.contains("unsigned") { "CAST(${slot} AS UNSIGNED)" } else { "CAST(${slot} AS SIGNED)" } }
+    if ty.starts_with("decimal") { return "CAST(${slot} AS DECIMAL(65, 30))" }
+    slot.clone()
 }
 
 /// What a cell really holds. SQLite lets a cell differ from its column.

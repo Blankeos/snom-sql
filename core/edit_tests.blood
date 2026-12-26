@@ -37,7 +37,7 @@ test "a removed row is not also updated" {
     d.set(rows, 0, 1, .Text { text: "x" })
     d.toggle_gone(0)
     let o = d.orders(aim(.MySql, rows), rows)?
-    assert o.len() == 1 && o[0].sql == "DELETE FROM `people` WHERE `id` = ?"
+    assert o.len() == 1 && o[0].sql == "DELETE FROM `people` WHERE `id` = CAST(? AS SIGNED)"
 }
 
 test "new rows leave defaults out" {

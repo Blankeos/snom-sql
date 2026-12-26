@@ -127,8 +127,9 @@ priv fn PgDb.head(mut d: PgDb) -> (u8, u64) needs { Line } fails { Fault } {
     let tag = h[0]
     let n = (h[1].to_u64() << 24) | (h[2].to_u64() << 16) | (h[3].to_u64() << 8) | h[4].to_u64()
     if n < 4 || n > 1_100_000_000 { fail Fault.odd("a message of ${n} bytes") }
+    // Nothing is taken before all of it has come, so stopping here leaves the stream in step.
+    d.w.need(n + 1)?
     d.w.skip(5)
-    d.w.need(n - 4)?
     (tag, n - 4)
 }
 

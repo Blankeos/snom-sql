@@ -132,6 +132,8 @@ pub fn push_hex(mut out: std.bytes.Bytes, raw: [u8]) {
 /// Everything one statement gave back.
 pub struct Outcome {
     rows: Rows = Rows {}
+    /// Further results, when one statement gives several.
+    rest: Vec<Rows> = []
     /// Rows changed, for statements that change rows.
     changed: Option<u64> = .None
     /// What the database said it did, like `CREATE TABLE`.

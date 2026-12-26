@@ -1,0 +1,606 @@
+/// MySQL's own protocol. Also MariaDB and TiDB.
+///
+/// Statements without parameters go as text and come back as text. Statements with parameters are prepared,
+/// so a value can never be read as SQL, and their rows come back in binary.
+namespace snom
+
+priv const MY_FOUND_ROWS: u64 = 2
+priv const MY_WITH_DB: u64 = 8
+priv const MY_SSL: u64 = 0x800
+/// Long passwords, long flags, protocol 4.1, transactions, secure logins, several results, named logins.
+priv const MY_ALWAYS: u64 = 1 | 4 | 0x200 | 0x2000 | 0x8000 | 0x20000 | 0x40000 | 0x80000
+
+priv const MY_MORE: u64 = 8
+
+pub struct MyDb {
+    priv w: Wire
+    /// Kept to stop a statement, which takes a second login.
+    priv p: Profile
+    priv password: str
+    priv id: u64 = 0
+    priv seq: u8 = 0
+    /// The row limit the server holds now. 0 is none.
+    priv held: u64 = 0
+    version: str = ""
+    /// Which part of a reply comes next.
+    priv stage: MyStage = .Quiet
+}
+
+@derive(Copy, Eq)
+priv enum MyStage { Quiet, Head, Columns, Rows }
+
+/// A column as the server describes a result.
+@derive(Copy)
+pub struct MyCol { type: u8, flags: u64, binary: bool, decimals: u64 }
+
+pub fn MyDb.open(p: Profile, password: str) -> MyDb needs { Line } fails { Fault } {
+    // Checking a certificate starts with Blood's TLS 1.3. When that does not work out, the Mac decides.
+    if p.secure is .Check {
+        let first = try { Option<MyDb>.Some(MyDb.start(p, password, true)?) } catch { f => if f.gone { .None } else { fail f } }
+        if move first is .Some(d) { return d }
+    }
+    MyDb.start(p, password, false)?
+}
+
+priv fn MyDb.start(p: Profile, password: str, blood: bool) -> MyDb needs { Line } fails { Fault } {
+    let d = MyDb { w: Wire.dial(p.host, p.port, 10000)?, p: p.clone(), password: password.clone() }
+    errdefer d.w.close()
+    d.w.patience_ms = 20000
+    d.login(blood)?
+    d.w.patience_ms = 0
+    let _ = d.ask("SET NAMES utf8mb4", 0)?
+    d
+}
+
+pub fn MyDb.close(move d: MyDb) needs { Line } {
+    d.seq = 0
+    try { d.send([1u8])? } catch { Fault { .. } => () }
+    d.w.close()
+}
+
+/// Sends one message, cut into packets of at most 16 MB.
+priv fn MyDb.send(mut d: MyDb, body: [u8]) needs { Line } fails { Fault } {
+    let at: u64 = 0
+    while true {
+        let n = std.num.min<u64>(body.len() - at, 0xFFFFFF)
+        let out: Vec<u8> = []
+        put_le(mut out, n, 3)
+        out.push(d.seq)
+        d.seq = if d.seq == 255 { 0 } else { d.seq + 1 }
+        put_all(mut out, body[at..at + n])
+        d.w.send(out.view_of())?
+        at += n
+        if n < 0xFFFFFF { return }
+    }
+}
+
+/// Waits until the next packet is here whole, and gives its size without its head.
+priv fn MyDb.packet(mut d: MyDb) -> u64 needs { Line } fails { Fault } {
+    d.w.need(4)?
+    let h = d.w.peek(4)
+    let n = h[0].to_u64() | (h[1].to_u64() << 8) | (h[2].to_u64() << 16)
+    let seq = h[3]
+    // Nothing is taken before all of it has come, so stopping here leaves the stream in step.
+    d.w.need(n + 4)?
+    d.seq = if seq == 255 { 0 } else { seq + 1 }
+    n
+}
+
+/// Reads one message whole.
+priv fn MyDb.next(mut d: MyDb) -> Vec<u8> needs { Line } fails { Fault } {
+    let out: Vec<u8> = []
+    while true {
+        let n = d.packet()?
+        d.w.skip(4)
+        if out.is_empty() { out = d.w.peek(n).to_vec() } else { put_all(mut out, d.w.peek(n)) }
+        d.w.skip(n)
+        if n < 0xFFFFFF { return out }
+    }
+    out
+}
+
+/// What the server says about itself first.
+pub struct MyHello { version: str, id: u64, salt: Vec<u8>, caps: u64, login: str }
+
+pub fn read_my_hello(b: [u8]) -> MyHello fails { Fault } {
+    let at: u64 = 0
+    let v = read_le(b, mut at, 1)?
+    if v == 255 { fail my_fault(b) }
+    if v != 10 { fail Fault.odd("a greeting of version ${v}. Is this a MySQL server?") }
+    let version = std.text.from_utf8_lossy(read_zero(b, mut at))
+    let id = read_le(b, mut at, 4)?
+    let salt = read_some(b, mut at, 8)?.to_vec()
+    at += 1
+    let caps = read_le(b, mut at, 2)?
+    at += 3
+    caps = caps | (read_le(b, mut at, 2)? << 16)
+    let n = read_le(b, mut at, 1)?
+    at += 10
+    let more = std.num.max<u64>(if n > 8 { n - 8 } else { 0 }, 13)
+    let tail = read_some(b, mut at, std.num.min<u64>(more, b.len() - at))?
+    for i in 0..tail.len() { if salt.len() < 20 { salt.push(tail[i]) } }
+    let login = std.text.from_utf8_lossy(read_zero(b, mut at))
+    MyHello { version, id, salt, caps, login }
+}
+
+/// `mysql_native_password`: SHA1(p) xor SHA1(salt + SHA1(SHA1(p))).
+pub fn my_native(password: str, salt: [u8]) -> Vec<u8> {
+    if password.len() == 0 { return [] }
+    let one = std.crypto.sha1(password)
+    let mix: Vec<u8> = salt.to_vec()
+    for x in std.crypto.sha1(one) { mix.push(x) }
+    let two = std.crypto.sha1(mix.view_of())
+    let out: Vec<u8> = []
+    for i in 0..20u64 { out.push(one[i] ^ two[i]) }
+    out
+}
+
+/// `caching_sha2_password`: SHA256(p) xor SHA256(SHA256(SHA256(p)) + salt).
+pub fn my_sha2(password: str, salt: [u8]) -> Vec<u8> {
+    if password.len() == 0 { return [] }
+    let one = std.crypto.sha256(password)
+    let mix: Vec<u8> = []
+    for x in std.crypto.sha256(std.crypto.sha256(one)) { mix.push(x) }
+    put_all(mut mix, salt)
+    let two = std.crypto.sha256(mix.view_of())
+    let out: Vec<u8> = []
+    for i in 0..32u64 { out.push(one[i] ^ two[i]) }
+    out
+}
+
+priv fn MyDb.proof(d: MyDb, login: str, salt: Vec<u8>) -> Vec<u8> needs { Line } fails { Fault } {
+    match login {
+        "caching_sha2_password" => my_sha2(d.password, salt.view_of())
+        "mysql_native_password" => my_native(d.password, salt.view_of())
+        "mysql_clear_password" => {
+            if !d.w.secured { fail Fault { text: "The server wants the password in plain text", hint: "Turn SSL on for this connection first.", gone: true } }
+            let b = bytes_of(d.password)
+            b.push(0)
+            b
+        }
+        // An empty answer makes the server ask again, with a method it has.
+        "" => []
+        _ => fail Fault { text: "The server wants a login method this app does not know", hint: login.clone(), gone: true }
+    }
+}
+
+priv fn MyDb.login(mut d: MyDb, blood: bool) needs { Line } fails { Fault } {
+    let hello = read_my_hello(d.next()?.view_of())?
+    d.version = hello.version.clone()
+    d.id = hello.id
+    let user = if d.p.user.len() > 0 { d.p.user.clone() } else { "root" }
+    let caps = MY_ALWAYS | MY_FOUND_ROWS
+    if d.p.database.len() > 0 { caps = caps | MY_WITH_DB }
+    let head: Vec<u8> = []
+    if !(d.p.secure is .Off) {
+        if hello.caps & MY_SSL != 0 {
+            caps = caps | MY_SSL
+            my_head(mut head, caps)
+            d.send(head.view_of())?
+            if blood { d.w.secure(.Check)? } else { d.w.secure_mac(d.p.secure is .Check)? }
+        } else if !(d.p.secure is .Try) {
+            fail Fault { text: "The server does not offer an encrypted connection", hint: "Turn SSL off for this connection, or ask whoever runs the server.", gone: true }
+        }
+    }
+    let login = hello.login.clone()
+    let salt = hello.salt.clone()
+    // A method this app lacks may still be only the server's default, not this user's.
+    if !(login == "caching_sha2_password" || login == "mysql_native_password") { login = "mysql_native_password" }
+    let proof = d.proof(login, salt)?
+    let out: Vec<u8> = []
+    my_head(mut out, caps)
+    put_all(mut out, user)
+    out.push(0)
+    out.push(proof.len().to_u8())
+    put_all(mut out, proof.view_of())
+    if caps & MY_WITH_DB != 0 { put_all(mut out, d.p.database); out.push(0) }
+    put_all(mut out, login)
+    out.push(0)
+    d.send(out.view_of())?
+    while true {
+        let m = d.next()?
+        if m.is_empty() { fail Fault.odd("an empty message while logging in") }
+        match m[0] {
+            0 => return
+            255 => { let f = my_fault(m.view_of()); f.gone = true; fail f }
+            254 => {
+                let at: u64 = 1
+                login = if m.len() == 1 { "mysql_old_password" } else { std.text.from_utf8_lossy(read_zero(m.view_of(), mut at)) }
+                salt = m.view_of()[at..].to_vec()
+                if salt.len() == 21 { salt.truncate(20) }
+                let again = d.proof(login, salt)?
+                d.send(again.view_of())?
+            }
+            1 => if login == "caching_sha2_password" && m.len() >= 2 && m[1] == 4 { d.whole_password(salt)? }
+            _ => fail Fault.odd("message ${m[0]} while logging in")
+        }
+    }
+}
+
+/// The server does not remember this user yet and needs the password itself: over TLS, or sealed with its key.
+priv fn MyDb.whole_password(mut d: MyDb, salt: Vec<u8>) needs { Line } fails { Fault } {
+    let secret = bytes_of(d.password)
+    secret.push(0)
+    if d.w.secured { return d.send(secret.view_of())? }
+    d.send([2u8])?
+    let m = d.next()?
+    if m.len() < 2 || m[0] != 1 { fail if !m.is_empty() && m[0] == 255 { my_fault(m.view_of()) } else { Fault.odd("no key to seal the password with") } }
+    let key = RsaKey.read(std.text.from_utf8_lossy(m.view_of()[1..]))?
+    for i in 0..secret.len() { secret[i] = secret[i] ^ salt[i % salt.len()] }
+    let seed = try { std.sys.Random.bytes(20)? } catch { _ => fail Fault.lost("The Mac gave no random numbers") }
+    d.send(key.seal(secret.view_of(), seed.view_of())?.view_of())?
+}
+
+priv fn my_head(mut out: Vec<u8>, caps: u64) {
+    put_le(mut out, caps, 4)
+    put_le(mut out, 0x40000000, 4)
+    // utf8mb4_general_ci, which every version knows.
+    out.push(45)
+    for _ in 0..23u64 { out.push(0) }
+}
+
+priv fn my_fault(b: [u8]) -> Fault {
+    if b.len() < 3 { return Fault.odd("an error without words") }
+    let code = b[1].to_u64() | (b[2].to_u64() << 8)
+    let from: u64 = if b.len() >= 9 && b[3] == '#' { 9 } else { 3 }
+    let text = std.text.from_utf8_lossy(b[from..])
+    Fault { text, code: "${code}", gone: code == 1040 || code == 1045 || code == 1053 || code == 1129 || code == 1130 || code == 4031 }
+}
+
+/// MySQL quotes the statement from where it stopped understanding it. This finds that place.
+priv fn my_place(mut f: Fault, sql: str) {
+    let mark = "near '"
+    let from = try { f.text.find(mark)? } catch { NotFound { .. } => return }
+    let end = try { std.text.rfind(f.text, "' at line")? } catch { NotFound { .. } => return }
+    if end <= from + mark.len() { return }
+    let near = "${f.text[from + mark.len()..end]}"
+    let at = try { std.text.rfind(sql, near)? } catch { NotFound { .. } => return }
+    f.at = at + 1
+}
+
+/// A number whose own size is written in front of it. `None` stands for NULL.
+pub fn read_my_len(b: [u8], mut at: u64) -> Option<u64> fails { Fault } {
+    let first = read_le(b, mut at, 1)?
+    match first {
+        251 => .None
+        252 => .Some(read_le(b, mut at, 2)?)
+        253 => .Some(read_le(b, mut at, 3)?)
+        254 => .Some(read_le(b, mut at, 8)?)
+        _ => .Some(first)
+    }
+}
+
+priv fn my_text(b: [u8], mut at: u64) -> str fails { Fault } {
+    let n = read_my_len(b, mut at)? ?? 0
+    std.text.from_utf8_lossy(read_some(b, mut at, n)?)
+}
+
+priv fn put_my_len(mut out: Vec<u8>, n: u64) {
+    if n < 251 { out.push(n.to_u8()) }
+    else if n < 0x10000 { out.push(252); put_le(mut out, n, 2) }
+    else if n < 0x1000000 { out.push(253); put_le(mut out, n, 3) }
+    else { out.push(254); put_le(mut out, n, 8) }
+}
+
+/// Runs one statement. `limit` 0 means every row.
+pub fn MyDb.run(mut d: MyDb, sql: str, args: Vec<Option<str>>, limit: u64) -> Outcome needs { Line } fails { Fault } {
+    // The server itself stops at the limit, unless the statement has its own.
+    let hold = if limit > 0 && first_word(sql) == "select" { limit + 1 } else { 0 }
+    if hold != d.held {
+        let _ = d.ask("SET SESSION sql_select_limit = ${if hold == 0 { "DEFAULT" } else { "${hold}" }}", 0)?
+        d.held = hold
+    }
+    if args.is_empty() { return d.ask(sql, limit)? }
+    d.prepared(sql, args, limit)?
+}
+
+priv fn MyDb.command(mut d: MyDb, code: u8, body: [u8]) needs { Line } fails { Fault } {
+    let out: Vec<u8> = [code]
+    put_all(mut out, body)
+    d.seq = 0
+    d.send(out.view_of())?
+}
+
+priv fn MyDb.ask(mut d: MyDb, sql: str, limit: u64) -> Outcome needs { Line } fails { Fault } {
+    d.command(3, sql)?
+    d.results(sql, false, limit)?
+}
+
+priv fn MyDb.prepared(mut d: MyDb, sql: str, args: Vec<Option<str>>, limit: u64) -> Outcome needs { Line } fails { Fault } {
+    d.command(22, sql)?
+    let m = d.next()?
+    if m.is_empty() || m[0] != 0 { let f = my_fault(m.view_of()); my_place(mut f, sql); fail f }
+    let at: u64 = 1
+    let id = read_le(m.view_of(), mut at, 4)?
+    let cols = read_le(m.view_of(), mut at, 2)?
+    let params = read_le(m.view_of(), mut at, 2)?
+    for n in [params, cols] { if n > 0 { for _ in 0..n + 1 { let _ = d.next()? } } }
+    if params != args.len() {
+        d.forget(id)?
+        fail Fault.of("The statement has ${params} slots and got ${args.len()} values")
+    }
+    let out: Vec<u8> = []
+    put_le(mut out, id, 4)
+    out.push(0)
+    put_le(mut out, 1, 4)
+    let nulls: Vec<u8> = Vec.filled((args.len() + 7) / 8, 0u8)
+    for i in 0..args.len() { if args[i] is .None { nulls[i / 8] = nulls[i / 8] | (1u8 << (i % 8).to_u8()) } }
+    put_all(mut out, nulls.view_of())
+    out.push(1)
+    for _ in 0..args.len() { put_le(mut out, 253, 2) }
+    for a in args { if a is .Some(t) { put_my_len(mut out, t.len()); put_all(mut out, t) } }
+    d.command(23, out.view_of())?
+    let got = try { d.results(sql, true, limit)? } catch { f => { if !f.gone { d.forget(id)? }; fail f } }
+    d.forget(id)?
+    got
+}
+
+/// Closes a prepared statement. The server does not answer this.
+priv fn MyDb.forget(mut d: MyDb, id: u64) needs { Line } fails { Fault } {
+    let out: Vec<u8> = []
+    put_le(mut out, id, 4)
+    d.command(25, out.view_of())?
+}
+
+/// Reads everything a statement gives back.
+priv fn MyDb.results(mut d: MyDb, sql: str, binary: bool, limit: u64) -> Outcome needs { Line } fails { Fault } {
+    d.stage = .Head
+    try { d.read_results(sql, binary, limit)? } catch {
+        f => {
+            if f.text != "Stopped" { fail f }
+            // Ask over a second connection, then read on until this one is quiet.
+            provide { Stop.Never } {
+                d.kill()?
+                d.w.patience_ms = 5000
+                d.drain()?
+            }
+            d.w.patience_ms = 0
+            fail Fault { text: "Stopped" }
+        }
+    }
+}
+
+/// Reads and drops the rest of a reply.
+priv fn MyDb.drain(mut d: MyDb) needs { Line } fails { Fault } {
+    while !(d.stage is .Quiet) {
+        let m = d.next()?
+        let first = if m.is_empty() { 0u8 } else { m[0] }
+        if first == 255 { d.stage = .Quiet; return }
+        match d.stage {
+            .Head => if first == 0 { d.stage = if my_ok(m.view_of())?.more { .Head } else { .Quiet } } else { d.stage = .Columns }
+            .Columns => if my_is_end(m.view_of()) { d.stage = .Rows }
+            _ => if my_is_end(m.view_of()) { d.stage = if my_end_more(m.view_of())? { .Head } else { .Quiet } }
+        }
+    }
+}
+
+priv fn my_is_end(b: [u8]) -> bool { b.len() < 9 && b.len() > 0 && b[0] == 254 }
+
+priv fn my_end_more(b: [u8]) -> bool fails { Fault } {
+    let at: u64 = 3
+    read_le(b, mut at, 2)? & MY_MORE != 0
+}
+
+priv struct MyOk { changed: u64, more: bool, info: str }
+
+priv fn my_ok(b: [u8]) -> MyOk fails { Fault } {
+    let at: u64 = 1
+    let changed = read_my_len(b, mut at)? ?? 0
+    let _ = read_my_len(b, mut at)?
+    let status = read_le(b, mut at, 2)?
+    let _ = read_le(b, mut at, 2)?
+    MyOk { changed, more: status & MY_MORE != 0, info: std.text.from_utf8_lossy(b[at..]) }
+}
+
+priv fn MyDb.read_results(mut d: MyDb, sql: str, binary: bool, limit: u64) -> Outcome needs { Line } fails { Fault } {
+    let got = Outcome { sql: sql.clone() }
+    let killed = false
+    while true {
+        let m = d.next()?
+        let b = m.view_of()
+        if b.len() == 0 { fail Fault.odd("an empty reply") }
+        if b[0] == 255 { d.stage = .Quiet; let f = my_fault(b); my_place(mut f, sql); fail f }
+        if b[0] == 0 {
+            let ok = my_ok(b)?
+            // A procedure's last word says nothing about the rows it gave.
+            if got.rows.cols.is_empty() { got.changed = .Some(ok.changed); got.note = if ok.info.len() > 0 { ok.info } else { "Done" } }
+            if ok.more { d.stage = .Head; continue }
+            d.stage = .Quiet
+            return got
+        }
+        if b[0] == 251 { d.send([])?; continue }
+        let at: u64 = 0
+        let n = read_my_len(b, mut at)? ?? 0
+        d.stage = .Columns
+        let cols: Vec<Column> = []
+        let kinds: Vec<MyCol> = []
+        for _ in 0..n { let c = d.next()?; let (col, kind) = read_my_column(c.view_of())?; cols.push(col); kinds.push(kind) }
+        let _ = d.next()?
+        d.stage = .Rows
+        let rows = Rows.new(move cols)
+        let given: u64 = 0
+        let extra: u64 = 0
+        let more = false
+        while true {
+            let size = d.packet()?
+            if size == 0xFFFFFF {
+                let big = d.next()?
+                if limit > 0 && given >= limit { extra += 1; rows.more = true } else { given += 1; my_row(big.view_of(), binary, kinds, mut rows)? }
+                continue
+            }
+            let p = d.w.peek(size + 4)[4..]
+            if my_is_end(p) { more = my_end_more(p)?; d.w.skip(size + 4); break }
+            if size > 0 && p[0] == 255 {
+                let f = my_fault(p)
+                d.w.skip(size + 4)
+                d.stage = .Quiet
+                if killed { break }
+                fail f
+            }
+            if limit > 0 && given >= limit { extra += 1; rows.more = true } else { given += 1; my_row(p, binary, kinds, mut rows)? }
+            d.w.skip(size + 4)
+            // Reading a million rows only to drop them takes longer than asking the server to stop.
+            if extra == 5000 && !killed { killed = true; d.kill()? }
+        }
+        if got.rows.cols.is_empty() { got.rows = rows } else { got.rest.push(rows) }
+        if !more { d.stage = .Quiet; return got }
+        d.stage = .Head
+    }
+    got
+}
+
+/// Reads the description of one column.
+pub fn read_my_column(b: [u8]) -> (Column, MyCol) fails { Fault } {
+    let at: u64 = 0
+    for _ in 0..4u64 { let _ = my_text(b, mut at)? }
+    let name = my_text(b, mut at)?
+    let origin = my_text(b, mut at)?
+    at += 1
+    let set = read_le(b, mut at, 2)?
+    let len = read_le(b, mut at, 4)?
+    let ty = read_le(b, mut at, 1)?.to_u8()
+    let flags = read_le(b, mut at, 2)?
+    let decimals = read_le(b, mut at, 1)?
+    let raw = set == 63
+    let word = match ty {
+        1 => if len == 1 && flags & 32 == 0 { "tinyint(1)" } else { "tinyint" }
+        2 => "smallint", 3 => "int", 4 => "float", 5 => "double", 6 => "null", 7 => "timestamp", 8 => "bigint", 9 => "mediumint"
+        10 => "date", 11 => "time", 12 => "datetime", 13 => "year", 16 => "bit", 245 => "json", 0 | 246 => "decimal", 247 => "enum", 248 => "set"
+        249 | 250 | 251 | 252 => if raw { "blob" } else { "text" }
+        255 => "geometry"
+        254 => if flags & 256 != 0 { "enum" } else if flags & 2048 != 0 { "set" } else if raw { "binary" } else { "char" }
+        _ => if raw { "varbinary" } else { "varchar" }
+    }
+    // Text that a function made has no character set of its own.
+    if raw && origin.len() == 0 && (ty >= 249 && ty <= 254 || ty == 15) { word = "varchar" }
+    if flags & 32 != 0 && (ty <= 5 || ty == 8 || ty == 9 || ty == 246) && ty != 0 { word = "${word} unsigned" }
+    let kind = if ty == 16 { if len == 1 { BOOL } else { NUMBER } } else if ty == 255 { BYTES } else { kind_of_type(word) }
+    (Column { name, type_name: word, kind }, MyCol { type: ty, flags, binary: kind == BYTES, decimals })
+}
+
+priv fn my_put(mut rows: Rows, ty: u8, kind: u8, cell: [u8]) {
+    if ty == 16 {
+        let v: u64 = 0
+        for x in cell { v = (v << 8) | x.to_u64() }
+        if kind == BOOL { rows.put_str(BOOL, if v == 0 { "false" } else { "true" }) } else { rows.put_str(NUMBER, "${v}") }
+    } else if kind == BYTES { rows.put_bytes(cell) }
+    else if kind == BOOL && cell.len() == 1 && cell[0] <= '1' { rows.put_str(BOOL, if cell[0] == '0' { "false" } else { "true" }) }
+    else { rows.put(if kind == BOOL { NUMBER } else { kind }, cell) }
+}
+
+/// One row, straight from the packet into the grid.
+pub fn my_row(b: [u8], binary: bool, kinds: Vec<MyCol>, mut rows: Rows) fails { Fault } {
+    let at: u64 = 0
+    let n = kinds.len()
+    if !binary {
+        for i in 0..n {
+            if read_my_len(b, mut at)? is .Some(len) { my_put(mut rows, kinds[i].type, rows.cols[i].kind, read_some(b, mut at, len)?) } else { rows.put_null() }
+        }
+        return
+    }
+    at = 1
+    let nulls = read_some(b, mut at, (n + 9) / 8)?
+    for i in 0..n {
+        let bit = i + 2
+        if nulls[bit / 8] & (1u8 << (bit % 8).to_u8()) != 0 { rows.put_null(); continue }
+        let k = kinds[i]
+        let wide: u64 = match k.type { 1 => 1, 2 | 13 => 2, 3 | 9 => 4, 8 => 8, _ => 0 }
+        if wide > 0 {
+            let v = read_le(b, mut at, wide)?
+            let t = if k.flags & 32 != 0 || k.type == 13 { "${v}" } else { "${signed(v, wide)}" }
+            my_put(mut rows, k.type, rows.cols[i].kind, t)
+            continue
+        }
+        match k.type {
+            4 => rows.put_str(NUMBER, "${f32.from_bits(read_le(b, mut at, 4)?.to_u32())}")
+            5 => rows.put_str(NUMBER, "${f64.from_bits(read_le(b, mut at, 8)?)}")
+            6 => rows.put_null()
+            7 | 10 | 12 => rows.put_str(TIME, my_moment(b, mut at, k.type == 10, k.decimals)?)
+            11 => rows.put_str(TIME, my_span(b, mut at, k.decimals)?)
+            _ => { let len = read_my_len(b, mut at)? ?? 0; my_put(mut rows, k.type, rows.cols[i].kind, read_some(b, mut at, len)?) }
+        }
+    }
+}
+
+priv fn my_part(b: [u8], mut at: u64, there: bool, digits: u64) -> str fails { Fault } {
+    let micro = if there { read_le(b, mut at, 4)? } else { 0 }
+    if digits == 0 || digits > 6 { "" } else { ".${padded(micro, 6)[0..digits]}" }
+}
+
+/// A binary date, with a time unless it is only a date. MySQL allows days that do not exist, like zero.
+priv fn my_moment(b: [u8], mut at: u64, day_only: bool, digits: u64) -> str fails { Fault } {
+    let n = read_le(b, mut at, 1)?
+    let year: u64 = 0
+    let v: Vec<u64> = [0, 0, 0, 0, 0]
+    if n >= 4 { year = read_le(b, mut at, 2)?; for i in 0..2u64 { v[i] = read_le(b, mut at, 1)? } }
+    if n >= 7 { for i in 2..5u64 { v[i] = read_le(b, mut at, 1)? } }
+    let part = my_part(b, mut at, n >= 11, digits)?
+    let day = "${padded(year, 4)}-${two(v[0])}-${two(v[1])}"
+    if day_only { day } else { "${day} ${two(v[2])}:${two(v[3])}:${two(v[4])}${part}" }
+}
+
+/// A binary TIME, which can be below zero and longer than a day.
+priv fn my_span(b: [u8], mut at: u64, digits: u64) -> str fails { Fault } {
+    let n = read_le(b, mut at, 1)?
+    let minus = false
+    let v: Vec<u64> = [0, 0, 0, 0]
+    if n >= 8 {
+        minus = read_le(b, mut at, 1)? == 1
+        v[0] = read_le(b, mut at, 4)?
+        for i in 1..4u64 { v[i] = read_le(b, mut at, 1)? }
+    }
+    let part = my_part(b, mut at, n >= 12, digits)?
+    "${if minus { "-" } else { "" }}${two(v[0] * 24 + v[1])}:${two(v[2])}:${two(v[3])}${part}"
+}
+
+priv fn MyDb.kill(d: MyDb) needs { Line } fails { Fault } {
+    let p = d.p.clone()
+    p.database = ""
+    let other = MyDb.start(p, d.password, false)?
+    try { let _ = other.ask("KILL QUERY ${d.id}", 0)? } catch { Fault { .. } => () }
+    other.close()
+}
+
+/// Tables and views. With no database chosen, those of every database.
+pub fn Db.my_things(mut d: Db) -> Vec<Thing> needs { Line } fails { Fault } {
+    let r = d.run("SELECT table_schema, table_name, table_type, table_rows, database() FROM information_schema.tables WHERE CASE WHEN database() IS NULL THEN table_schema NOT IN ('mysql', 'sys', 'information_schema', 'performance_schema', 'INFORMATION_SCHEMA', 'PERFORMANCE_SCHEMA', 'METRICS_SCHEMA') ELSE table_schema = database() END ORDER BY table_schema, table_name", [], 0)?
+    let out: Vec<Thing> = []
+    for i in 0..r.rows.count() {
+        let sort: Sort = if r.rows.cell(i, 2).contains("VIEW") { .View } else { .Table }
+        out.push(Thing { schema: if r.rows.is_null(i, 4) { r.rows.cell(i, 0) } else { "" }, name: r.rows.cell(i, 1), sort, about: whole(r.rows.cell(i, 3)) })
+    }
+    out
+}
+
+pub fn Db.my_shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault } {
+    let s = Shape { thing: t.clone() }
+    let e = d.engine
+    let home = if t.schema.len() > 0 { e.literal(t.schema) } else { "database()" }
+    let r = d.run("SELECT column_name, column_type, is_nullable, column_default, extra, column_comment FROM information_schema.columns WHERE table_schema = ${home} AND table_name = ${e.literal(t.name)} ORDER BY ordinal_position", [], 0)?
+    for i in 0..r.rows.count() {
+        let ty = r.rows.cell(i, 1)
+        let extra = std.text.ascii_lower_str(r.rows.cell(i, 4)).clone()
+        s.fields.push(Field {
+            name: r.rows.cell(i, 0), kind: if ty == "bit(1)" { BOOL } else if ty.starts_with("bit(") { NUMBER } else { kind_of_type(ty) }, type_name: ty,
+            nullable: r.rows.cell(i, 2) == "YES", default: r.rows.cell(i, 3), note: r.rows.cell(i, 5),
+            auto: extra.contains("auto_increment") || extra.contains("auto_random") || extra.contains("virtual generated") || extra.contains("stored generated"),
+        })
+    }
+    let ix = d.run("SELECT index_name, column_name, non_unique, index_type FROM information_schema.statistics WHERE table_schema = ${home} AND table_name = ${e.literal(t.name)} ORDER BY index_name <> 'PRIMARY', index_name, seq_in_index", [], 0)?
+    for i in 0..ix.rows.count() {
+        let name = ix.rows.cell(i, 0)
+        let col = ix.rows.value(i, 1) ?? "(expression)"
+        add_to_index(mut s.indexes, name, col, ix.rows.cell(i, 2) == "0", name == "PRIMARY", std.text.ascii_lower_str(ix.rows.cell(i, 3)).clone())
+    }
+    if !s.indexes.is_empty() && s.indexes[0].primary {
+        for k in 0..s.indexes[0].cols.len() { for j in 0..s.fields.len() { if s.fields[j].name == s.indexes[0].cols[k] { s.fields[j].key = k + 1 } } }
+    }
+    let away = "CASE WHEN SCHEMA_ = ${home} AND ${if t.schema.len() == 0 { "1" } else { "0" }} = 1 THEN '' ELSE SCHEMA_ END"
+    let out = d.run("SELECT constraint_name, column_name, ${away.replace("SCHEMA_", "referenced_table_schema")}, referenced_table_name, referenced_column_name FROM information_schema.key_column_usage WHERE table_schema = ${home} AND table_name = ${e.literal(t.name)} AND referenced_table_name IS NOT NULL ORDER BY constraint_name, ordinal_position", [], 0)?
+    for i in 0..out.rows.count() { add_to_bond(mut s.bonds, out.rows.cell(i, 0), out.rows.cell(i, 1), out.rows.cell(i, 2), out.rows.cell(i, 3), out.rows.cell(i, 4)) }
+    let back = d.run("SELECT constraint_name, referenced_column_name, ${away.replace("SCHEMA_", "table_schema")}, table_name, column_name FROM information_schema.key_column_usage WHERE referenced_table_schema = ${home} AND referenced_table_name = ${e.literal(t.name)} ORDER BY table_schema, table_name, constraint_name, ordinal_position", [], 0)?
+    for i in 0..back.rows.count() { add_to_bond(mut s.inbound, back.rows.cell(i, 0), back.rows.cell(i, 1), back.rows.cell(i, 2), back.rows.cell(i, 3), back.rows.cell(i, 4)) }
+    s.ddl = d.run("SHOW CREATE TABLE ${e.path(t.schema, t.name)}", [], 0)?.rows.cell(0, 1)
+    if s.ddl.len() > 0 { s.ddl = "${s.ddl};" }
+    s
+}

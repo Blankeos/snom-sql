@@ -5,6 +5,7 @@ namespace snom
 pub fn Db.things(mut d: Db) -> Vec<Thing> needs { Line } fails { Fault } {
     match d.engine.traits().speech {
         .Pg => d.pg_things()?
+        .MySql => d.my_things()?
         .Sqlite => d.lite_things()?
         _ => []
     }
@@ -14,6 +15,7 @@ pub fn Db.things(mut d: Db) -> Vec<Thing> needs { Line } fails { Fault } {
 pub fn Db.shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault } {
     let s = match d.engine.traits().speech {
         .Pg => d.pg_shape(t)?
+        .MySql => d.my_shape(t)?
         .Sqlite => d.lite_shape(t)?
         _ => Shape { thing: t.clone() }
     }
@@ -25,6 +27,7 @@ pub fn Db.shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault } {
 pub fn Db.databases(mut d: Db) -> Vec<str> needs { Line } fails { Fault } {
     let sql = match d.engine.traits().speech {
         .Pg => "SELECT datname FROM pg_catalog.pg_database WHERE NOT datistemplate AND datallowconn ORDER BY 1"
+        .MySql => "SELECT schema_name FROM information_schema.schemata WHERE lower(schema_name) NOT IN ('information_schema', 'performance_schema', 'mysql', 'sys', 'metrics_schema') ORDER BY 1"
         _ => return []
     }
     d.column(sql)?

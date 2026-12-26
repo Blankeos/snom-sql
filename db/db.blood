@@ -7,6 +7,7 @@ pub struct Db {
     /// What the server calls itself, with its version.
     greeting: str = ""
     priv pg: Vec<PgDb> = []
+    priv my: Vec<MyDb> = []
     priv lite: Vec<SqliteDb> = []
 }
 
@@ -15,6 +16,7 @@ pub fn Db.open(p: Profile, password: str) -> Db needs { Line } fails { Fault } {
     errdefer d.close()
     match p.engine.traits().speech {
         .Pg => d.pg.push(PgDb.open(p, password)?)
+        .MySql => d.my.push(MyDb.open(p, password)?)
         .Sqlite => d.lite.push(SqliteDb.open(p)?)
         _ => fail Fault { text: "${p.engine.name()} is not ready yet", gone: true }
     }
@@ -24,6 +26,7 @@ pub fn Db.open(p: Profile, password: str) -> Db needs { Line } fails { Fault } {
 
 pub fn Db.close(move d: Db) needs { Line } {
     for x in move d.pg { x.close() }
+    for x in move d.my { x.close() }
     for x in move d.lite { x.close() }
 }
 
@@ -31,6 +34,7 @@ pub fn Db.close(move d: Db) needs { Line } {
 pub fn Db.run(mut d: Db, sql: str, args: Vec<Option<str>>, limit: u64) -> Outcome needs { Line } fails { Fault } {
     let began = std.sys.Clock.now()
     let o = if !d.pg.is_empty() { d.pg[0].run(sql, args, limit)? }
+    else if !d.my.is_empty() { d.my[0].run(sql, args, limit)? }
     else if !d.lite.is_empty() { d.lite[0].run(sql, args, limit)? }
     else { fail Fault.lost("The connection is closed") }
     o.took_ns = std.sys.Clock.now() - began
@@ -43,6 +47,7 @@ pub fn Db.word(mut d: Db, sql: str) -> str needs { Line } fails { Fault } { d.ru
 priv fn Db.hello(mut d: Db) -> str needs { Line } fails { Fault } {
     match d.engine.traits().speech {
         .Pg => { let v = d.word("SELECT version()")?; first_words(v) }
+        .MySql => my_greeting(d.engine, d.word("SELECT version()")?)
         .Sqlite => "SQLite ${d.word("SELECT sqlite_version()")?}"
         _ => ""
     }
@@ -103,4 +108,12 @@ pub fn Db.count(mut d: Db, a: Ask, shape: Shape) -> u64 needs { Line } fails { F
     let o = a.count_order(d.engine, shape.fields)
     let r = d.run(o.sql, o.args, 1)?
     whole(r.rows.cell(0, 0)) ?? 0
+}
+
+/// MariaDB and TiDB answer with a MySQL version in front of their own.
+priv fn my_greeting(e: Engine, version: str) -> str {
+    let v = version.clone()
+    if cut_last(v, "-TiDB-") is .Some((_, own)) { v = own }
+    if cut_at(v, "-MariaDB") is .Some((own, _)) { return "MariaDB ${own}" }
+    "${e.name()} ${v}"
 }

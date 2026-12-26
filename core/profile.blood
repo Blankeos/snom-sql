@@ -121,12 +121,12 @@ pub fn percent_encode(text: str) -> str {
 /// A pasted URL, read. The password comes apart from the profile, so it can go to the Keychain.
 pub struct Pasted { profile: Profile, password: str }
 
-priv fn cut_at(text: str, mark: str) -> Option<(str, str)> {
+pub fn cut_at(text: str, mark: str) -> Option<(str, str)> {
     let i = try { text.find(mark)? } catch { NotFound { .. } => return .None }
     .Some((text[0..i].clone(), text[i + mark.len()..text.len()].clone()))
 }
 
-priv fn cut_last(text: str, mark: str) -> Option<(str, str)> {
+pub fn cut_last(text: str, mark: str) -> Option<(str, str)> {
     let i = try { std.text.rfind(text, mark)? } catch { NotFound { .. } => return .None }
     .Some((text[0..i].clone(), text[i + mark.len()..text.len()].clone()))
 }
