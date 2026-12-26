@@ -33,7 +33,7 @@ priv fn key_of(word: str) -> (ui.KeyIn, ui.Mods) {
     let last = ""
     for part in word.split("+") { match "${part}" { "cmd" => m.cmd = true, "shift" => m.shift = true, "ctrl" => m.ctrl = true, "opt" => m.opt = true, _ => last = "${part}" } }
     let k: ui.KeyIn = match last {
-        "enter" => .Enter, "tab" => .Tab, "esc" => .Escape, "back" => .Backspace, "del" => .Delete, "space" => .Space, "up" => .Up, "down" => .Down, "left" => .Left, "right" => .Right
+        "enter" => .Enter, "tab" => .Tab, "esc" | "escape" => .Escape, "back" => .Backspace, "del" => .Delete, "space" => .Space, "up" => .Up, "down" => .Down, "left" => .Left, "right" => .Right
         "home" => .Home, "end" => .End, "pgup" => .PageUp, "pgdn" => .PageDown
         _ => { let (c, _) = char_at(last, 0); .Char { ch: c } }
     }
@@ -305,6 +305,8 @@ pub fn App.report(a: App) -> str {
     let s: view Session = a.sessions[a.here]
     let head = "${if a.pal is .Some(p) { "palette=${p.text}@${p.at} " } else { "" }}${s.profile.engine.name()} up=${s.link is .Up} things=${s.things.len()} tabs=${s.tabs.len()}"
     if s.fault is .Some(f) { head.push(" fault=${f.text}") }
+    if a.asking is .Some(x) { head.push(" ask=${x.at} text=${x.text}") }
+    if !(a.sheet is .None) { head.push(" sheet") }
     if a.has_tab() {
         let t: view Tab = s.tabs[s.tab]
         head.push(" tab=${t.title} rows=${t.count()} cols=${t.width()} at=${t.grid.row},${t.grid.col} draft=${t.draft.count()}")

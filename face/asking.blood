@@ -48,6 +48,7 @@ pub fn draw_ask(mut v: ui.View<Msg>, a: App, w: f32, h: f32) {
                     bare.font = face(13.0, ui.FACE_REGULAR)
                     v.field("text", hint, x.text, ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: v.style(bare) }, |move t| -> Msg { .Ask(.Text(t)) })
                     v.on_key(.Enter, ui.Mods {}, .Ask(.Go(.Write)))
+                    v.on_key(.Escape, ui.Mods {}, .Escape)
                     if ready && x.text.len() == 0 {
                         press(mut v, l, "drop", "Discard esc", .Bare, .Escape)
                         if x.old.len() > 0 { press(mut v, l, "below", "Add below ⇧⌘↩", .Soft, .Ask(.Take(true))) }
@@ -101,7 +102,7 @@ pub fn draw_sent(mut v: ui.View<Msg>, a: App) {
         v.col("body", ui.Box { gap: 10.0, pad: ui.Insets { left: 22.0, top: 20.0, right: 22.0, bottom: 14.0 } }) { mut v =>
             sheet_title(mut v, l, "What gets sent")
             words_fill(mut v, "text", "This, and nothing else, goes to ${a.store.settings.helper.label()}. No rows, no address, no password. Values are taken out of errors, but a statement goes as you wrote it.", 12.5, ui.FACE_REGULAR, l.dim)
-            code_box(mut v, a, "code", wrap_code("${x.sent}\n— Instructions —\n${x.rules}", 82), 596.0, std.num.max<f32>(a.h - 260.0, 100.0))
+            code_box(mut v, a, "code", "${x.sent}\n— Instructions —\n${x.rules}", 596.0, std.num.max<f32>(a.h - 260.0, 100.0))
         }
         sheet_foot(mut v) { mut v =>
             press(mut v, l, "copy", "Copy", .Soft, .CopyText("${x.sent}\n${x.rules}"))
