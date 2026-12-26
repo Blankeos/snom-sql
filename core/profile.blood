@@ -1,0 +1,218 @@
+/// A saved connection: where a database is and how to get in. Its password lives in the Keychain, never here.
+namespace snom
+
+/// What a database is for. Production is marked wherever it shows, and asks before it changes.
+@derive(Copy, Eq, Show)
+pub enum Stage { None, Dev, Staging, Production }
+
+pub fn Stage.word(s: Stage) -> str { match s { .None => "", .Dev => "Development", .Staging => "Staging", .Production => "Production" } }
+
+/// A hop over SSH, using the Mac's own `ssh` with its keys, agent and config.
+@derive(Eq, Show)
+pub struct Tunnel {
+    on: bool = false
+    host: str = ""
+    port: u16 = 22
+    user: str = ""
+    key: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Profile {
+    id: u64 = 0
+    name: str = ""
+    engine: Engine = .Postgres
+    host: str = "localhost"
+    port: u16 = 5432
+    user: str = ""
+    database: str = ""
+    /// For databases that are files.
+    path: str = ""
+    secure: Secure = .Try
+    tunnel: Tunnel = Tunnel {}
+    stage: Stage = .None
+    read_only: bool = false
+    /// What an engine needs besides, as `key=value` joined with `&`: a warehouse, a role, a token's kind.
+    options: str = ""
+}
+
+pub fn Profile.fresh(e: Engine) -> Profile {
+    let t = e.traits()
+    let web_only = e is .Snowflake | .BigQuery | .LibSql | .Dynamo
+    Profile {
+        engine: e, port: t.port, user: t.user, database: t.database
+        host: if t.file || web_only { "" } else { "localhost" }
+        secure: if web_only { .Check } else if t.web || t.file { .Off } else { .Try }
+    }
+}
+
+/// What to call it when it has no name.
+pub fn Profile.label(p: Profile) -> str {
+    if p.name.len() > 0 { return p.name.clone() }
+    if p.engine.traits().file { return if p.path.len() > 0 { std.path.file_name(p.path) ?? p.path.clone() } else { p.engine.name() } }
+    if p.database.len() > 0 { return "${p.database} on ${p.host}" }
+    if p.host.len() > 0 { return p.host.clone() }
+    p.engine.name()
+}
+
+/// One line that says where it is.
+pub fn Profile.place(p: Profile) -> str {
+    if p.engine.traits().file { return p.path.clone() }
+    let who = if p.user.len() > 0 { "${p.user}@" } else { "" }
+    let port = if p.port == p.engine.traits().port || p.port == 0 { "" } else { ":${p.port}" }
+    let db = if p.database.len() > 0 { "/${p.database}" } else { "" }
+    "${who}${p.host}${port}${db}"
+}
+
+pub fn Profile.option(p: Profile, key: str) -> str {
+    for pair in p.options.split("&") {
+        if pair.starts_with("${key}=") { return percent_decode(pair[key.len() + 1..pair.len()].clone()) }
+    }
+    ""
+}
+
+pub fn Profile.set_option(mut p: Profile, key: str, value: str) {
+    let out: Vec<str> = []
+    for pair in p.options.split("&") { if pair.len() > 0 && !pair.starts_with("${key}=") { out.push(pair.clone()) } }
+    if value.len() > 0 { out.push("${key}=${percent_encode(value)}") }
+    p.options = std.text.join(out, "&")
+}
+
+priv fn hex_of(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+/// Turns `%40` back into `@`. A stray `%` stays as it is.
+pub fn percent_decode(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '%' && i + 2 < text.len() {
+            if hex_of(text.byte(i + 1)) is .Some(a) && hex_of(text.byte(i + 2)) is .Some(b) {
+                out.push_byte(a * 16 + b)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn percent_encode(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let hex = "0123456789ABCDEF"
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let plain = b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '-' || b == '_' || b == '.' || b == '~'
+        if plain { out.push_byte(b) } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 15).to_u64()))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// A pasted URL, read. The password comes apart from the profile, so it can go to the Keychain.
+pub struct Pasted { profile: Profile, password: str }
+
+priv fn cut_at(text: str, mark: str) -> Option<(str, str)> {
+    let i = try { text.find(mark)? } catch { NotFound { .. } => return .None }
+    .Some((text[0..i].clone(), text[i + mark.len()..text.len()].clone()))
+}
+
+priv fn cut_last(text: str, mark: str) -> Option<(str, str)> {
+    let i = try { std.text.rfind(text, mark)? } catch { NotFound { .. } => return .None }
+    .Some((text[0..i].clone(), text[i + mark.len()..text.len()].clone()))
+}
+
+/// Reads a connection URL, a path to a database file, or nothing it knows.
+pub fn read_url(pasted: str) -> Option<Pasted> {
+    let text = pasted.trim()
+    if text.starts_with("jdbc:") { text = text[5..text.len()].clone() }
+    if cut_at(text, "://") is .None {
+        let low = std.text.ascii_lower_str(text)
+        let is_path = text.starts_with("/") || text.starts_with("~") || text.starts_with("./")
+        if !is_path { return .None }
+        let e: Engine = if low.ends_with(".duckdb") || low.ends_with(".ddb") { .DuckDb } else if low.ends_with(".db") || low.ends_with(".sqlite") || low.ends_with(".sqlite3") || low.ends_with(".db3") { .Sqlite } else { return .None }
+        let p = Profile.fresh(e)
+        p.path = text
+        return .Some(Pasted { profile: p, password: "" })
+    }
+    let .Some((scheme_raw, rest)) = cut_at(text, "://") else { return .None }
+    let scheme = std.text.ascii_lower_str(scheme_raw)
+    let tls_word = false
+    if scheme == "https" || scheme == "http" { return .None }
+    let .Some(engine) = engine_of(scheme) else { return .None }
+    if scheme == "rediss" || scheme == "valkeys" || scheme == "clickhouses" || scheme == "mongodb+srv" { tls_word = true }
+    let p = Profile.fresh(engine)
+    if engine.traits().file {
+        p.path = percent_decode(rest)
+        return .Some(Pasted { profile: p, password: "" })
+    }
+    if cut_at(rest, "?") is .Some((a, q)) { rest = a; p.options = q }
+    if cut_at(rest, "#") is .Some((a, _)) { rest = a }
+    // SQL Server's JDBC form: host:port;databaseName=x;user=y
+    if engine is .SqlServer && cut_at(rest, ";") is .Some((a, more)) { rest = a; p.options = more.replace(";", "&") }
+    let place = rest
+    if cut_at(rest, "/") is .Some((a, db)) { place = a; p.database = percent_decode(db) }
+    let password = ""
+    if cut_last(place, "@") is .Some((who, where)) {
+        place = where
+        if cut_at(who, ":") is .Some((u, pw)) { p.user = percent_decode(u); password = percent_decode(pw) } else { p.user = percent_decode(who) }
+    }
+    if scheme == "mongodb+srv" { p.host = place; p.set_option("srv", "1"); p.port = 27017 }
+    // Several hosts are a replica set. Keep them all; the driver finds the primary.
+    else if place.contains(",") { p.host = place }
+    else if place.starts_with("[") {
+        if cut_at(place, "]") is .Some((h, after)) {
+            p.host = h[1..h.len()].clone()
+            if after.starts_with(":") { p.port = (std.num.parse_u64(after[1..after.len()].clone()) ?? p.port.to_u64()).to_u16() }
+        }
+    }
+    else if cut_last(place, ":") is .Some((h, port)) {
+        p.host = h
+        p.port = (std.num.parse_u64(port) ?? p.port.to_u64()).to_u16()
+    } else if place.len() > 0 { p.host = place }
+    p.host = percent_decode(p.host)
+    p.secure = secure_from(mut p, tls_word)
+    for key in ["user", "username", "databaseName", "database", "password"] {
+        let v = p.option(key)
+        if v.len() == 0 { continue }
+        if key.starts_with("user") { p.user = v } else if key == "password" { password = v } else { p.database = v }
+        p.set_option(key, "")
+    }
+    if p.option("authToken").len() > 0 { password = p.option("authToken"); p.set_option("authToken", "") }
+    .Some(Pasted { profile: p, password })
+}
+
+priv fn secure_from(mut p: Profile, tls_word: bool) -> Secure {
+    let mode = ""
+    for key in ["sslmode", "ssl-mode", "ssl", "tls", "encrypt"] {
+        let v = std.text.ascii_lower_str(p.option(key))
+        if v.len() > 0 { mode = v; p.set_option(key, "") }
+    }
+    match mode {
+        "disable" | "disabled" | "false" | "0" | "off" => .Off
+        "prefer" | "preferred" | "allow" => .Try
+        "require" | "required" | "true" | "1" | "on" | "no-verify" | "skip-verify" => .On
+        "verify-ca" | "verify-full" | "verify_ca" | "verify_identity" | "strict" => .Check
+        _ => if tls_word { .Check } else { p.secure }
+    }
+}
+
+/// The URL for a profile, without its password.
+pub fn Profile.url(p: Profile) -> str {
+    let t = p.engine.traits()
+    if t.file { return p.path.clone() }
+    let who = if p.user.len() > 0 { "${percent_encode(p.user)}@" } else { "" }
+    let db = if p.database.len() > 0 { "/${p.database}" } else { "" }
+    let host = if p.host.contains(":") && !p.host.contains(",") { "[${p.host}]" } else { p.host.clone() }
+    let q = if p.options.len() > 0 { "?${p.options}" } else { "" }
+    "${t.id}://${who}${host}:${p.port}${db}${q}"
+}

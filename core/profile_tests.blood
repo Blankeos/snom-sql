@@ -1,0 +1,49 @@
+namespace snom
+
+priv fn read(url: str) -> Pasted { let .Some(p) = read_url(url) else { return Pasted { profile: Profile { name: "unread" }, password: "" } }; p }
+
+test "a Postgres URL is read whole" {
+    let r = read("postgresql://ana:p%40ss%3Aword@db.example.com:6543/shop?sslmode=require&application_name=x")
+    assert r.profile.engine == .Postgres && r.profile.host == "db.example.com" && r.profile.port == 6543
+    assert r.profile.user == "ana" && r.profile.database == "shop" && r.password == "p@ss:word"
+    assert r.profile.secure == .On
+    assert r.profile.option("application_name") == "x"
+}
+
+test "the password never lands in the profile or its URL" {
+    let r = read("mysql://root:hunter2@localhost/app")
+    assert !"${r.profile}".contains("hunter2")
+    assert !r.profile.url().contains("hunter2")
+    assert r.password == "hunter2" && r.profile.port == 3306
+}
+
+test "paths open files" {
+    assert read("/tmp/a b.sqlite3").profile.engine == .Sqlite
+    assert read("~/x.duckdb").profile.path == "~/x.duckdb"
+    assert read("sqlite:///tmp/a.db").profile.path == "/tmp/a.db"
+}
+
+test "other forms people paste" {
+    assert read("mongodb+srv://a:b@cluster0.abc.mongodb.net/shop").profile.option("srv") == "1"
+    assert read("mongodb://h1:27017,h2:27018/shop").profile.host == "h1:27017,h2:27018"
+    assert read("rediss://:secret@cache:6380/2").profile.secure == .Check
+    assert read("rediss://:secret@cache:6380/2").password == "secret"
+    assert read("jdbc:sqlserver://db:1433;databaseName=shop;encrypt=true").profile.database == "shop"
+    assert read("postgres://u@[::1]:5433/x").profile.host == "::1"
+    assert read("libsql://mine.turso.io?authToken=abc").password == "abc"
+}
+
+test "what is not a connection is left alone" {
+    assert read_url("https://example.com") is .None
+    assert read_url("select 1") is .None
+    assert read_url("") is .None
+}
+
+test "options come and go" {
+    let p = Profile {}
+    p.set_option("role", "a&b=c")
+    p.set_option("warehouse", "w")
+    assert p.option("role") == "a&b=c"
+    p.set_option("role", "")
+    assert p.option("role") == "" && p.option("warehouse") == "w"
+}
