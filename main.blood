@@ -13,6 +13,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
     // `ssh` starts this same program to ask for a password, naming the Keychain item that holds it.
     let ask = std.sys.Env.var("SNOM_ASK") ?? ""
     if ask.len() > 0 {
+        // Whether to trust a host it has never met is for the person to say, not for us.
+        let words = std.os.args()
+        if words.len() > 0 && words[0].contains("(yes/no") { return 1 }
         provide { Shell } { std.sys.Stdio.write_out("${read_secret(ask)}\n") ?? () }
         return 0
     }

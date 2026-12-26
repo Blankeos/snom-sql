@@ -12,3 +12,11 @@ test "ssh gets its words apart, and a host cannot pose as an option" {
 test "the reason ssh gives is found among its warnings" {
     assert ssh_reason("Warning: Permanently added 'x'\nme@host: Permission denied (publickey).\r\n") == "me@host: Permission denied (publickey)."
 }
+
+test "an SSH host that is not known is explained, and a changed key is a warning" {
+    let t = Tunnel { on: true, host: "hop", port: 2222, user: "me" }
+    let new = ssh_fault("Host key verification failed.\n", t)
+    assert new.hint == "Check its key once in a terminal: ssh -p 2222 me@hop"
+    assert ssh_fault("@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed.", t).text == "That SSH host has a different key than before"
+    assert ssh_fault("Warning: added\nme@hop: Permission denied (password).\n", t).hint == "me@hop: Permission denied (password)."
+}

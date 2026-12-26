@@ -301,6 +301,9 @@ uint64_t snom_ssh_start(const uint8_t *args, size_t n, const uint8_t *ask, size_
         for (NSUInteger i = 0; i < env.count; i++) envp[i] = strdup(env[i].UTF8String);
         posix_spawn_file_actions_t fa;
         posix_spawn_file_actions_init(&fa);
+    // For trying things out without the person's own config and known hosts.
+    char *config = getenv("SNOM_SSH_CONFIG");
+    if (config) { argv[c++] = "-F"; argv[c++] = config; }
         posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
         posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
         posix_spawn_file_actions_adddup2(&fa, out[1], 2);
