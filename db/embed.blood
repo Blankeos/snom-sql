@@ -75,8 +75,7 @@ pub fn embed_fault(h: u64) -> Fault needs { Embedded } {
     Fault { text: std.text.from_utf8_lossy(out.view_of()[0..n]), at: Embedded.fact(h, 1) }
 }
 
-/// Runs what was prepared and gathers its rows, looking now and then whether to stop.
-pub fn embed_rows(h: u64, mut got: Outcome) needs { Line } fails { Fault } {
+priv fn embed_columns(h: u64) -> Vec<Column> needs { Embedded } {
     let n = Embedded.size(h, 1)
     let heads: Vec<u8> = Vec.filled(n + 1, 0u8)
     { let into: [u8] = heads.slice_mut(0, n); Embedded.copy(h, 1, mut into) }
@@ -86,8 +85,13 @@ pub fn embed_rows(h: u64, mut got: Outcome) needs { Line } fails { Fault } {
     let cols: Vec<Column> = []
     let i: u64 = 0
     while i + 1 < words.len() { cols.push(Column { name: words[i].clone(), type_name: words[i + 1].clone(), kind: kind_of_type(words[i + 1]) }); i += 2 }
-    let width = cols.len()
-    got.rows = Rows.new(move cols)
+    cols
+}
+
+/// Runs what was prepared and gathers its rows, looking now and then whether to stop.
+pub fn embed_rows(h: u64, mut got: Outcome) needs { Line } fails { Fault } {
+    let width: u64 = 0
+    let known = false
     let stopped = false
     while true {
         if Embedded.go(h) == 0 { fail Fault.lost("The Mac could not start a thread") }
@@ -97,6 +101,8 @@ pub fn embed_rows(h: u64, mut got: Outcome) needs { Line } fails { Fault } {
             if !stopped && Stop.asked() { stopped = true; Embedded.stop(h) }
         }
         if s == 3 { if stopped { fail Fault { text: "Stopped" } }; fail embed_fault(h) }
+        // DuckDB knows its columns only once it has started.
+        if !known { got.rows = Rows.new(embed_columns(h)); width = got.rows.width(); known = true }
         let size = Embedded.size(h, 0)
         if size > 0 && width > 0 {
             let part: Vec<u8> = Vec.filled(size, 0u8)

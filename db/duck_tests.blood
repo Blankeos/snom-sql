@@ -1,0 +1,8 @@
+namespace snom
+
+test "DuckDB's drawing of an error becomes a place" {
+    let f = duck_fault("Binder Error: Referenced column \"nope\" not found\n\nLINE 2: FROM t WHERE nope = 1\n                     ^", "SELECT *\nFROM t WHERE nope = 1")
+    assert f.text == "Binder Error: Referenced column \"nope\" not found"
+    assert f.at == 23
+    assert duck_fault("plain", "x").at == 0
+}

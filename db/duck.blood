@@ -1,0 +1,118 @@
+/// DuckDB files. Its library is large, so it is not part of the app: a copy on this Mac is used, from
+/// Homebrew, next to the app's own files, or wherever `SNOM_DUCKDB` points.
+namespace snom
+
+pub extern service DuckLib {
+    fn open(path: [u8], how: u64, mut why: [u8]) -> u64 = "snom_duck_open"
+    fn prepare(h: u64, sql: [u8], limit: u64) -> u64 = "snom_duck_prepare"
+    fn bind(h: u64, at: u64, null: u64, text: [u8]) = "snom_duck_bind"
+    fn end(h: u64) = "snom_duck_end"
+    fn close(h: u64) = "snom_duck_close"
+}
+
+pub struct DuckDb { priv h: u64 }
+
+pub fn DuckDb.open(p: Profile) -> DuckDb needs { Line } fails { Fault } {
+    if p.path.len() == 0 { fail Fault.lost("No file was chosen") }
+    let path = full_path(p.path)
+    // DuckDB makes a file that is missing, which hides a mistyped path.
+    let there = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !there && p.path != ":memory:" && p.option("mode") != "rwc" { fail Fault { text: "There is no database file at that path", hint: p.path.clone(), gone: true } }
+    let why: Vec<u8> = Vec.filled(1024, 0u8)
+    let h = { let into: [u8] = why.slice_mut(0, 1024); DuckLib.open(path, if p.read_only { 1 } else { 0 }, mut into) }
+    if h != 0 { return DuckDb { h } }
+    let end: u64 = 0
+    while end < 1024 && why[end] != 0 { end += 1 }
+    let text = std.text.from_utf8_lossy(why.view_of()[0..end])
+    if text == "missing" { fail Fault { text: "DuckDB's library is not on this Mac", hint: "Run brew install duckdb, then connect again.", gone: true } }
+    if text == "old" { fail Fault { text: "The DuckDB library on this Mac is too old", hint: "Run brew upgrade duckdb, then connect again.", gone: true } }
+    if text.contains("Conflicting lock") { fail Fault { text: "Another program has this file open", hint: "DuckDB lets one program write at a time. Close it there, or connect read-only.", gone: true } }
+    fail Fault { text, hint: p.path.clone(), gone: true }
+}
+
+pub fn DuckDb.close(move d: DuckDb) needs { Line } { DuckLib.close(d.h) }
+
+pub fn DuckDb.run(mut d: DuckDb, sql: str, args: Vec<Option<str>>, limit: u64) -> Outcome needs { Line } fails { Fault } {
+    let got = Outcome { sql: sql.clone() }
+    let first = first_word(sql)
+    if first.len() == 0 { return got }
+    if DuckLib.prepare(d.h, sql, limit) == 0 { fail duck_fault(embed_fault(d.h).text, sql) }
+    defer DuckLib.end(d.h)
+    for i in 0..args.len() {
+        match args[i] { .Some(t) => DuckLib.bind(d.h, i + 1, 0, t), .None => DuckLib.bind(d.h, i + 1, 1, "") }
+    }
+    try { embed_rows(d.h, mut got)? } catch { f => { if f.text == "Stopped" { fail f }; fail duck_fault(f.text, sql) } }
+    if got.rows.cols.is_empty() {
+        if first == "insert" || first == "update" || first == "delete" || first == "merge" || first == "copy" || first == "with" { got.changed = .Some(Embedded.fact(d.h, 0)) }
+        got.note = "Done"
+    }
+    got
+}
+
+/// DuckDB draws its errors: `LINE 2: SELECT nope` with a caret underneath. This turns the drawing into a place.
+pub fn duck_fault(raw: str, sql: str) -> Fault {
+    let f = Fault { text: raw.clone() }
+    let at = try { raw.find("\nLINE ")? } catch { NotFound { .. } => return f }
+    f.text = raw[0..at].trim().clone()
+    let lines = "${raw[at + 1..]}".split("\n")
+    if lines.len() < 2 { return f }
+    let colon = try { lines[0].find(": ")? } catch { NotFound { .. } => return f }
+    let row = whole("${lines[0][5..colon]}") ?? 0
+    let caret = try { lines[1].find("^")? } catch { NotFound { .. } => return f }
+    if row == 0 || caret < colon + 2 { return f }
+    let from: u64 = 0
+    for line in sql.split("\n") {
+        row -= 1
+        if row > 0 { from += line.len() + 1; continue }
+        // A long line is shown from its middle, after three dots.
+        let shown = "${lines[0][colon + 2..]}"
+        let skip: u64 = caret - colon - 2
+        if shown.starts_with("...") {
+            let piece = "${shown[3..std.num.min<u64>(shown.len(), 23)]}"
+            let start = try { line.find(piece)? } catch { NotFound { .. } => return f }
+            if skip < 3 { return f }
+            f.at = from + start + skip - 3 + 1
+        } else { f.at = from + skip + 1 }
+        break
+    }
+    if f.at > sql.len() { f.at = 0 }
+    f
+}
+
+pub fn Db.duck_things(mut d: Db) -> Vec<Thing> needs { Line } fails { Fault } {
+    let r = d.run("SELECT schema_name, table_name, 0, estimated_size FROM duckdb_tables() WHERE NOT internal AND database_name = current_database() UNION ALL SELECT schema_name, view_name, 1, NULL FROM duckdb_views() WHERE NOT internal AND database_name = current_database() ORDER BY 1, 2", [], 0)?
+    let out: Vec<Thing> = []
+    for i in 0..r.rows.count() { out.push(Thing { schema: r.rows.cell(i, 0), name: r.rows.cell(i, 1), sort: if r.rows.cell(i, 2) == "1" { .View } else { .Table }, about: whole(r.rows.cell(i, 3)) }) }
+    out
+}
+
+pub fn Db.duck_shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault } {
+    let s = Shape { thing: t.clone() }
+    let e = d.engine
+    let at = "database_name = current_database() AND schema_name = ${e.literal(t.schema)} AND table_name = ${e.literal(t.name)}"
+    let c = d.run("SELECT column_name, data_type, is_nullable, coalesce(column_default, ''), coalesce(comment, '') FROM duckdb_columns() WHERE ${at} ORDER BY column_index", [], 0)?
+    for i in 0..c.rows.count() {
+        let ty = c.rows.cell(i, 1)
+        let default = c.rows.cell(i, 3)
+        s.fields.push(Field { name: c.rows.cell(i, 0), kind: kind_of_type(ty), type_name: ty, nullable: c.rows.cell(i, 2) == "true", auto: default.starts_with("nextval("), default, note: c.rows.cell(i, 4) })
+    }
+    if t.sort is .View {
+        s.ddl = d.word("SELECT sql FROM duckdb_views() WHERE database_name = current_database() AND schema_name = ${e.literal(t.schema)} AND view_name = ${e.literal(t.name)}")?
+        return s
+    }
+    let k = d.run("SELECT constraint_type, constraint_index, unnest(constraint_column_names), coalesce(referenced_table, ''), CASE WHEN constraint_type = 'FOREIGN KEY' THEN unnest(referenced_column_names) ELSE '' END FROM duckdb_constraints() WHERE ${at} AND constraint_type IN ('PRIMARY KEY', 'UNIQUE', 'FOREIGN KEY')", [], 0)?
+    let n: u64 = 0
+    for i in 0..k.rows.count() {
+        let sort = k.rows.cell(i, 0)
+        let col = k.rows.cell(i, 2)
+        if sort == "FOREIGN KEY" { add_to_bond(mut s.bonds, "${sort} ${k.rows.cell(i, 1)}", col, t.schema, k.rows.cell(i, 3), k.rows.cell(i, 4)); continue }
+        if sort == "PRIMARY KEY" { n += 1; for j in 0..s.fields.len() { if s.fields[j].name == col { s.fields[j].key = n } } }
+        add_to_index(mut s.indexes, if sort == "PRIMARY KEY" { "primary key" } else { "unique ${k.rows.cell(i, 1)}" }, col, true, sort == "PRIMARY KEY", "art")
+    }
+    let x = d.run("SELECT index_name, unnest(string_split(trim(expressions, '[]'), ', ')), is_unique FROM duckdb_indexes() WHERE ${at} ORDER BY 1", [], 0)?
+    for i in 0..x.rows.count() { add_to_index(mut s.indexes, x.rows.cell(i, 0), x.rows.cell(i, 1).replace("'", "").replace("\"", ""), x.rows.cell(i, 2) == "true", false, "art") }
+    let back = d.run("SELECT table_name, constraint_index, unnest(constraint_column_names), unnest(referenced_column_names) FROM duckdb_constraints() WHERE database_name = current_database() AND schema_name = ${e.literal(t.schema)} AND constraint_type = 'FOREIGN KEY' AND referenced_table = ${e.literal(t.name)}", [], 0)?
+    for i in 0..back.rows.count() { add_to_bond(mut s.inbound, back.rows.cell(i, 1), back.rows.cell(i, 3), t.schema, back.rows.cell(i, 0), back.rows.cell(i, 2)) }
+    s.ddl = d.word("SELECT sql FROM duckdb_tables() WHERE ${at}")?
+    s
+}

@@ -152,6 +152,7 @@ pub fn read_url(pasted: str) -> Option<Pasted> {
     if scheme == "rediss" || scheme == "valkeys" || scheme == "clickhouses" || scheme == "mongodb+srv" { tls_word = true }
     let p = Profile.fresh(engine)
     if engine.traits().file {
+        if cut_at(rest, "?") is .Some((a, q)) { rest = a.clone(); p.options = q.clone() }
         p.path = percent_decode(rest)
         return .Some(Pasted { profile: p, password: "" })
     }
