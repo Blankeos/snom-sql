@@ -1,0 +1,8 @@
+namespace snom
+
+test "an Oracle error keeps its words" {
+    let f = ora_fault(904, "ORA-00904: \"NOTHING\": invalid identifier\nHelp: https://docs.oracle.com/x\n", 7)
+    assert f.text == "\"NOTHING\": invalid identifier"
+    assert f.code == "ORA-00904"
+    assert f.at == 8
+}

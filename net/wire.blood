@@ -37,6 +37,8 @@ pub shareable extern service MacTls {
     fn drop(h: u64) = "snom_tls_drop"
     /// Signs `text` with an RSA key. The signature's length, or 0 when the key is no good.
     fn sign(key: [u8], text: [u8], mut into: [u8]) -> u64 = "snom_rsa_sign"
+    /// Sends one urgent byte over a plain socket. 0 when it did not go.
+    fn shout(fd: i32) -> i32 = "snom_shout"
 }
 
 /// How much of the server's identity to check.
@@ -359,6 +361,11 @@ priv fn Wire.blood_read(mut w: Wire) -> Step needs { Line } fails { Fault } {
     let (next, flow) = s.read(mut w.rx)
     w.hold(.Blood(next))
     match flow { .Moved { n } => .Did { n }, .Blocked => .Later, .Ended => .Done, .Failed { error } => fail tls_words(error) }
+}
+
+/// Sends one byte ahead of everything else. TLS has no such thing, so then nothing goes.
+pub fn Wire.shout(w: Wire) -> bool needs { Line } {
+    match w.link { .Plain(fd) => MacTls.shout(fd.borrow().raw_fd()) != 0, _ => false }
 }
 
 /// How much has arrived and not been read.

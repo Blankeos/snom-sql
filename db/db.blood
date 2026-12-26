@@ -13,6 +13,7 @@ pub struct Db {
     priv tds: Vec<TdsDb> = []
     priv cql: Vec<CqlDb> = []
     priv fire: Vec<FireDb> = []
+    priv ora: Vec<OraDb> = []
     priv lite: Vec<SqliteDb> = []
     priv snow: Vec<SnowDb> = []
     priv big: Vec<BigDb> = []
@@ -34,6 +35,7 @@ pub fn Db.open(p: Profile, password: str) -> Db needs { Line } fails { Fault } {
         .MySql => d.my.push(MyDb.open(p, password)?)
         .Tds => d.tds.push(TdsDb.open(p, password)?)
         .Fire => d.fire.push(FireDb.open(p, password)?)
+        .Oracle => d.ora.push(OraDb.open(p, password)?)
         .Cql => d.cql.push(CqlDb.open(p, password)?)
         .Sqlite => d.lite.push(SqliteDb.open(p)?)
         .Snow => d.snow.push(SnowDb.open(p, password)?)
@@ -57,6 +59,7 @@ pub fn Db.close(move d: Db) needs { Line } {
     for x in move d.my { x.close() }
     for x in move d.tds { x.close() }
     for x in move d.fire { x.close() }
+    for x in move d.ora { x.close() }
     for x in move d.cql { x.close() }
     for x in move d.lite { x.close() }
     for x in move d.snow { x.close() }
@@ -78,6 +81,7 @@ pub fn Db.run(mut d: Db, sql: str, args: Vec<Option<str>>, limit: u64) -> Outcom
     else if !d.my.is_empty() { d.my[0].run(sql, args, limit)? }
     else if !d.tds.is_empty() { d.tds[0].run(sql, args, limit)? }
     else if !d.fire.is_empty() { d.fire[0].run(sql, args, limit)? }
+    else if !d.ora.is_empty() { d.ora[0].run(sql, args, limit)? }
     else if !d.cql.is_empty() { d.cql[0].run(sql, args, limit)? }
     else if !d.lite.is_empty() { d.lite[0].run(sql, args, limit)? }
     else if !d.snow.is_empty() { d.snow[0].run(sql, args, limit)? }
@@ -103,6 +107,7 @@ priv fn Db.hello(mut d: Db) -> str needs { Line } fails { Fault } {
         .Pg => { let v = d.word("SELECT version()")?; pg_greeting(v) }
         .MySql => my_greeting(d.engine, d.word("SELECT version()")?)
         .Tds => first_words(d.word("SELECT @@VERSION")?)
+        .Oracle => "Oracle ${d.ora[0].version}"
         .Redis => "Redis ${d.redis[0].version}"
         .Mongo => "MongoDB ${d.mongo[0].version}"
         .Click => "ClickHouse ${d.word("SELECT version()")?}"
@@ -143,7 +148,7 @@ pub fn Db.apply(mut d: Db, orders: Vec<Order>) -> u64 needs { Line } fails { Fau
     let whole_or_none = d.engine.traits().transactions
     let (begin, commit, back) = match d.engine.traits().speech {
         .Tds => ("BEGIN TRANSACTION", "COMMIT", "ROLLBACK")
-        .Oracle => ("", "COMMIT", "ROLLBACK")
+        .Oracle => ("SET TRANSACTION READ WRITE", "COMMIT", "ROLLBACK")
         .Fire => ("SET TRANSACTION", "COMMIT", "ROLLBACK")
         .MySql => ("START TRANSACTION", "COMMIT", "ROLLBACK")
         _ => ("BEGIN", "COMMIT", "ROLLBACK")

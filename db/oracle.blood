@@ -1,0 +1,1310 @@
+/// Oracle's wire protocol: TNS packets around TTC calls. Oracle 12.1 and later.
+///
+/// Oracle does not publish it. What is here was learnt from the source of python-oracledb, which Oracle
+/// gives away under the UPL and Apache 2.0 licences. We introduce ourselves as a client of the 21c age:
+/// every later server still talks to those, and newer types then arrive in simpler forms.
+namespace snom
+
+pub struct OraDb {
+    priv w: Wire
+    /// The answer being read, out of its packets.
+    priv body: std.bytes.Bytes
+    priv at: u64 = 0
+    /// Packets count their length in four bytes once the server accepts us.
+    priv wide: bool = false
+    priv sdu: u64 = 8192
+    priv seq: u64 = 0
+    priv field: u64 = OUR_AGE
+    /// Text up to this long can go in a normal value.
+    priv longest: u64 = 4000
+    /// The second character set, for NCHAR and friends.
+    priv national: u64 = 2000
+    /// An urgent byte gets through to the server, which is the only way to interrupt it.
+    priv loud: bool = false
+    /// The server is done breaking off, and an answer comes next.
+    priv ready: bool = false
+    /// The person began a transaction, so nothing is committed for them.
+    priv own: bool = false
+    /// Cursors to close along with the next call.
+    priv spent: Vec<u64> = []
+    priv got: OraGot = OraGot {}
+    version: str = ""
+}
+
+/// What one answer said besides its rows.
+priv struct OraGot {
+    code: u64 = 0
+    text: str = ""
+    at: u64 = 0
+    cursor: u64 = 0
+    count: u64 = 0
+    /// Something was made that does not compile.
+    broken: bool = false
+    cols: Vec<OraCol> = []
+    /// Which columns the next row really holds. The others repeat the row before.
+    bits: Vec<u8> = []
+    pairs: Vec<(str, str)> = []
+    verifier: u64 = 0
+    /// Results a block hands back by itself, as cursors.
+    more: Vec<(Vec<OraCol>, u64)> = []
+    /// Cells whose value must still be fetched: which cell, and where it is kept.
+    far: Vec<(u64, Vec<u8>)> = []
+    data: Vec<u8> = []
+}
+
+pub struct OraCol { type: u64, form: u64 = 0, precision: i64 = 0, scale: i64 = 0, size: u64 = 0, max: u64 = 0, name: str = "", owner: str = "", object: str = "" }
+
+/// What kind of answer is expected, since some messages mean something else in each.
+priv enum OraCall { Plain, Login, Run, Lob { size: u64 } }
+
+/// 21.1, in the numbers both sides compare.
+priv const OUR_AGE: u64 = 16
+/// Not a fault: the server interrupts its own answer and wants to start again.
+priv const MARKER: str = "marker"
+priv const LONG_SIZE: u64 = 0x7FFFFFFF
+
+priv const O_TEXT: u64 = 1
+priv const O_NUMBER: u64 = 2
+priv const O_LONG: u64 = 8
+priv const O_ROWID: u64 = 11
+priv const O_DATE: u64 = 12
+priv const O_RAW: u64 = 23
+priv const O_LONG_RAW: u64 = 24
+priv const O_CHAR: u64 = 96
+priv const O_CURSOR: u64 = 102
+priv const O_OBJECT: u64 = 109
+priv const O_CLOB: u64 = 112
+priv const O_BLOB: u64 = 113
+priv const O_BFILE: u64 = 114
+priv const O_JSON: u64 = 119
+priv const O_VECTOR: u64 = 127
+priv const O_UROWID: u64 = 208
+priv const O_BOOL: u64 = 252
+
+pub fn OraDb.open(p: Profile, password: str) -> OraDb needs { Line } fails { Fault } {
+    let name: [u8] = p.database
+    for c in name { if c == '(' || c == ')' || c == '=' { fail Fault { text: "That is not a service name", hint: "Only the name itself, like FREEPDB1.", gone: true } } }
+    // The name may be a service or an older SID. Only the server knows.
+    let d = try { ora_dial(p, "SERVICE_NAME=${p.database}")? } catch {
+        f => if f.code == "TNS-12514" { try { ora_dial(p, "SID=${p.database}")? } catch { Fault { .. } => fail f } } else { fail f }
+    }
+    errdefer d.w.close()
+    d.w.patience_ms = 30000
+    d.agree()?
+    d.login(p, password)?
+    // Dates and numbers in one form both ways, and room for what a block prints.
+    let _ = d.run("BEGIN EXECUTE IMMEDIATE q'[ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS' NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF' NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF TZH:TZM' NLS_NUMERIC_CHARACTERS = '.,']'; DBMS_OUTPUT.ENABLE(NULL); END;", [], 0)?
+    d.w.patience_ms = 0
+    d
+}
+
+pub fn OraDb.close(move d: OraDb) needs { Line } {
+    d.w.patience_ms = 1000
+    provide { Stop.Never } { try { let _ = d.ask(d.call(9), .Plain, mut Rows {})? } catch { Fault { .. } => () } }
+    d.w.close()
+}
+
+/// Finds the way through the listener: accepted, sent on to another address, or asked again.
+priv fn ora_dial(p: Profile, what: str) -> OraDb needs { Line } fails { Fault } {
+    let host = p.host.clone()
+    let port = p.port
+    let place = "(DESCRIPTION=(ADDRESS=(PROTOCOL=${if p.secure is .On | .Check { "tcps" } else { "tcp" }})(HOST=${host})(PORT=${port}))(CONNECT_DATA=(${what})(CID=(PROGRAM=snom-sql)(HOST=snom-sql)(USER=snom-sql))))"
+    let sent_on = false
+    for _ in 0..5u64 {
+        let (d, next) = ora_knock(host, port, place, sent_on, p.secure)?
+        let .Some(to) = next else { return d }
+        // `(ADDRESS=…)`, a zero byte, and what to say there.
+        ora_leave(move d)
+        let .Some((address, say)) = cut_at(to, "\0") else { fail Fault.lost("The listener sent us on without saying where") }
+        let there = std.text.ascii_upper_str(address).clone()
+        if ora_word(address, there, "HOST=") is .Some(h) { host = h }
+        if ora_word(address, there, "PORT=") is .Some(n) { port = (whole(n) ?? port.to_u64()).to_u16() }
+        place = say.clone()
+        sent_on = true
+    }
+    fail Fault.lost("The listener keeps sending us on")
+}
+
+priv fn ora_knock(host: str, port: u16, place: str, sent_on: bool, secure: Secure) -> (OraDb, Option<str>) needs { Line } fails { Fault } {
+    let d = OraDb { w: Wire.dial(host, port, 10000)?, body: std.bytes.Bytes.new() }
+    errdefer d.w.close()
+    d.w.patience_ms = 20000
+    match secure { .On => d.w.secure_mac(false)?, .Check => d.w.secure_mac(true)?, _ => {} }
+    let next = d.introduce(place, sent_on, secure)?
+    (d, next)
+}
+
+priv fn ora_leave(move d: OraDb) needs { Line } { d.w.close() }
+
+/// What follows `name` in `(HOST=x)`. `upper` is the same text in capitals.
+priv fn ora_word(text: str, upper: str, name: str) -> Option<str> {
+    let at = try { upper.find(name)? } catch { NotFound { .. } => return .None }
+    let rest = text[at + name.len()..].clone()
+    if cut_at(rest, ")") is .Some((v, _)) { return .Some(v.trim().clone()) }
+    .None
+}
+
+/// Says who we are. Gives an address when the listener wants us elsewhere.
+priv fn OraDb.introduce(mut d: OraDb, place: str, sent_on: bool, secure: Secure) -> Option<str> needs { Line } fails { Fault } {
+    let out: Vec<u8> = []
+    // Versions wanted and accepted, options, packet sizes, then where the text starts.
+    for v in [318u64, 300, if secure is .On | .Check { 1 } else { 0x401 }, 8192, 8192, 0x4F98, 0, 1, place.len(), 74] { put_be(mut out, v, 2) }
+    put_be(mut out, 0, 4)
+    // 4: no encryption of Oracle's own. 128: TLS may start over.
+    out.push(0x84)
+    out.push(0x84)
+    for _ in 0..24u64 { out.push(0) }
+    for v in [8192u64, 8192, 0, if secure is .On | .Check { 0 } else { 1 }] { put_be(mut out, v, 4) }
+    let apart = place.len() > 230
+    if !apart { put_all(mut out, place) }
+    for _ in 0..5u64 {
+        d.packet(1, if sent_on { 4 } else { 0 }, out.view_of())?
+        if apart { let text: Vec<u8> = [0u8, 0]; put_all(mut text, place); d.packet(6, 0, text.view_of())? }
+        let (kind, flags, b) = d.next()?
+        let at: u64 = 0
+        match kind {
+            2 => {
+                let version = read_be(b.view_of(), mut at, 2)?
+                if version < 315 { fail Fault.lost("This server is older than Oracle 12.1") }
+                let options = read_be(b.view_of(), mut at, 2)?
+                at = 14
+                if read_be(b.view_of(), mut at, 1)? & 0x10 != 0 { fail Fault { text: "The server insists on Oracle's own encryption", hint: "This app has TLS instead. Ask for a TCPS port.", gone: true } }
+                at = 24
+                d.sdu = read_be(b.view_of(), mut at, 4)?
+                if d.sdu < 512 || d.sdu > 2_097_152 { fail Fault.odd("packets of ${d.sdu} bytes") }
+                d.wide = true
+                at = 33
+                if version >= 318 && b.len() >= 37 && options & 0x400 != 0 && read_be(b.view_of(), mut at, 4)? & 1 != 0 && d.w.shout() {
+                    // The server says so when the urgent byte got lost on the way.
+                    d.loud = true
+                    d.packet(12, 0, [1u8, 0, 2])?
+                }
+                return .None
+            }
+            4 => {
+                at = 4
+                fail ora_refused(std.text.from_utf8_lossy(b.view_of()[std.num.min<u64>(at, b.len())..]))
+            }
+            5 => {
+                let n = read_be(b.view_of(), mut at, 2)?
+                if n > 0 && b.len() >= n + 2 { return .Some(std.text.from_utf8_lossy(b.view_of()[2..n + 2])) }
+                let (_, _, text) = d.next()?
+                return .Some(std.text.from_utf8_lossy(text.view_of()[std.num.min<u64>(2, text.len())..]))
+            }
+            11 => if flags & 8 != 0 && secure is .On | .Check { d.w.unsecure(); d.w.secure_mac(secure is .Check)? }
+            _ => fail Fault.odd("packet ${kind} while connecting")
+        }
+    }
+    fail Fault.lost("The listener keeps asking again")
+}
+
+priv fn ora_refused(text: str) -> Fault {
+    let code = ""
+    if cut_at(text, "(ERR=") is .Some((_, rest)) { if cut_at(rest, ")") is .Some((n, _)) { code = n.clone() } }
+    let words = match code {
+        "12514" | "12505" => "The server has no database by that name"
+        "12516" | "12519" | "12520" => "The server takes no more connections right now"
+        "12528" | "12526" | "12527" => "The database is starting up, or restricted"
+        _ => "The listener refused the connection"
+    }
+    Fault { text: words, hint: if words.starts_with("The listener") { text.clone() } else { "" }, code: if code.len() > 0 { "TNS-${code}" } else { "" }, gone: true }
+}
+
+priv fn OraDb.packet(mut d: OraDb, kind: u64, flags: u64, b: [u8]) needs { Line } fails { Fault } {
+    let out: Vec<u8> = []
+    if d.wide { put_be(mut out, b.len() + 8, 4) } else { put_be(mut out, b.len() + 8, 2); put_be(mut out, 0, 2) }
+    out.push(kind.to_u8())
+    out.push(flags.to_u8())
+    put_be(mut out, 0, 2)
+    put_all(mut out, b)
+    d.w.send(out.view_of())?
+}
+
+/// The next packet: its kind, its flags and what is in it. Taken whole or not at all.
+priv fn OraDb.next(mut d: OraDb) -> (u64, u64, Vec<u8>) needs { Line } fails { Fault } {
+    d.w.need(8)?
+    let at: u64 = 0
+    let size = read_be(d.w.peek(8), mut at, if d.wide { 4 } else { 2 })?
+    if size < 8 || size > 4_194_304 { fail Fault.odd("a packet of ${size} bytes") }
+    d.w.need(size)?
+    let kind = d.w.peek(8)[4].to_u64()
+    let flags = d.w.peek(8)[5].to_u64()
+    let b = d.w.peek(size)[8..].to_vec()
+    d.w.skip(size)
+    (kind, flags, b)
+}
+
+/// Makes sure `n` bytes of the answer are there to read.
+priv fn OraDb.need(mut d: OraDb, n: u64) needs { Line } fails { Fault } {
+    while d.body.len() - d.at < n {
+        let (kind, _, b) = d.next()?
+        match kind {
+            6 => {
+                if b.len() < 2 { fail Fault.odd("an empty packet") }
+                if b.len() == 2 && b[1] & 0x40 != 0 { fail Fault.lost("The server closed the connection") }
+                d.body.push_bytes(b.view_of()[2..])
+            }
+            12 => { d.ready = b.len() > 2 && b[2] == 2; fail Fault.of(MARKER) }
+            // News about the server's health. 9 means that it hears no urgent bytes.
+            14 => if b.len() >= 2 && b[1] == 9 { d.loud = false }
+            _ => fail Fault.odd("packet ${kind}")
+        }
+    }
+}
+
+priv fn OraDb.tidy(mut d: OraDb) {
+    if d.at < 262144 { return }
+    let rest = d.body.view_of()[d.at..].to_vec()
+    d.body.clear()
+    d.body.push_bytes(rest.view_of())
+    d.at = 0
+}
+
+priv fn OraDb.byte(mut d: OraDb) -> u64 needs { Line } fails { Fault } {
+    d.need(1)?
+    d.at += 1
+    d.body.view_of()[d.at - 1].to_u64()
+}
+
+/// A number: how many bytes it takes, then those bytes. The top bit of the first means below zero, which
+/// matters nowhere we look.
+priv fn OraDb.num(mut d: OraDb) -> u64 needs { Line } fails { Fault } {
+    let n = d.byte()? & 127
+    if n > 8 { fail Fault.odd("a number of ${n} bytes") }
+    d.need(n)?
+    read_be(d.body.view_of(), mut d.at, n)?
+}
+
+priv fn OraDb.nums(mut d: OraDb, n: u64) needs { Line } fails { Fault } { for _ in 0..n { let _ = d.num()? } }
+
+priv fn OraDb.some(mut d: OraDb, n: u64) -> Vec<u8> needs { Line } fails { Fault } {
+    if n > 1_000_000_000 { fail Fault.odd("a value of ${n} bytes") }
+    d.need(n)?
+    read_some(d.body.view_of(), mut d.at, n)?.to_vec()
+}
+
+/// A value with its length in front, in pieces when it is long. Nothing for NULL.
+priv fn OraDb.value(mut d: OraDb) -> Option<Vec<u8>> needs { Line } fails { Fault } {
+    let n = d.byte()?
+    if n == 0 || n == 255 { return .None }
+    if n != 254 { return .Some(d.some(n)?) }
+    let out: Vec<u8> = []
+    while true {
+        let part = d.num()?
+        if part == 0 { break }
+        let b = d.some(part)?
+        put_all(mut out, b.view_of())
+    }
+    .Some(out)
+}
+
+/// The same behind a number that is 0 when there is nothing at all.
+priv fn OraDb.sized(mut d: OraDb) -> Vec<u8> needs { Line } fails { Fault } { if d.num()? == 0 { [] } else { d.value()? ?? [] } }
+
+priv fn OraDb.sized_text(mut d: OraDb) -> str needs { Line } fails { Fault } { std.text.from_utf8_lossy(d.sized()?.view_of()) }
+
+/// A number as `num` reads it.
+priv fn put_num(mut out: Vec<u8>, v: u64) {
+    let n: u64 = if v == 0 { 0 } else if v < 256 { 1 } else if v < 65536 { 2 } else if v < 1u64 << 32 { 4 } else { 8 }
+    out.push(n.to_u8())
+    put_be(mut out, v, n)
+}
+
+priv fn put_nums(mut out: Vec<u8>, list: Vec<u64>) { for v in list { put_num(mut out, v) } }
+
+/// Bytes as `value` reads them.
+priv fn put_value(mut out: Vec<u8>, b: [u8]) {
+    if b.len() <= 252 { out.push(b.len().to_u8()); put_all(mut out, b); return }
+    out.push(254)
+    let at: u64 = 0
+    while at < b.len() {
+        let end = std.num.min<u64>(b.len(), at + 32767)
+        put_num(mut out, end - at)
+        put_all(mut out, b[at..end])
+        at = end
+    }
+    put_num(mut out, 0)
+}
+
+priv fn put_pair(mut out: Vec<u8>, name: str, text: str, flag: u64) {
+    for t in [name.clone(), text.clone()] { put_num(mut out, t.len()); if t.len() > 0 { put_value(mut out, t) } }
+    put_num(mut out, flag)
+}
+
+/// The start of a call, with the cursors nobody needs any more in front.
+priv fn OraDb.call(mut d: OraDb, number: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if !d.spent.is_empty() {
+        put_all(mut out, [17u8, 105, d.turn()])
+        out.push(1)
+        put_num(mut out, d.spent.len())
+        for c in d.spent { put_num(mut out, c) }
+        d.spent = []
+    }
+    put_all(mut out, [3u8, number.to_u8(), d.turn()])
+    out
+}
+
+/// Calls are numbered from 1 to 255, over and over.
+priv fn OraDb.turn(mut d: OraDb) -> u8 {
+    d.seq = d.seq % 255 + 1
+    d.seq.to_u8()
+}
+
+/// Sends one call and reads its whole answer. Rows go into `rows`, everything else into `d.got`.
+priv fn OraDb.ask(mut d: OraDb, b: Vec<u8>, what: OraCall, mut rows: Rows) needs { Line } fails { Fault } {
+    let was = std.mem.replace(mut d.got.cols, [])
+    d.got = OraGot { cols: was }
+    d.body.clear()
+    d.at = 0
+    let at: u64 = 0
+    while at < b.len() {
+        let end = std.num.min<u64>(b.len(), at + d.sdu - 10)
+        let part: Vec<u8> = [0u8, 0]
+        put_all(mut part, b.view_of()[at..end])
+        // Half a call cannot be taken back, so stopping waits for the answer.
+        provide { Stop.Never } { d.packet(6, 0, part.view_of())? }
+        at = end
+    }
+    try { d.hear(what, mut rows)? } catch {
+        f => {
+            if f.text == MARKER { provide { Stop.Never } { d.calm()?; d.hear(what, mut rows)? } }
+            else if f.text == "Stopped" { d.halt(what)?; fail Fault { text: "Stopped" } }
+            else { fail f }
+        }
+    }
+    if d.got.code == 0 || d.got.code == 1403 { return }
+    if d.got.cursor != 0 { d.spent.push(d.got.cursor); d.got.cursor = 0 }
+    fail ora_fault(d.got.code, d.got.text, d.got.at)
+}
+
+/// The server broke off its answer. Both sides drop what is under way and it says why.
+priv fn OraDb.calm(mut d: OraDb) needs { Line } fails { Fault } {
+    d.packet(12, 0, [1u8, 0, 2])?
+    while true {
+        let (kind, _, b) = d.next()?
+        if kind == 12 { if b.len() > 2 && b[2] == 2 { d.ready = true }; continue }
+        if !d.ready || kind != 6 || b.len() < 2 { continue }
+        d.body.clear()
+        d.at = 0
+        d.body.push_bytes(b.view_of()[2..])
+        return
+    }
+}
+
+/// Asks the server to stop, and reads until the line is quiet again.
+priv fn OraDb.halt(mut d: OraDb, what: OraCall) needs { Line } fails { Fault } {
+    let patience = d.w.patience_ms
+    d.w.patience_ms = 10000
+    provide { Stop.Never } {
+        if !d.loud || !d.w.shout() { d.packet(12, 0, [1u8, 0, 3])? }
+        while true { let (kind, _, b) = d.next()?; if kind == 12 { d.ready = b.len() > 2 && b[2] == 2; break } }
+        d.calm()?
+        let left = Rows {}
+        d.got = OraGot {}
+        d.hear(what, mut left)?
+    }
+    d.w.patience_ms = patience
+}
+
+priv fn OraDb.hear(mut d: OraDb, what: OraCall, mut rows: Rows) needs { Line } fails { Fault } {
+    while true {
+        d.tidy()
+        let kind = d.byte()?
+        match kind {
+            4 => { d.verdict()?; return }
+            9 => { d.nums(2)?; return }
+            29 => return
+            6 => {
+                let _ = d.byte()?
+                d.nums(4)?
+                let n = d.num()?
+                if n > 0 { let _ = d.byte()?; d.got.bits = d.some(n)? }
+                let _ = d.sized()?
+            }
+            7 => d.row(mut rows)?
+            8 => d.answers(what)?
+            11 => {
+                let _ = d.byte()?
+                let few = d.num()?
+                let binds = d.num()? * 256 + few
+                d.nums(2)?
+                for _ in 0..2u64 { let n = d.num()?; let _ = d.some(n)? }
+                for _ in 0..binds { let _ = d.byte()? }
+            }
+            14 => d.got.data = d.value()? ?? []
+            15 => { let _ = d.num()?; let n = d.num()?; let _ = d.num()?; if n > 0 { let _ = d.value()? } }
+            16 => {
+                let _ = d.value()?
+                d.got.cols = d.describe()?
+                rows = ora_rows(d.got.cols)
+            }
+            19 => { let b: Vec<u8> = [0u8, 0, 19]; d.packet(6, 0, b.view_of())? }
+            21 => { let _ = d.num()?; d.got.bits = d.some((d.got.cols.len() + 7) / 8)? }
+            23 => d.aside()?
+            27 => for _ in 0..d.num()? {
+                let n = d.byte()?
+                let _ = d.some(n)?
+                let cols = d.describe()?
+                let id = d.num()?
+                d.got.more.push((cols, id))
+            }
+            _ => fail Fault.odd("message ${kind}")
+        }
+    }
+}
+
+/// How the call went. An error number of 0 means well, and 1403 that there are no more rows.
+priv fn OraDb.verdict(mut d: OraDb) needs { Line } fails { Fault } {
+    d.nums(6)?
+    let cursor = d.num()?
+    if cursor != 0 { d.got.cursor = cursor }
+    let place = d.num()?
+    for _ in 0..5u64 { let _ = d.byte()? }
+    if d.byte()? & 0x20 != 0 { d.got.broken = true }
+    // The place of a row, and other numbers from the server's own books.
+    d.nums(2)?
+    let _ = d.byte()?
+    d.nums(3)?
+    for _ in 0..2u64 { let _ = d.byte()? }
+    d.nums(2)?
+    let _ = d.sized()?
+    // Errors of many changes at once, which we never ask for.
+    for wide in [2u64, 4] {
+        let n = d.num()?
+        if n == 0 { continue }
+        if n > 65535 { fail Fault.odd("${n} errors") }
+        let first = d.byte()?
+        for _ in 0..n { if first == 254 { let _ = d.num()? }; let _ = d.num()? }
+        if first == 254 { let _ = d.byte()? }
+        let _ = wide
+    }
+    let n = d.num()?
+    if n > 0 { let _ = d.byte()?; for _ in 0..n { let _ = d.num()?; let _ = d.value()?; let _ = d.some(2)? } }
+    d.got.code = d.num()?
+    d.got.count = d.num()?
+    if d.field >= 14 { d.nums(2)? }
+    if d.got.code != 0 {
+        d.got.at = place
+        d.got.text = std.text.from_utf8_lossy((d.value()? ?? []).view_of())
+    }
+}
+
+/// The extra facts behind an answer.
+priv fn OraDb.answers(mut d: OraDb, what: OraCall) needs { Line } fails { Fault } {
+    match what {
+        .Login => for _ in 0..d.num()? {
+            let name = d.sized_text()?
+            let text = d.sized_text()?
+            let extra = d.num()?
+            if name == "AUTH_VFR_DATA" { d.got.verifier = extra }
+            d.got.pairs.push((name, text))
+        }
+        .Lob { size } => { let _ = d.some(size)?; let _ = d.num()? }
+        _ => {
+            let n = d.num()?
+            d.nums(n)?
+            n = d.num()?
+            let _ = d.some(n)?
+            n = d.num()?
+            d.changes(n)?
+            n = d.num()?
+            let _ = d.some(n)?
+        }
+    }
+}
+
+/// Session settings that changed, told without being asked.
+priv fn OraDb.changes(mut d: OraDb, n: u64) needs { Line } fails { Fault } {
+    for _ in 0..n {
+        for _ in 0..2u64 { if d.num()? > 0 { let _ = d.value()? } }
+        let _ = d.num()?
+    }
+}
+
+/// Things the server mentions on the side. All of it is read, to stay in step, and none of it used.
+priv fn OraDb.aside(mut d: OraDb) needs { Line } fails { Fault } {
+    let kind = d.byte()?
+    match kind {
+        1 | 3 => {}
+        2 => { let _ = d.num()?; let _ = d.value()? }
+        4 => {
+            let _ = d.num()?
+            let _ = d.byte()?
+            let n = d.num()?
+            if n > 0 { let _ = d.byte()?; d.changes(n)? }
+            d.nums(3)?
+        }
+        5 => { let _ = d.num()?; let _ = d.byte()?; let n = d.num()?; let _ = d.byte()?; d.changes(n)?; let _ = d.num()? }
+        7 => { let _ = d.sized()? }
+        8 => { let _ = d.num()?; let _ = d.byte()?; d.nums(2)?; let _ = d.byte()?; let _ = d.sized()? }
+        9 => { let _ = d.num()?; let _ = d.byte()? }
+        10 => { let _ = d.num()?; let _ = d.byte()?; d.nums(3)? }
+        _ => fail Fault.odd("note ${kind}")
+    }
+}
+
+priv fn ora_fault(code: u64, text: str, at: u64) -> Fault {
+    let lines: Vec<str> = []
+    for l in text.split("\n") { if l.trim().len() > 0 && !l.starts_with("Help: ") { lines.push(l.trim().clone()) } }
+    let first = if lines.is_empty() { "The statement did not work" } else { lines[0].clone() }
+    // `ORA-00942: table or view …`: the number has a place of its own.
+    if cut_at(first, ": ") is .Some((front, rest)) { if front.starts_with("ORA-") { first = rest.clone() } }
+    let f = Fault { text: first, code: "ORA-${padded(code, 5)}", at: if at > 0 { at + 1 } else { 0 } }
+    if code == 6550 && lines.len() > 1 {
+        // `line 1, column 7:`, and what is wrong on the next line.
+        let words = f.text.replace(",", " ").replace(":", " ").split(" ")
+        let found: Vec<u64> = []
+        for w in words { if whole(w) is .Some(n) { found.push(n) } }
+        if found.len() >= 2 { f.at = (found[0] << 32) | found[1] }
+        f.text = lines[1].clone()
+        lines[1] = ""
+    }
+    let rest: Vec<str> = []
+    for i in 1..lines.len() { if lines[i].len() > 0 { rest.push(lines[i].clone()) } }
+    f.hint = std.text.join(rest, "\n")
+    match code {
+        1017 => { f.text = "The user name or password is wrong"; f.gone = true }
+        28000 => f.gone = true
+        1013 => return Fault { text: "Stopped" }
+        // The session is over: shut down, killed, or idle for too long.
+        28 | 1012 | 1033 | 1034 | 1089 | 1090 | 1092 | 2396 | 3113 | 3114 | 3135 => f.gone = true
+        _ => {}
+    }
+    f
+}
+
+/// What this client can do, by position. Everything else is 0.
+priv fn ora_abilities(field: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(55, 0u8)
+    for p in [(0u64, 6u64), (4, 0xEA), (7, field), (8, 1), (9, 1), (15, 0x29), (16, 0x90), (17, 3), (18, 7), (19, 3), (21, 1), (23, 0xCF), (26, 4), (27, 1), (31, 0x10), (34, 12), (37, 0xB0), (39, 8), (42, 5)] { out[p.0] = p.1.to_u8() }
+    out
+}
+
+/// The kinds of data we know, and the form each should come in.
+priv fn ora_kinds() -> Vec<u8> {
+    let out: Vec<u8> = []
+    // From, to: all of these come as they are.
+    for r in [(1u64, 2u64), (8, 8), (12, 12), (23, 33), (10, 11), (40, 41), (117, 117), (120, 120), (290, 294), (298, 313), (315, 323), (327, 329), (331, 331), (333, 346), (348, 349), (354, 355), (359, 359), (363, 363), (380, 391), (393, 401), (404, 407), (413, 427), (429, 433), (449, 450), (454, 463), (466, 486), (490, 496), (498, 502), (509, 510), (513, 514), (516, 543), (560, 560), (565, 565), (572, 576), (578, 578), (563, 564), (579, 585), (39, 39), (96, 96), (100, 102), (106, 106), (109, 109), (111, 115), (119, 119), (198, 198), (146, 146), (178, 183), (185, 190), (208, 208), (231, 231), (233, 233), (252, 252), (590, 605), (611, 616), (622, 632), (636, 640), (652, 652), (646, 647)] {
+        for k in r.0..r.1 + 1 { for v in [k, k, if k == 2 || k == 12 || k == 27 { 10u64 } else { 1 }, 0] { put_be(mut out, v, 2) } }
+    }
+    // These come as something else.
+    for p in [(3u64, 2u64), (4, 2), (5, 1), (6, 2), (7, 2), (9, 1), (15, 1), (68, 2), (91, 2), (94, 1), (95, 23), (97, 96), (104, 11), (108, 109), (110, 111), (116, 102), (152, 2), (153, 2), (154, 2), (155, 1), (156, 12), (172, 2), (184, 12), (195, 112), (196, 113), (197, 114), (232, 231), (241, 109)] {
+        for v in [p.0, p.1, if p.1 == 2 || p.1 == 12 { 10u64 } else { 1 }, 0] { put_be(mut out, v, 2) }
+    }
+    put_be(mut out, 0, 2)
+    out
+}
+
+/// Both sides say what they can do.
+priv fn OraDb.agree(mut d: OraDb) needs { Line } fails { Fault } {
+    let out: Vec<u8> = [0u8, 0, 1, 6, 0]
+    put_all(mut out, "snom-sql")
+    out.push(0)
+    d.packet(6, 0, out.view_of())?
+    if d.byte()? != 1 { fail Fault.odd("no answer to the greeting") }
+    let _ = d.some(2)?
+    while d.byte()? != 0 {}
+    let _ = d.some(3)?
+    let few = d.some(2)?
+    let _ = d.some((few[0].to_u64() + few[1].to_u64() * 256) * 5)?
+    let size = d.some(2)?
+    let facts = d.some(size[0].to_u64() * 256 + size[1].to_u64())?
+    if facts.len() > 7 {
+        let at = 9 + facts[5].to_u64() + facts[6].to_u64()
+        if at + 2 <= facts.len() { d.national = read_be(facts.view_of(), mut at, 2)? }
+    }
+    let can = d.value()? ?? []
+    if can.len() > 7 { d.field = std.num.min<u64>(d.field, can[7].to_u64()) }
+    let now = d.value()? ?? []
+    if now.len() > 6 && now[6] & 4 != 0 { d.longest = 32767 }
+
+    out = [2u8]
+    // UTF-8 both ways, whatever the database keeps.
+    put_le(mut out, 873, 2)
+    put_le(mut out, 873, 2)
+    out.push(3)
+    put_value(mut out, ora_abilities(d.field).view_of())
+    let running: Vec<u8> = Vec.filled(13, 0u8)
+    running[0] = 2
+    running[6] = 5
+    put_value(mut out, running.view_of())
+    put_all(mut out, ora_kinds().view_of())
+    let packet: Vec<u8> = [0u8, 0]
+    put_all(mut packet, out.view_of())
+    d.packet(6, 0, packet.view_of())?
+    if d.byte()? != 2 { fail Fault.odd("no answer about kinds of data") }
+    while true {
+        let k = d.some(2)?
+        if k[0] == 0 && k[1] == 0 { break }
+        let c = d.some(2)?
+        if c[0] != 0 || c[1] != 0 { let _ = d.some(4)? }
+    }
+}
+
+priv fn OraGot.word(g: OraGot, name: str) -> str {
+    for p in g.pairs { if p.0 == name { return p.1.clone() } }
+    ""
+}
+
+priv fn OraGot.raw(g: OraGot, name: str) -> Vec<u8> { std.enc.hex_decode_vec(g.word(name)) ?? [] }
+
+priv fn hex_up(b: [u8]) -> str { std.text.ascii_upper_str(std.enc.hex_str(b)).clone() }
+
+priv fn stretch(password: [u8], salt: [u8], rounds: u64, n: u64) -> Vec<u8> fails { Fault } {
+    if rounds == 0 || rounds > 10_000_000 { fail Fault.odd("a login of ${rounds} rounds") }
+    try { std.crypto.pbkdf2_hmac_sha512(password, salt, rounds.to_u32(), n)? } catch { _ => fail Fault.odd("a login that cannot be worked out") }
+}
+
+/// What the login sends back, and the key both sides then share.
+pub struct OraProof { session: str, speedy: str = "", key: Vec<u8> }
+
+/// O5LOGON. The server hides half of a key behind the password; we add ours, hidden the same way.
+/// `ours` is random and as long as the server's half.
+pub fn ora_proof(password: [u8], verifier: u64, salt: Vec<u8>, rounds: u64, half: Vec<u8>, ours: Vec<u8>, mix: Vec<u8>, mix_rounds: u64) -> OraProof fails { Fault } {
+    let new = verifier == 0x4815
+    let n: u64 = if new { 32 } else { 24 }
+    let long: Vec<u8> = []
+    let hidden: Vec<u8> = []
+    if new {
+        let seed = salt.clone()
+        put_all(mut seed, "AUTH_PBKDF2_SPEEDY_KEY")
+        long = stretch(password, seed.view_of(), rounds, 64)?
+        let all = long.clone()
+        put_all(mut all, salt.view_of())
+        let h = std.crypto.sha512(all.view_of())
+        for i in 0..32u64 { hidden.push(h[i]) }
+    } else {
+        let all = password.to_vec()
+        put_all(mut all, salt.view_of())
+        for x in std.crypto.sha1(all.view_of()) { hidden.push(x) }
+        for _ in 0..4u64 { hidden.push(0) }
+    }
+    let theirs = aes_open(hidden.view_of(), half.view_of())
+    if theirs.len() < n || ours.len() != theirs.len() { fail Fault.odd("a login key of ${theirs.len()} bytes") }
+    let session = hex_up(aes_seal(hidden.view_of(), ours.view_of()).view_of()[0..ours.len()])
+    let key: Vec<u8> = []
+    if theirs.len() == 48 {
+        let x: Vec<u8> = []
+        for i in 16..40u64 { x.push(theirs[i] ^ ours[i]) }
+        for b in std.crypto.md5(x.view_of()[0..16]) { key.push(b) }
+        for b in std.crypto.md5(x.view_of()[16..]) { key.push(b) }
+        key.truncate(n)
+    } else {
+        let both: Vec<u8> = []
+        put_all(mut both, ours.view_of()[0..n])
+        put_all(mut both, theirs.view_of()[0..n])
+        key = stretch(hex_up(both.view_of()), mix.view_of(), mix_rounds, n)?
+    }
+    let speedy = ""
+    if new {
+        // Any 16 bytes do in front; ours are already random.
+        let salted = ours.view_of()[0..16].to_vec()
+        put_all(mut salted, long.view_of())
+        speedy = hex_up(aes_seal(key.view_of(), salted.view_of()).view_of()[0..80])
+    }
+    OraProof { session, speedy, key }
+}
+
+priv fn OraDb.login(mut d: OraDb, p: Profile, password: str) needs { Line } fails { Fault } {
+    // `sys as sysdba`, the way every Oracle tool takes it. `sys` cannot come in otherwise.
+    let user = p.user.trim().clone()
+    let mode: u64 = 1
+    let low = std.text.ascii_lower_str(user).clone()
+    if cut_last(low, " as ") is .Some((name, role)) {
+        mode |= match role.trim() { "sysdba" => 0x20, "sysoper" => 0x40, "sysasm" => 0x400000, "sysbackup" => 0x1000000, "sysdg" => 0x2000000, "syskm" => 0x4000000, _ => 0 }
+        user = user[0..name.len()].trim().clone()
+    } else if low == "sys" { mode |= 0x20 }
+    let out = d.login_head(118, user, mode, 5)
+    for x in [("AUTH_TERMINAL", "unknown"), ("AUTH_PROGRAM_NM", "snom-sql"), ("AUTH_MACHINE", "snom-sql"), ("AUTH_PID", "1"), ("AUTH_SID", "snom-sql")] { put_pair(mut out, x.0, x.1, 0) }
+    d.ask(out, .Login, mut Rows {})?
+    let verifier = d.got.verifier
+    if verifier != 0x4815 && verifier != 0xB152 && verifier != 0x1B25 { fail Fault { text: "The server wants a login method this app does not know", hint: "The password was set before Oracle 11g. Setting it again fixes that.", gone: true } }
+    let half = d.got.raw("AUTH_SESSKEY")
+    let random = try { std.sys.Random.bytes(half.len() + 16)? } catch { _ => fail Fault.lost("The Mac gave no random numbers") }
+    let ours = random.view_of()[16..].to_vec()
+    let proof = ora_proof(password, verifier, d.got.raw("AUTH_VFR_DATA"), whole(d.got.word("AUTH_PBKDF2_VGEN_COUNT")) ?? 0, half, ours, d.got.raw("AUTH_PBKDF2_CSK_SALT"), whole(d.got.word("AUTH_PBKDF2_SDER_COUNT")) ?? 0)?
+    let salted = random.view_of()[0..16].to_vec()
+    put_all(mut salted, password)
+    out = d.login_head(115, user, mode | 0x100, if proof.speedy.len() > 0 { 7 } else { 6 })
+    put_pair(mut out, "AUTH_SESSKEY", proof.session, 1)
+    if proof.speedy.len() > 0 { put_pair(mut out, "AUTH_PBKDF2_SPEEDY_KEY", proof.speedy, 0) }
+    put_pair(mut out, "AUTH_PASSWORD", hex_up(aes_seal(proof.key.view_of(), salted.view_of()).view_of()), 0)
+    put_pair(mut out, "SESSION_CLIENT_CHARSET", "873", 0)
+    put_pair(mut out, "SESSION_CLIENT_DRIVER_NAME", "snom-sql", 0)
+    put_pair(mut out, "SESSION_CLIENT_VERSION", "318767104", 0)
+    put_pair(mut out, "AUTH_ALTER_SESSION", "ALTER SESSION SET TIME_ZONE='+00:00'\0", 1)
+    d.ask(out, .Login, mut Rows {})?
+    // The server proves that it knew the password too.
+    let back = aes_open(proof.key.view_of(), d.got.raw("AUTH_SVR_RESPONSE").view_of())
+    if back.len() < 32 || back.view_of()[16..32].to_vec() != bytes_of("SERVER_TO_CLIENT") { fail Fault.lost("The server could not prove that it knows the password") }
+    d.version = ora_version(whole(d.got.word("AUTH_VERSION_NO")) ?? 0, d.field)
+}
+
+/// `19.3.0.0.0` from one number. The parts got other sizes with version 18.
+priv fn ora_version(v: u64, field: u64) -> str {
+    if field >= 11 { "${v >> 24 & 255}.${v >> 16 & 255}.${v >> 12 & 15}.${v >> 4 & 255}.${v & 15}" } else { "${v >> 24 & 255}.${v >> 20 & 15}.${v >> 12 & 15}.${v >> 8 & 15}.${v & 15}" }
+}
+
+priv fn OraDb.login_head(mut d: OraDb, number: u64, user: str, mode: u64, pairs: u64) -> Vec<u8> {
+    let out = d.call(number)
+    out.push(if user.len() > 0 { 1 } else { 0 })
+    put_num(mut out, user.len())
+    put_num(mut out, mode)
+    out.push(1)
+    put_num(mut out, pairs)
+    out.push(1)
+    out.push(1)
+    if user.len() > 0 { put_value(mut out, user) }
+    out
+}
+
+pub fn OraDb.run(mut d: OraDb, sql: str, args: Vec<Option<str>>, limit: u64) -> Outcome needs { Line } fails { Fault } {
+    let first = first_word(sql)
+    let text = sql.trim().clone()
+    let block = first == "begin" || first == "declare" || first == "call"
+    // SQL*Plus's shorthand for a block of one call.
+    if first == "exec" || first == "execute" {
+        if text.ends_with(";") { text = text[0..text.len() - 1].clone() }
+        text = "BEGIN ${text[first.len()..].trim()}; END;"
+        block = true
+    }
+    let done = Outcome { sql: sql.clone(), note: "Done" }
+    // PL/SQL needs its last semicolon, and SQL may not have one.
+    let code = first == "begin" || first == "declare" || ora_makes_code(text)
+    if code && !text.ends_with(";") { text = "${text};" }
+    while !code && text.ends_with(";") { text = text[0..text.len() - 1].trim().clone() }
+    if first == "commit" || first == "rollback" && !std.text.ascii_lower_str(text).contains(" to ") {
+        d.ask(d.call(if first == "commit" { 14 } else { 15 }), .Plain, mut Rows {})?
+        d.own = false
+        return done
+    }
+    let got = try { d.go(text, first, block, args, limit)? } catch { f => { fire_place(mut f, sql); fail f } }
+    if first == "set" && std.text.ascii_lower_str(text).contains("transaction") { d.own = true }
+    got.sql = sql.clone()
+    got
+}
+
+/// Whether a statement makes PL/SQL, which ends in a semicolon of its own.
+pub fn ora_makes_code(sql: str) -> bool {
+    let words: Vec<str> = []
+    for p in lex(sql, .Oracle) {
+        if p.part is .Keyword | .Word { words.push(lower_part(sql, p)) }
+        if words.len() > 6 { break }
+    }
+    if words.is_empty() || words[0] != "create" { return false }
+    for w in words {
+        if w == "procedure" || w == "function" || w == "package" || w == "trigger" || w == "type" || w == "library" { return true }
+        if w == "table" || w == "view" || w == "index" || w == "user" { return false }
+    }
+    false
+}
+
+priv fn OraDb.go(mut d: OraDb, sql: str, first: str, block: bool, args: Vec<Option<str>>, limit: u64) -> Outcome needs { Line } fails { Fault } {
+    let query = first == "select" || first == "with"
+    let got = Outcome {}
+    let want = if limit > 0 { std.num.min<u64>(limit + 1, 500) } else { 500 }
+    d.got.cols = []
+    // Parse and run; then: ask for rows, commit, take values.
+    let options: u64 = 0x21 | (if block { 0 } else { 0x8000 }) | (if query { 0x40 } else if d.own { 0 } else { 0x100 })
+    if !args.is_empty() { options |= if block { 0x408 } else { 8 } }
+    let out = d.execute(options, 0, if query { want } else { 1 }, sql, query, args.len(), 0)
+    d.put_args(mut out, args)
+    d.ask(out, .Run, mut got.rows)?
+    if query {
+        d.rest(mut got.rows, want, limit)?
+        return got
+    }
+    if d.got.cursor != 0 { d.spent.push(d.got.cursor) }
+    if first == "insert" || first == "update" || first == "delete" || first == "merge" { got.changed = .Some(d.got.count) }
+    got.note = if d.got.broken { d.complaint()? } else { "Done" }
+    if block {
+        let more = std.mem.replace(mut d.got.more, [])
+        for m in more {
+            let rows = ora_rows(m.0)
+            d.got = OraGot { cols: m.0.clone(), cursor: m.1 }
+            d.rest(mut rows, want, limit)?
+            if got.rows.width() == 0 { got.rows = move rows } else { got.rest.push(move rows) }
+        }
+        // Whatever the block printed with DBMS_OUTPUT.
+        let said = Rows {}
+        d.got.cols = []
+        d.ask(d.execute(0x8061, 0, 2, SAID, true, 0, 0), .Run, mut said)?
+        d.rest(mut said, 2, 1)?
+        if said.cell(0, 0).len() > 0 { got.note = said.cell(0, 0).trim().clone() }
+    }
+    got
+}
+
+/// Gathers what DBMS_OUTPUT holds. A query can carry a function of its own, so nothing has to be installed.
+priv const SAID: str = "WITH FUNCTION snom_said RETURN CLOB IS c CLOB; l VARCHAR2(32767); s INTEGER; BEGIN LOOP DBMS_OUTPUT.GET_LINE(l, s); EXIT WHEN s <> 0; c := c || l || CHR(10); END LOOP; RETURN c; END; SELECT snom_said() FROM dual"
+
+/// What is wrong with the code that was just made.
+priv fn OraDb.complaint(mut d: OraDb) -> str needs { Line } fails { Fault } {
+    let rows = Rows {}
+    d.got.cols = []
+    d.ask(d.execute(0x8061, 0, 10, "SELECT e.name, e.line, e.position, e.text FROM user_errors e WHERE e.attribute = 'ERROR' AND (e.name, e.type) = (SELECT object_name, object_type FROM user_objects WHERE status = 'INVALID' ORDER BY last_ddl_time DESC FETCH FIRST 1 ROW ONLY) ORDER BY e.sequence", true, 0, 0), .Run, mut rows)?
+    d.rest(mut rows, 10, 10)?
+    let out: Vec<str> = ["Made, but it does not compile"]
+    for i in 0..rows.count() { out.push("${rows.cell(i, 0)}, line ${rows.cell(i, 1)}: ${rows.cell(i, 3).trim()}") }
+    std.text.join(out, "\n")
+}
+
+/// Fetches from the open cursor until the limit or the end, then lets go of it.
+priv fn OraDb.rest(mut d: OraDb, mut rows: Rows, want: u64, limit: u64) needs { Line } fails { Fault } {
+    let cursor = d.got.cursor
+    let cols = d.got.cols.clone()
+    let ended = d.got.code == 1403
+    // Long values come as pointers unless they are asked for in full.
+    if !ended && cols.any({ c => c.type == O_CLOB || c.type == O_BLOB || c.type == O_JSON || c.type == O_VECTOR }) {
+        let out = d.execute(0x8010, cursor, want, "", true, 0, cols.len())
+        for i in 0..cols.len() {
+            let c = cols[i].clone()
+            match c.type {
+                O_CLOB | O_VECTOR => { cols[i].type = O_LONG; cols[i].form = 1; cols[i].size = LONG_SIZE }
+                O_BLOB => { cols[i].type = O_LONG_RAW; cols[i].form = 0; cols[i].size = LONG_SIZE }
+                _ => {}
+            }
+            // JSON is binary, but the server writes it out for whoever asks for a CLOB.
+            put_col(mut out, if cols[i].type == O_JSON { OraCol { type: O_CLOB, form: 1, size: 4000 } } else { cols[i].clone() })
+        }
+        d.got.cols = cols.clone()
+        d.ask(out, .Run, mut rows)?
+        ended = d.got.code == 1403
+    }
+    d.near(mut rows)?
+    while !ended && !(limit > 0 && rows.count() > limit) {
+        let out = d.call(5)
+        let ask = if limit > 0 { std.num.min<u64>(limit + 1 - rows.count(), 500) } else { 500 }
+        put_nums(mut out, [cursor, ask])
+        d.got.cols = cols.clone()
+        d.ask(out, .Run, mut rows)?
+        ended = d.got.code == 1403
+        d.near(mut rows)?
+    }
+    if cursor != 0 { d.spent.push(cursor) }
+    if limit > 0 && rows.count() > limit { rows.cut(limit); rows.more = true }
+}
+
+/// The long call that does everything: parse, take values, run, describe, fetch.
+priv fn OraDb.execute(mut d: OraDb, options: u64, cursor: u64, want: u64, sql: str, query: bool, args: u64, defines: u64) -> Vec<u8> {
+    let out = d.call(94)
+    put_nums(mut out, [options, cursor])
+    out.push(if cursor == 0 { 1 } else { 0 })
+    put_num(mut out, sql.len())
+    out.push(1)
+    put_num(mut out, 13)
+    out.push(0)
+    out.push(0)
+    put_nums(mut out, [0, want, LONG_SIZE])
+    out.push(if args > 0 { 1 } else { 0 })
+    put_num(mut out, args)
+    for _ in 0..5u64 { out.push(0) }
+    out.push(if defines > 0 { 1 } else { 0 })
+    put_num(mut out, defines)
+    put_num(mut out, 0)
+    // Pointers to things we never send.
+    put_all(mut out, [0u8, 1, 0, 0, 0, 0, 0, 0, 0, 0])
+    if d.field >= 8 { put_all(mut out, [0u8, 0, 0, 0, 0]) }
+    if d.field >= 9 { put_all(mut out, [0u8, 0]) }
+    if cursor == 0 { put_value(mut out, sql); put_num(mut out, 1) } else { put_num(mut out, 0) }
+    // Blocks may hand back results of their own: 0x8000.
+    put_nums(mut out, [if !query { 1 } else if cursor == 0 { 0 } else { want }, 0, 0, 0, 0, 0, if query { 1 } else { 0 }, 0, if cursor == 0 { 0x8000 } else { 0 }, 0, 0, 0])
+    out
+}
+
+/// The description of a column or a value.
+priv fn put_col(mut out: Vec<u8>, c: OraCol) {
+    out.push(c.type.to_u8())
+    out.push(1)
+    out.push(0)
+    out.push(0)
+    put_nums(mut out, [c.size, 0, if c.type == O_CLOB || c.type == O_BLOB { 0x2000000 } else { 0 }, 0, 0, if c.form != 0 { 873 } else { 0 }])
+    out.push(c.form.to_u8())
+    put_nums(mut out, [if c.type == O_CLOB { 33554432 } else { 0 }, 0])
+}
+
+/// Everything goes as text. Oracle reads it as the type it needs.
+priv fn OraDb.put_args(d: OraDb, mut out: Vec<u8>, args: Vec<Option<str>>) {
+    if args.is_empty() { return }
+    for a in args {
+        let n = if a is .Some(t) { t.len() } else { 0 }
+        // CHAR compares with CHAR columns as well as the rest, but holds little.
+        put_col(mut out, OraCol { type: if n <= 2000 { O_CHAR } else if n <= d.longest { O_TEXT } else { O_LONG }, form: 1, size: std.num.max<u64>(n, 1) })
+    }
+    out.push(7)
+    // The long ones go last, whatever their place.
+    for long in [false, true] {
+        for a in args {
+            if a is .Some(t) { if (t.len() > d.longest) == long { put_value(mut out, t) } } else if !long { out.push(0) }
+        }
+    }
+}
+
+priv fn OraDb.describe(mut d: OraDb) -> Vec<OraCol> needs { Line } fails { Fault } {
+    let _ = d.num()?
+    let n = d.num()?
+    if n > 0 { let _ = d.byte()? }
+    let out: Vec<OraCol> = []
+    for _ in 0..n {
+        let c = OraCol { type: d.byte()? }
+        let _ = d.byte()?
+        c.precision = signed(d.byte()?, 1)
+        c.scale = signed(d.byte()?, 1)
+        c.size = d.num()?
+        d.nums(2)?
+        let _ = d.sized()?
+        d.nums(2)?
+        c.form = d.byte()?
+        c.max = d.num()?
+        if d.field >= 8 { let _ = d.num()? }
+        let _ = d.byte()?
+        let _ = d.byte()?
+        c.name = d.sized_text()?
+        c.owner = d.sized_text()?
+        c.object = d.sized_text()?
+        d.nums(2)?
+        out.push(c)
+    }
+    let _ = d.sized()?
+    d.nums(4)?
+    let _ = d.sized()?
+    out
+}
+
+priv fn ora_rows(cols: Vec<OraCol>) -> Rows {
+    let heads: Vec<Column> = []
+    for c in cols { heads.push(Column { name: c.name.clone(), type_name: c.word(), kind: c.kind() }) }
+    Rows.new(move heads)
+}
+
+pub fn OraCol.word(c: OraCol) -> str {
+    let n = if c.form == 2 { "N" } else { "" }
+    match c.type {
+        O_TEXT => "${n}VARCHAR2(${c.max})", O_CHAR => "${n}CHAR(${c.max})", O_CLOB => "${n}CLOB", O_BLOB => "BLOB", O_BFILE => "BFILE"
+        O_NUMBER => if c.scale == -127 && c.precision > 0 { "FLOAT(${c.precision})" } else if c.precision == 0 { "NUMBER" } else if c.scale == 0 { "NUMBER(${c.precision})" } else { "NUMBER(${c.precision},${c.scale})" }
+        O_LONG => "LONG", O_LONG_RAW => "LONG RAW", O_RAW => "RAW(${c.size})", O_ROWID => "ROWID", O_UROWID => "UROWID"
+        O_DATE => "DATE", 180 => "TIMESTAMP(${c.scale})", 181 => "TIMESTAMP(${c.scale}) WITH TIME ZONE", 231 => "TIMESTAMP(${c.scale}) WITH LOCAL TIME ZONE"
+        182 => "INTERVAL YEAR TO MONTH", 183 => "INTERVAL DAY TO SECOND", 100 => "BINARY_FLOAT", 101 => "BINARY_DOUBLE", O_BOOL => "BOOLEAN"
+        O_JSON => "JSON", O_VECTOR => "VECTOR", O_CURSOR => "CURSOR", O_OBJECT => c.object.clone()
+        _ => "type ${c.type}"
+    }
+}
+
+priv fn OraCol.kind(c: OraCol) -> u8 {
+    match c.type { O_NUMBER | 100 | 101 => NUMBER, O_DATE | 180 | 181 | 231 => TIME, O_BLOB | O_RAW | O_LONG_RAW => BYTES, O_BOOL => BOOL, O_JSON | O_VECTOR => JSON, _ => TEXT }
+}
+
+priv fn OraDb.row(mut d: OraDb, mut rows: Rows) needs { Line } fails { Fault } {
+    let width = d.got.cols.len()
+    let bits = std.mem.replace(mut d.got.bits, [])
+    for i in 0..width {
+        if i / 8 < bits.len() && bits[i / 8] & (1u8 << (i % 8).to_u8()) == 0 && rows.kinds.len() >= width {
+            // The same as in the row above.
+            let row = rows.kinds.len() / width - 1
+            if rows.is_null(row, i) { rows.put_null() } else { let b = rows.bytes(row, i).to_vec(); rows.put(rows.kind(row, i), b.view_of()) }
+            continue
+        }
+        d.cell(d.got.cols[i], mut rows)?
+    }
+}
+
+priv fn OraDb.cell(mut d: OraDb, c: OraCol, mut rows: Rows) needs { Line } fails { Fault } {
+    match c.type {
+        // A column that can only be NULL sends nothing at all.
+        _ if c.size == 0 && c.type != O_LONG && c.type != O_LONG_RAW && c.type != O_UROWID && c.type != O_OBJECT && c.type != O_CURSOR => rows.put_null()
+        O_ROWID => {
+            let n = d.byte()?
+            if n == 0 || n == 255 { rows.put_null(); return }
+            let file = d.num()?
+            let part = d.num()?
+            let _ = d.byte()?
+            let block = d.num()?
+            rows.put_str(TEXT, rowid_text(file, part, block, d.num()?))
+        }
+        O_UROWID => {
+            if d.value()? is .None { rows.put_null(); return }
+            let b = d.value()? ?? []
+            let at: u64 = 1
+            if b.len() >= 13 && b[0] == 1 {
+                let v = b.view_of()
+                rows.put_str(TEXT, rowid_text(read_be(v, mut at, 4)?, read_be(v, mut at, 2)?, read_be(v, mut at, 4)?, read_be(v, mut at, 2)?))
+            } else { rows.put_str(TEXT, "*${b64(b.view_of()[std.num.min<u64>(1, b.len())..])}") }
+        }
+        O_CURSOR => {
+            let _ = d.byte()?
+            let _ = d.describe()?
+            let id = d.num()?
+            if id != 0 { d.spent.push(id) }
+            rows.put_str(TEXT, "(cursor)")
+        }
+        O_OBJECT => d.object(c, mut rows)?
+        O_BFILE => { if d.num()? == 0 { rows.put_null() } else { let _ = d.value()?; rows.put_str(TEXT, "(file)") } }
+        O_CLOB | O_BLOB => {
+            if d.num()? == 0 { rows.put_null(); return }
+            d.nums(2)?
+            let place = d.value()? ?? []
+            d.got.far.push((rows.kinds.len(), place))
+            rows.put_null()
+        }
+        O_JSON => {
+            if d.num()? == 0 { rows.put_null(); d.nums(2)?; return }
+            d.nums(2)?
+            // Written with two bytes to a letter, unless the database keeps one byte to a letter.
+            let wide = d.byte()? != 0
+            if wide { let _ = d.num()? }
+            let _ = d.byte()?
+            let b = d.value()? ?? []
+            if wide {
+                let text = std.bytes.Bytes.new()
+                push_utf16_be(mut text, b.view_of())
+                rows.put(JSON, text.view_of())
+            } else { rows.put(JSON, b.view_of()) }
+            let _ = d.value()?
+            d.nums(2)?
+        }
+        O_LONG | O_LONG_RAW => {
+            if d.value()? is .Some(b) { if c.type == O_LONG { rows.put(c.kind(), b.view_of()) } else { rows.put_bytes(b.view_of()) } } else { rows.put_null() }
+            d.nums(2)?
+        }
+        _ => {
+            // Most values are short and already here, so they are read where they lie.
+            let n = d.byte()?
+            if n == 0 || n == 255 { rows.put_null(); return }
+            if n < 254 {
+                d.need(n)?
+                ora_put(c, d.body.view_of()[d.at..d.at + n], d.national, mut rows)?
+                d.at += n
+                return
+            }
+            d.at -= 1
+            let b = d.value()? ?? []
+            ora_put(c, b.view_of(), d.national, mut rows)?
+        }
+    }
+}
+
+/// XML comes as an object that holds text, or says where the text is kept. Of other objects only the name shows.
+priv fn OraDb.object(mut d: OraDb, c: OraCol, mut rows: Rows) needs { Line } fails { Fault } {
+    for _ in 0..3u64 { let _ = d.sized()? }
+    let _ = d.num()?
+    let n = d.num()?
+    let _ = d.num()?
+    if n == 0 { rows.put_null(); return }
+    let raw = d.value()? ?? []
+    if c.object != "XMLTYPE" { rows.put_str(TEXT, "(${c.object})"); return }
+    let b = raw.view_of()
+    let at: u64 = 2
+    if read_be(b, mut at, 1)? == 254 { at += 4 }
+    if b[0] & 4 == 0 {
+        let skip = read_be(b, mut at, 1)?
+        if skip == 254 { skip = read_be(b, mut at, 4)? }
+        let _ = read_some(b, mut at, skip)?
+    }
+    at += 1
+    let flags = read_be(b, mut at, 4)?
+    if flags & 0x100000 != 0 { at += 4 }
+    let left = b[std.num.min<u64>(at, b.len())..]
+    if flags & 4 != 0 { rows.put(TEXT, left); return }
+    d.got.far.push((rows.kinds.len(), left.to_vec()))
+    rows.put_null()
+}
+
+/// Brings in the values that were only pointed at.
+priv fn OraDb.near(mut d: OraDb, mut rows: Rows) needs { Line } fails { Fault } {
+    if d.got.far.is_empty() { return }
+    let code = d.got.code
+    let far = std.mem.replace(mut d.got.far, [])
+    let full = Rows.new(rows.cols.clone())
+    let next: u64 = 0
+    let width = rows.width()
+    for i in 0..rows.kinds.len() {
+        if next < far.len() && far[next].0 == i {
+            let place = far[next].1.clone()
+            next += 1
+            let out = d.call(96)
+            out.push(1)
+            put_num(mut out, place.len())
+            out.push(0)
+            put_nums(mut out, [0, 0, 0])
+            put_all(mut out, [0u8, 0, 0])
+            // 2 reads, from the first character, as many as there are.
+            put_num(mut out, 2)
+            put_all(mut out, [0u8, 0])
+            put_nums(mut out, [1, 0])
+            put_all(mut out, [1u8, 0, 0, 0, 0, 0, 0])
+            put_all(mut out, place.view_of())
+            put_num(mut out, LONG_SIZE)
+            d.ask(out, .Lob { size: place.len() }, mut Rows {})?
+            let b = std.mem.replace(mut d.got.data, [])
+            if rows.cols[i % width].kind == BYTES { full.put_bytes(b.view_of()) }
+            else if place.len() > 7 && place[6] & 0x80 != 0 {
+                let text = std.bytes.Bytes.new()
+                if place[7] & 0x40 != 0 { push_utf16(mut text, b.view_of()) } else { push_utf16_be(mut text, b.view_of()) }
+                full.put(TEXT, text.view_of())
+            } else { full.put(TEXT, b.view_of()) }
+            continue
+        }
+        if rows.is_null(i / width, i % width) { full.put_null() } else { full.put(rows.kinds[i], rows.bytes(i / width, i % width)) }
+    }
+    rows = move full
+    d.got.code = code
+}
+
+priv fn push_utf16_be(mut out: std.bytes.Bytes, b: [u8]) {
+    let turned: Vec<u8> = []
+    for i in 0..b.len() / 2 { turned.push(b[i * 2 + 1]); turned.push(b[i * 2]) }
+    push_utf16(mut out, turned.view_of())
+}
+
+priv const B64: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+/// `AAAR3sAAEAAAACXAAA`: object, file, block and row, six bits to a letter.
+pub fn rowid_text(object: u64, file: u64, block: u64, row: u64) -> str {
+    let out: Vec<u8> = []
+    for p in [(object, 6u64), (file, 3), (block, 6), (row, 3)] { for i in 0..p.1 { out.push(B64.byte((p.0 >> ((p.1 - 1 - i) * 6)) & 63)) } }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn b64(b: [u8]) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let left = std.num.min<u64>(b.len() - i, 3)
+        let v: u64 = 0
+        for k in 0..3u64 { v = (v << 8) | (if k < left { b[i + k].to_u64() } else { 0 }) }
+        for k in 0..left + 1 { out.push(B64.byte((v >> (18 - k * 6)) & 63)) }
+        i += 3
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Oracle's own decimal: an exponent, then two digits to a byte. Numbers below zero are written backwards.
+pub fn ora_number(b: [u8]) -> str {
+    if b.len() == 0 { return "0" }
+    let up = b[0] & 0x80 != 0
+    if b.len() == 1 { return if up { "0" } else { "-1E126" } }
+    let power = (if up { b[0].to_i64() } else { 255 - b[0].to_i64() }) - 193
+    let end = if !up && b[b.len() - 1] == 102 { b.len() - 1 } else { b.len() }
+    let digits = ""
+    for i in 1..end { let v = if up { b[i].to_i64() - 1 } else { 101 - b[i].to_i64() }; digits = "${digits}${two(std.num.max<i64>(v, 0).to_u64() % 100)}" }
+    // Digits after the point; below zero there are that many zeros missing at the end.
+    let scale = digits.len().to_i64() - (power + 1) * 2
+    while digits.len() > 1 && digits.starts_with("0") { digits = digits[1..].clone() }
+    while scale < 0 { digits = "${digits}0"; scale += 1 }
+    while scale > 0 && digits.len() > 1 && digits.ends_with("0") { digits = digits[0..digits.len() - 1].clone(); scale -= 1 }
+    point_text(digits, scale, !up)
+}
+
+pub fn ora_put(c: OraCol, b: [u8], national: u64, mut rows: Rows) fails { Fault } {
+    let at: u64 = 0
+    match c.type {
+        O_TEXT | O_CHAR => if c.form == 2 && national == 2000 {
+            let text = std.bytes.Bytes.new()
+            push_utf16_be(mut text, b)
+            rows.put(TEXT, text.view_of())
+        } else { rows.put(TEXT, b) }
+        O_NUMBER | 3 => rows.put_str(NUMBER, ora_number(b))
+        // Turned around so that they sort as bytes.
+        100 => { let v = read_be(b, mut at, 4)?; rows.put_str(NUMBER, "${f32.from_bits((if v >> 31 != 0 { v & 0x7FFFFFFF } else { v ^ 0xFFFFFFFF }).to_u32())}") }
+        101 => { let v = read_be(b, mut at, 8)?; rows.put_str(NUMBER, "${f64.from_bits(if v >> 63 != 0 { v & 0x7FFFFFFFFFFFFFFF } else { v ^ 0xFFFFFFFFFFFFFFFF })}") }
+        O_DATE | 180 | 181 | 231 => rows.put_str(TIME, ora_time(b, c.type)?)
+        182 => {
+            let years = read_be(b, mut at, 4)?.to_i64() - 0x80000000
+            let months = read_be(b, mut at, 1)?.to_i64() - 60
+            let minus = years < 0 || months < 0
+            rows.put_str(TEXT, "${if minus { "-" } else { "+" }}${two(years.abs().to_u64())}-${two(months.abs().to_u64())}")
+        }
+        183 => {
+            let days = read_be(b, mut at, 4)?.to_i64() - 0x80000000
+            let clock: u64 = 0
+            let minus = days < 0
+            for _ in 0..3u64 { let v = read_be(b, mut at, 1)?.to_i64() - 60; if v < 0 { minus = true }; clock = clock * 60 + v.abs().to_u64() }
+            let part = read_be(b, mut at, 4)?.to_i64() - 0x80000000
+            if part < 0 { minus = true }
+            rows.put_str(TEXT, "${if minus { "-" } else { "+" }}${two(days.abs().to_u64())} ${clock_text(clock * 1_000_000_000 + part.abs().to_u64(), 9)}")
+        }
+        O_BOOL => rows.put_str(BOOL, if b.len() > 0 && b[b.len() - 1] == 1 { "true" } else { "false" })
+        O_RAW => rows.put_bytes(b)
+        _ => rows.put_bytes(b)
+    }
+}
+
+/// A century, a year, a month and a day, each moved a little so that no byte is ever 0.
+priv fn ora_time(b: [u8], type: u64) -> str fails { Fault } {
+    if b.len() < 7 { fail Fault.odd("a date of ${b.len()} bytes") }
+    let year = (b[0].to_i64() - 100) * 100 + b[1].to_i64() - 100
+    let month = b[2].to_u64()
+    let day = b[3].to_u64()
+    let clock = (b[4].to_u64() - 1) * 3600 + (b[5].to_u64() - 1) * 60 + b[6].to_u64() - 1
+    let part: u64 = 0
+    let at: u64 = 7
+    if b.len() >= 11 { part = read_be(b, mut at, 4)? }
+    let tail = ""
+    if type == 231 { tail = " +00:00" }
+    if type == 181 {
+        tail = " +00:00"
+        // A zone known by name has no offset here, so the time stays in UTC, which it was sent in.
+        if b.len() >= 13 && b[11] & 0x80 == 0 && b[11] != 0 {
+            let shift = (b[11].to_i64() - 20) * 60 + b[12].to_i64() - 60
+            let all = days_from(year, month.to_i64(), day.to_i64()) * 1440 + (clock / 60).to_i64() + shift
+            let days = if all >= 0 { all / 1440 } else { (all - 1439) / 1440 }
+            let left = (all - days * 1440).to_u64() * 60 + clock % 60
+            let off = shift.abs().to_u64()
+            return "${day_text(days)} ${clock_text(left * 1_000_000_000 + part, 9)} ${if shift < 0 { "-" } else { "+" }}${two(off / 60)}:${two(off % 60)}"
+        }
+    }
+    "${if year < 0 { "-" } else { "" }}${padded(year.abs().to_u64(), 4)}-${two(month)}-${two(day)} ${clock_text(clock * 1_000_000_000 + part, 9)}${tail}"
+}
+
+pub fn Db.ora_things(mut d: Db) -> Vec<Thing> needs { Line } fails { Fault } {
+    // A materialized view is also listed as a table of the same name.
+    let r = d.run("SELECT o.owner, o.object_name, MAX(CASE o.object_type WHEN 'TABLE' THEN 1 WHEN 'VIEW' THEN 2 ELSE 3 END), MAX(t.num_rows) FROM all_objects o LEFT JOIN all_tables t ON t.owner = o.owner AND t.table_name = o.object_name WHERE o.object_type IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW') AND o.oracle_maintained = 'N' AND o.generated = 'N' AND o.secondary = 'N' AND o.object_name NOT LIKE 'BIN$$%' AND (t.nested IS NULL OR t.nested = 'NO') GROUP BY o.owner, o.object_name ORDER BY 1, 2", [], 0)?
+    let out: Vec<Thing> = []
+    for i in 0..r.rows.count() {
+        let sort: Sort = match r.rows.cell(i, 2) { "2" => .View, "3" => .Stored, _ => .Table }
+        out.push(Thing { schema: r.rows.cell(i, 0), name: r.rows.cell(i, 1), sort, about: whole(r.rows.cell(i, 3)) })
+    }
+    out
+}
+
+/// The type of a column, from the system views.
+priv const ORA_TYPE: str = "CASE WHEN c.data_type IN ('VARCHAR2', 'CHAR') THEN c.data_type || '(' || CASE c.char_used WHEN 'C' THEN c.char_length || ' CHAR' ELSE TO_CHAR(c.data_length) END || ')' WHEN c.data_type IN ('NVARCHAR2', 'NCHAR') THEN c.data_type || '(' || c.char_length || ')' WHEN c.data_type = 'RAW' THEN 'RAW(' || c.data_length || ')' WHEN c.data_type = 'FLOAT' THEN 'FLOAT(' || c.data_precision || ')' WHEN c.data_type = 'NUMBER' AND c.data_scale IS NOT NULL AND c.data_precision IS NULL THEN 'NUMBER(*,' || c.data_scale || ')' WHEN c.data_type = 'NUMBER' AND c.data_precision IS NOT NULL THEN 'NUMBER(' || c.data_precision || CASE WHEN c.data_scale <> 0 THEN ',' || c.data_scale END || ')' ELSE c.data_type END"
+
+pub fn Db.ora_shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault } {
+    let s = Shape { thing: t.clone() }
+    let e = d.engine
+    let me = "= ${e.literal(t.schema)}"
+    let table = "= ${e.literal(t.name)}"
+    let c = d.run("SELECT c.column_name, ${ORA_TYPE}, c.nullable, c.identity_column, c.virtual_column, m.comments, c.data_default FROM all_tab_cols c LEFT JOIN all_col_comments m ON m.owner = c.owner AND m.table_name = c.table_name AND m.column_name = c.column_name WHERE c.owner ${me} AND c.table_name ${table} AND c.hidden_column = 'NO' ORDER BY c.column_id", [], 0)?
+    for i in 0..c.rows.count() {
+        let ty = c.rows.cell(i, 1)
+        let low = std.text.ascii_lower_str(ty).clone()
+        let auto = c.rows.cell(i, 3) == "YES"
+        let made = c.rows.cell(i, 4) == "YES"
+        let default = c.rows.cell(i, 6).trim().clone()
+        s.fields.push(Field {
+            name: c.rows.cell(i, 0), kind: if low.starts_with("raw") || low == "long raw" { BYTES } else { kind_of_type(low) }, type_name: ty, nullable: c.rows.cell(i, 2) == "Y"
+            default: if auto || made || std.text.ascii_lower_str(default) == "null" { "" } else { default.clone() }
+            auto: auto || made, note: if made { "computed (${default})" } else { c.rows.cell(i, 5) }
+        })
+    }
+    // What an index computes hides behind a made-up column, so the expression stands in for it.
+    let ix = d.run("SELECT i.index_name, k.column_name, i.uniqueness, p.constraint_type, i.index_type, x.column_expression FROM all_indexes i JOIN all_ind_columns k ON k.index_owner = i.owner AND k.index_name = i.index_name LEFT JOIN all_ind_expressions x ON x.index_owner = i.owner AND x.index_name = i.index_name AND x.column_position = k.column_position LEFT JOIN all_constraints p ON p.owner = i.table_owner AND p.table_name = i.table_name AND p.constraint_type = 'P' AND p.index_name = i.index_name WHERE i.table_owner ${me} AND i.table_name ${table} ORDER BY CASE WHEN p.constraint_type = 'P' THEN 0 ELSE 1 END, i.index_name, k.column_position", [], 0)?
+    for i in 0..ix.rows.count() {
+        let col = if ix.rows.is_null(i, 5) { ix.rows.cell(i, 1) } else { ix.rows.cell(i, 5).trim().clone() }
+        // `"NAME"` alone is a column that is sorted downwards.
+        if col.len() > 2 && col.starts_with("\"") && col.ends_with("\"") && !col[1..col.len() - 1].contains("\"") { col = "${col[1..col.len() - 1]}" }
+        add_to_index(mut s.indexes, ix.rows.cell(i, 0), col, ix.rows.cell(i, 2) == "UNIQUE", ix.rows.cell(i, 3) == "P", std.text.ascii_lower_str(ix.rows.cell(i, 4)))
+    }
+    let keys = d.run("SELECT k.column_name, k.position FROM all_constraints p JOIN all_cons_columns k ON k.owner = p.owner AND k.constraint_name = p.constraint_name WHERE p.owner ${me} AND p.table_name ${table} AND p.constraint_type = 'P'", [], 0)?
+    for i in 0..keys.rows.count() { for j in 0..s.fields.len() { if s.fields[j].name == keys.rows.cell(i, 0) { s.fields[j].key = whole(keys.rows.cell(i, 1)) ?? 0 } } }
+    let bonds = "SELECT a.constraint_name, a.column_name, b.owner, b.table_name, b.column_name FROM all_constraints r JOIN all_cons_columns"
+    let out = d.run("${bonds} a ON a.owner = r.owner AND a.constraint_name = r.constraint_name JOIN all_cons_columns b ON b.owner = r.r_owner AND b.constraint_name = r.r_constraint_name AND b.position = a.position WHERE r.constraint_type = 'R' AND r.owner ${me} AND r.table_name ${table} ORDER BY 1, a.position", [], 0)?
+    for i in 0..out.rows.count() { add_to_bond(mut s.bonds, out.rows.cell(i, 0), out.rows.cell(i, 1), out.rows.cell(i, 2), out.rows.cell(i, 3), out.rows.cell(i, 4)) }
+    let back = d.run("SELECT r.constraint_name, a.column_name, b.owner, b.table_name, b.column_name FROM all_constraints u JOIN all_constraints r ON r.r_owner = u.owner AND r.r_constraint_name = u.constraint_name AND r.constraint_type = 'R' JOIN all_cons_columns a ON a.owner = u.owner AND a.constraint_name = u.constraint_name JOIN all_cons_columns b ON b.owner = r.owner AND b.constraint_name = r.constraint_name AND b.position = a.position WHERE u.owner ${me} AND u.table_name ${table} AND u.constraint_type IN ('P', 'U') ORDER BY 3, 4, 1, a.position", [], 0)?
+    for i in 0..back.rows.count() { add_to_bond(mut s.inbound, back.rows.cell(i, 0), back.rows.cell(i, 1), back.rows.cell(i, 2), back.rows.cell(i, 3), back.rows.cell(i, 4)) }
+    if t.sort is .View { s.ddl = "CREATE OR REPLACE VIEW ${e.path(t.schema, t.name)} AS\n${d.word("SELECT text FROM all_views WHERE owner ${me} AND view_name ${table}")?.trim()}" }
+    if t.sort is .Stored { s.ddl = "CREATE MATERIALIZED VIEW ${e.path(t.schema, t.name)} AS\n${d.word("SELECT query FROM all_mviews WHERE owner ${me} AND mview_name ${table}")?.trim()}" }
+    s
+}

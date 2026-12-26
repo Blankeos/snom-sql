@@ -1,0 +1,116 @@
+/// AES in cipher block chaining, which some old logins still ask for. Blood itself only offers GCM.
+///
+/// Not hardened against someone timing it on the same machine. It sees one login, a few hundred bytes.
+namespace snom
+
+priv fn twice(x: u8) -> u8 { let v = x.to_u64() << 1; (if v & 256 != 0 { v ^ 0x11B } else { v }).to_u8() }
+
+priv fn times(a: u8, b: u8) -> u8 {
+    let out: u8 = 0
+    let x = a
+    let n = b
+    while n != 0 { if n & 1 != 0 { out = out ^ x }; x = twice(x); n = n >> 1 }
+    out
+}
+
+/// The table of substitutions, worked out instead of typed in.
+priv fn aes_box() -> Vec<u8> {
+    let box: Vec<u8> = Vec.filled(256, 0u8)
+    // Every byte but zero is a power of 3, so its inverse is the power that adds up to 255.
+    let powers: Vec<u8> = []
+    let v: u8 = 1
+    for _ in 0..255u64 { powers.push(v); v = v ^ twice(v) }
+    for i in 0..256u64 {
+        let b: u64 = 0
+        if i > 0 { for k in 0..255u64 { if powers[k].to_u64() == i { b = powers[(255 - k) % 255].to_u64() } } }
+        let s = b
+        for turn in 1..5u64 { s = s ^ ((b << turn) | (b >> (8 - turn))) }
+        box[i] = ((s ^ 0x63) & 255).to_u8()
+    }
+    box
+}
+
+/// A key of 16, 24 or 32 bytes, spread out over the rounds.
+pub struct Aes { priv box: Vec<u8>, priv back: Vec<u8>, priv keys: Vec<u8>, priv rounds: u64 }
+
+pub fn Aes.new(key: [u8]) -> Aes {
+    let box = aes_box()
+    let back: Vec<u8> = Vec.filled(256, 0u8)
+    for i in 0..256u64 { back[box[i].to_u64()] = i.to_u8() }
+    let words = key.len() / 4
+    let rounds = words + 6
+    let keys = key.to_vec()
+    let round: u8 = 1
+    for i in words..(rounds + 1) * 4 {
+        let n = keys.len()
+        let t: [u8; 4] = [keys[n - 4], keys[n - 3], keys[n - 2], keys[n - 1]]
+        if i % words == 0 {
+            t = [box[t[1].to_u64()] ^ round, box[t[2].to_u64()], box[t[3].to_u64()], box[t[0].to_u64()]]
+            round = twice(round)
+        } else if words > 6 && i % words == 4 { for k in 0..4u64 { t[k] = box[t[k].to_u64()] } }
+        for k in 0..4u64 { keys.push(keys[n + k - words * 4] ^ t[k]) }
+    }
+    Aes { box, back, keys, rounds }
+}
+
+priv fn Aes.add(a: Aes, mut s: Vec<u8>, round: u64) { for i in 0..16u64 { s[i] = s[i] ^ a.keys[round * 16 + i] } }
+
+priv fn mix(mut s: Vec<u8>, by: [u8]) {
+    for c in 0..4u64 {
+        let was: [u8; 4] = [s[c * 4], s[c * 4 + 1], s[c * 4 + 2], s[c * 4 + 3]]
+        for r in 0..4u64 {
+            let v: u8 = 0
+            for k in 0..4u64 { v = v ^ times(was[k], by[(k + 4 - r) % 4]) }
+            s[c * 4 + r] = v
+        }
+    }
+}
+
+priv fn Aes.block(a: Aes, mut s: Vec<u8>) {
+    a.add(mut s, 0)
+    for round in 1..a.rounds + 1 {
+        let was = s.clone()
+        for i in 0..16u64 { s[i] = a.box[was[(i + (i % 4) * 4) % 16].to_u64()] }
+        if round < a.rounds { mix(mut s, [2u8, 3, 1, 1]) }
+        a.add(mut s, round)
+    }
+}
+
+priv fn Aes.unblock(a: Aes, mut s: Vec<u8>) {
+    for left in 0..a.rounds {
+        let round = a.rounds - left
+        a.add(mut s, round)
+        if round < a.rounds { mix(mut s, [14u8, 11, 13, 9]) }
+        let was = s.clone()
+        for i in 0..16u64 { s[(i + (i % 4) * 4) % 16] = a.back[was[i].to_u64()] }
+    }
+    a.add(mut s, 0)
+}
+
+/// Encrypts from a first block of zeros. The end is filled up with bytes that say how many they are.
+pub fn aes_seal(key: [u8], plain: [u8]) -> Vec<u8> {
+    let a = Aes.new(key)
+    let text = plain.to_vec()
+    let more = 16 - text.len() % 16
+    for _ in 0..more { text.push(more.to_u8()) }
+    let out: Vec<u8> = []
+    let last: Vec<u8> = Vec.filled(16, 0u8)
+    for at in 0..text.len() / 16 {
+        for i in 0..16u64 { last[i] = last[i] ^ text[at * 16 + i] }
+        a.block(mut last)
+        put_all(mut out, last.view_of())
+    }
+    out
+}
+
+/// Decrypts whole blocks and leaves the filling on.
+pub fn aes_open(key: [u8], hidden: [u8]) -> Vec<u8> {
+    let a = Aes.new(key)
+    let out: Vec<u8> = []
+    for at in 0..hidden.len() / 16 {
+        let s = hidden[at * 16..at * 16 + 16].to_vec()
+        a.unblock(mut s)
+        for i in 0..16u64 { out.push(s[i] ^ (if at == 0 { 0u8 } else { hidden[at * 16 + i - 16] })) }
+    }
+    out
+}

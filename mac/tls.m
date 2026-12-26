@@ -183,6 +183,9 @@ void snom_tls_close(uint64_t h) {
 }
 
 /// Lets go of TLS without a word to the server, which goes on in plain text.
+/// One urgent byte, which overtakes everything else on the line. Oracle listens for it while it works.
+int32_t snom_shout(int32_t fd) { return send(fd, "!", 1, MSG_OOB) == 1; }
+
 void snom_tls_drop(uint64_t h) {
     Tls *t = (Tls *)h;
     CFRelease(t->ssl);

@@ -150,6 +150,7 @@ pub fn statements(text: str, engine: Engine) -> Vec<Span> {
     let words: u64 = 0
     let create = false
     if speech is .Redis { return redis_lines(text) }
+    if speech is .Oracle { return oracle_parts(text) }
     // mongosh needs no semicolons: a new line that starts with `db`, `show` or `use` is a new statement.
     let fresh_line = false
     let inside: u64 = 0
@@ -195,6 +196,60 @@ pub fn statements(text: str, engine: Engine) -> Vec<Span> {
                 if word == "end" && deep > 0 { deep -= 1 }
             }
         }
+        if !(p.part is .Note) { last = p.end }
+    }
+    if from is .Some(f) { if last > f { out.push(Span { at: f, end: last }) } }
+    out
+}
+
+/// PL/SQL is full of semicolons, so a block ends where its last `END` closes it, or at a line with only `/`.
+priv fn oracle_parts(text: str) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let from: Option<u64> = .None
+    let last: u64 = 0
+    let words: Vec<str> = []
+    let code = false
+    let deep: u64 = 0
+    // Bodies still to come. A procedure may hold others before its own begins.
+    let owed: u64 = 0
+    let after_end = false
+    for p in lex(text, .Oracle) {
+        if p.part is .Space || p.part is .Note && from is .None { continue }
+        let mark: str = if p.part is .Mark { text[p.at..p.end].clone() } else { "" }
+        let slash = mark == "/" && alone_on_line(text, p)
+        if slash || mark == ";" && !(code && (deep > 0 || owed > 0)) {
+            if from is .Some(f) { if last > f { out.push(Span { at: f, end: last }) } }
+            from = .None
+            words = []; code = false; deep = 0; owed = 0; after_end = false
+            continue
+        }
+        if from is .None { from = .Some(p.at) }
+        if p.part is .Keyword | .Word {
+            let word = lower_part(text, p).clone()
+            words.push(word.clone())
+            let n = words.len()
+            let first = words[0].clone()
+            if n == 1 && (word == "begin" || word == "declare") { code = true; owed = 1 }
+            if first == "create" && n <= 6 && !code {
+                if word == "procedure" || word == "function" { code = true } else if word == "trigger" { code = true; owed = 1 }
+                else if word == "package" { code = true; owed = 1; deep = 1 }
+                else if word == "body" && words[n - 2] == "type" { code = true; owed = 1; deep = 1 }
+            }
+            if first == "with" && n == 2 && (word == "function" || word == "procedure") { code = true }
+            if code {
+                if after_end && (word == "if" || word == "loop" || word == "case") { after_end = false; last = p.end; continue }
+                match word {
+                    "procedure" | "function" => if deep == 0 { owed += 1 }
+                    "begin" | "if" | "loop" | "case" => deep += 1
+                    "end" => if deep > 0 { deep -= 1; if deep == 0 && owed > 0 { owed -= 1 } }
+                    // A query with functions of its own goes on after them.
+                    "select" => if first == "with" && deep == 0 { code = false }
+                    _ => {}
+                }
+                if first == "with" && word == "end" && deep == 0 { owed = std.num.max<u64>(owed, 1) }
+            }
+            after_end = word == "end"
+        } else if mark == ";" { after_end = false }
         if !(p.part is .Note) { last = p.end }
     }
     if from is .Some(f) { if last > f { out.push(Span { at: f, end: last }) } }
