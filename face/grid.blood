@@ -1,0 +1,459 @@
+/// The grid: any number of rows, only the ones in view ever drawn.
+namespace snom
+
+/// How a cell stands against the database.
+@derive(Copy, Eq, Show)
+pub enum Mark { Same, Changed, Gone, New }
+
+pub fn Tab.count(t: Tab) -> u64 { let n = if t.at < t.results.len() { t.results[t.at].rows.count() } else { 0 }; if t.kind is .Table { n + t.draft.fresh.len() } else { n } }
+pub fn Tab.width(t: Tab) -> u64 { if t.at < t.results.len() { t.results[t.at].rows.width() } else { 0 } }
+
+/// What a cell shows: its kind, its text and its mark. Changes that wait are included.
+pub fn Tab.cell(t: Tab, row: u64, col: u64) -> (u8, str, Mark) {
+    let r: view Rows = t.results[t.at].rows
+    let n = r.count()
+    if row >= n {
+        let v = if row - n < t.draft.fresh.len() && col < t.draft.fresh[row - n].len() { t.draft.fresh[row - n][col].clone() } else { Value.Null }
+        return match v { .Null => (NULL, "NULL", .New), .Default => (NULL, "default", .New), .Text { text } => (r.cols[col].kind, text, .New) }
+    }
+    if t.kind is .Table {
+        if t.draft.is_gone(row) { return (r.kind(row, col), if r.is_null(row, col) { "NULL" } else { r.cell(row, col) }, .Gone) }
+        if !t.draft.tweaks.is_empty() {
+            if t.draft.find(row, col) is .Some(v) { return match v { .Null => (NULL, "NULL", .Changed), .Default => (NULL, "default", .Changed), .Text { text } => (r.cols[col].kind, text, .Changed) } }
+        }
+    }
+    (r.kind(row, col), if r.is_null(row, col) { "NULL" } else { r.cell(row, col) }, .Same)
+}
+
+/// A cell's value, `.None` for NULL.
+pub fn Tab.value(t: Tab, row: u64, col: u64) -> Option<str> { let (k, text, _) = t.cell(row, col); if k == NULL { .None } else { .Some(text) } }
+
+/// Gives every column a width that suits its name and its first rows.
+pub fn Tab.measure(mut t: Tab, letter: f32) {
+    if t.at >= t.results.len() { t.grid.widths = []; return }
+    let out: Vec<f32> = []
+    let n = t.results[t.at].rows.width()
+    for c in 0..n {
+        let name = t.results[t.at].rows.cols[c].name.len() + 3
+        let most = std.num.max<u64>(name, std.num.min<u64>(t.results[t.at].rows.cols[c].type_name.len(), 14))
+        for r in 0..std.num.min<u64>(t.results[t.at].rows.count(), 60) { most = std.num.max<u64>(most, t.results[t.at].rows.bytes(r, c).len) }
+        out.push(std.num.clamp<f32>(most.to_f32() * letter + 20.0, 64.0, 320.0))
+    }
+    t.grid.widths = out
+}
+
+pub fn Grid.wide(g: Grid) -> f64 { let x: f64 = 0.0; for w in g.widths { x += w.to_f64() }; x }
+
+/// Where a column starts, from the left of the first one.
+pub fn Grid.left_of(g: Grid, col: u64) -> f64 { let x: f64 = 0.0; for i in 0..std.num.min<u64>(col, g.widths.len()) { x += g.widths[i].to_f64() }; x }
+
+pub fn Grid.col_at(g: Grid, x: f64) -> u64 {
+    let at: f64 = 0.0
+    for i in 0..g.widths.len() { at += g.widths[i].to_f64(); if x < at { return i } }
+    if g.widths.is_empty() { 0 } else { g.widths.len() - 1 }
+}
+
+pub fn Grid.limit(mut g: Grid, rows: u64) {
+    let tall = rows.to_f64() * 26.0 + 14.0
+    g.x = std.num.clamp<f64>(g.x, 0.0, std.num.max<f64>(g.wide() + 40.0 - (g.w - GUTTER).to_f64(), 0.0))
+    g.y = std.num.clamp<f64>(g.y, 0.0, std.num.max<f64>(tall - (g.h - HEAD).to_f64(), 0.0))
+}
+
+/// Scrolls just enough to see the current cell.
+pub fn Grid.reveal(mut g: Grid, rows: u64) {
+    let top = g.row.to_f64() * 26.0
+    let room = (g.h - HEAD).to_f64()
+    if top < g.y { g.y = top } else if top + 26.0 > g.y + room - 8.0 { g.y = top + 34.0 - room }
+    if g.col < g.widths.len() {
+        let a = g.left_of(g.col)
+        let w = g.widths[g.col].to_f64()
+        let wide = (g.w - GUTTER).to_f64()
+        if a < g.x { g.x = a } else if a + w > g.x + wide - 8.0 { g.x = std.num.min<f64>(a, a + w + 8.0 - wide) }
+    }
+    g.limit(rows)
+}
+
+pub fn Grid.go(mut g: Grid, row: i64, col: i64, extend: bool, rows: u64) {
+    if rows == 0 || g.widths.is_empty() { return }
+    g.row = std.num.clamp<i64>(row, 0, rows.to_i64() - 1).to_u64()
+    g.col = std.num.clamp<i64>(col, 0, g.widths.len().to_i64() - 1).to_u64()
+    if !extend { g.to_row = g.row; g.to_col = g.col }
+    g.reveal(rows)
+}
+
+/// The selected cells: first and last row, first and last column.
+pub fn Grid.area(g: Grid) -> (u64, u64, u64, u64) {
+    (std.num.min<u64>(g.row, g.to_row), std.num.max<u64>(g.row, g.to_row), std.num.min<u64>(g.col, g.to_col), std.num.max<u64>(g.col, g.to_col))
+}
+
+/// The selection as a small table of its own, for the clipboard.
+pub fn Tab.taken(t: Tab) -> Rows {
+    let (a, b, c, d) = t.grid.area()
+    let cols: Vec<Column> = []
+    if t.count() == 0 { return Rows {} }
+    for i in c..d + 1 { cols.push(t.results[t.at].rows.cols[i].clone()) }
+    let r = Rows.new(move cols)
+    for y in a..b + 1 { for x in c..d + 1 { let (k, text, _) = t.cell(y, x); if k == NULL { r.put_null() } else { r.put_str(k, text) } } }
+    r
+}
+
+/// What the grid wants done after an event it could not finish itself.
+@derive(Eq, Show)
+pub enum Wish { None, Write { text: str, fresh: bool }, Sort { col: u64, more: bool }, Copy, Paste, Null, Drop, Undo, Add, Follow, Open, Menu { x: f32, y: f32 }, More, Run }
+
+/// Takes one event. Coordinates are from the grid's own top left corner.
+pub fn Tab.grid_event(mut t: Tab, e: ui.InputEvent, vim: bool) -> Wish {
+    let rows = t.count()
+    let x = (e.x - GUTTER).to_f64() + t.grid.x
+    let row = std.num.max<f64>((e.y - HEAD).to_f64() + t.grid.y, 0.0) / 26.0
+    match e.kind {
+        .Wheel { dx, dy, .. } => {
+            let sideways = e.mods.shift && dx == 0.0
+            t.grid.x += (if sideways { dy } else { dx }).to_f64()
+            if !sideways { t.grid.y += dy.to_f64() }
+            t.grid.limit(rows)
+            return t.near_end()
+        }
+        .Down { button, clicks } => {
+            let tall = rows.to_f64() * 26.0 + 14.0
+            let room = (t.grid.h - HEAD).to_f64()
+            if e.x > t.grid.w - 12.0 && e.y > HEAD && tall > room { t.grid.hold = .BarY { from: e.y, was: t.grid.y }; return .None }
+            if e.y > t.grid.h - 12.0 && t.grid.wide() > (t.grid.w - GUTTER).to_f64() { t.grid.hold = .BarX { from: e.x, was: t.grid.x }; return .None }
+            if e.y < HEAD {
+                for i in 0..t.grid.widths.len() {
+                    let edge = t.grid.left_of(i + 1)
+                    if (x - edge).abs() < 5.0 {
+                        if clicks == 2 { return .None }
+                        t.grid.hold = .Width { col: i, from: e.x, was: t.grid.widths[i] }
+                        return .None
+                    }
+                }
+                if e.x > GUTTER && x < t.grid.wide() { return .Sort { col: t.grid.col_at(x), more: e.mods.shift } }
+                return .None
+            }
+            if rows == 0 || row.to_u64() >= rows { return .None }
+            let r = row.to_i64()
+            if e.x < GUTTER {
+                t.grid.go(r, 0, e.mods.shift, rows)
+                t.grid.to_col = t.grid.widths.len() - 1
+                if !e.mods.shift { t.grid.to_row = t.grid.row }
+                t.grid.x = 0.0
+                t.grid.hold = .None
+                return .None
+            }
+            let c = t.grid.col_at(x).to_i64()
+            if !(button is .Left) {
+                let (a, b, l, h) = t.grid.area()
+                if !(r.to_u64() >= a && r.to_u64() <= b && c.to_u64() >= l && c.to_u64() <= h) { t.grid.go(r, c, false, rows) }
+                return .Menu { x: e.x, y: e.y }
+            }
+            if e.mods.shift { let (or, oc) = (t.grid.to_row, t.grid.to_col); t.grid.go(r, c, true, rows); t.grid.to_row = or; t.grid.to_col = oc } else { t.grid.go(r, c, false, rows) }
+            if e.mods.cmd { return .Follow }
+            t.grid.hold = .Cells
+            if clicks == 2 { t.grid.hold = .None; return .Write { text: "", fresh: false } }
+        }
+        .Move => match t.grid.hold {
+            .None => {}
+            .Cells => if rows > 0 {
+                // The current cell stays where the press began; the other corner follows the pointer.
+                t.grid.to_row = std.num.min<u64>(row.to_u64(), rows - 1)
+                t.grid.to_col = t.grid.col_at(std.num.max<f64>(x, 0.0))
+                if e.y > t.grid.h - 10.0 { t.grid.y += 14.0 } else if e.y < HEAD + 4.0 { t.grid.y -= 14.0 }
+                t.grid.limit(rows)
+            }
+            .Width { col, from, was } => t.grid.widths[col] = std.num.clamp<f32>(was + e.x - from, 40.0, 1200.0)
+            .BarY { from, was } => {
+                let room = (t.grid.h - HEAD).to_f64()
+                let tall = rows.to_f64() * 26.0 + 14.0
+                t.grid.y = was + (e.y - from).to_f64() * (tall - room) / std.num.max<f64>(room - bar_len(room, tall), 1.0)
+                t.grid.limit(rows)
+                return t.near_end()
+            }
+            .BarX { from, was } => {
+                let room = (t.grid.w - GUTTER).to_f64()
+                let wide = t.grid.wide() + 40.0
+                t.grid.x = was + (e.x - from).to_f64() * (wide - room) / std.num.max<f64>(room - bar_len(room, wide), 1.0)
+                t.grid.limit(rows)
+            }
+        }
+        .Up { .. } | .Cancel => t.grid.hold = .None
+        .Text { text } => return if vim { t.grid_vim("${text}", rows) } else if text.len() > 0 { .Write { text: "${text}", fresh: true } } else { .None }
+        .Key { key, .. } => return t.grid_key(key, e.mods, rows, vim)
+        _ => {}
+    }
+    .None
+}
+
+priv fn bar_len(room: f64, all: f64) -> f64 { std.num.clamp<f64>(room * room / std.num.max<f64>(all, 1.0), 28.0, std.num.max<f64>(room, 28.0)) }
+
+/// Asks for the next page before the end is in sight.
+priv fn Tab.near_end(t: Tab) -> Wish {
+    if t.at >= t.results.len() || !t.results[t.at].rows.more || t.adding || t.running { return .None }
+    let left = t.count().to_f64() * 26.0 - t.grid.y - (t.grid.h - HEAD).to_f64()
+    if left < 26.0 * 60.0 { .More } else { .None }
+}
+
+priv fn Tab.grid_key(mut t: Tab, key: ui.KeyIn, mods: ui.Mods, rows: u64, vim: bool) -> Wish {
+    let r = t.grid.row.to_i64()
+    let c = t.grid.col.to_i64()
+    // With shift, the far corner moves and the current cell stays.
+    let far = mods.shift
+    if far { r = t.grid.to_row.to_i64(); c = t.grid.to_col.to_i64() }
+    let page = ((t.grid.h - HEAD) / ROW).to_i64() - 1
+    let last = rows.to_i64() - 1
+    match key {
+        .Up => r = if mods.cmd { 0 } else { r - 1 }
+        .Down => r = if mods.cmd { last } else { r + 1 }
+        .Left => c = if mods.cmd { 0 } else { c - 1 }
+        .Right => c = if mods.cmd { 100000 } else { c + 1 }
+        .PageUp => r -= page
+        .PageDown => r += page
+        .Home => r = 0
+        .End => r = last
+        .Tab => { c += if mods.shift { -1 } else { 1 }; far = false; if mods.shift { r = t.grid.row.to_i64(); c = t.grid.col.to_i64() - 1 } }
+        .Enter => return if mods.cmd { .Follow } else { .Write { text: "", fresh: false } }
+        .Space => return .Open
+        .Backspace | .Delete => return if mods.cmd { .Drop } else { .Null }
+        .Char { ch } => {
+            if mods.ctrl && (is_char(ch, 'd') || is_char(ch, 'u')) { r += if is_char(ch, 'd') { page / 2 } else { -page / 2 } }
+            else if !mods.cmd { return .None }
+            else if is_char(ch, 'c') { return .Copy }
+            else if is_char(ch, 'v') { return .Paste }
+            else if is_char(ch, 'z') { return .Undo }
+            else if is_char(ch, 'a') { if rows > 0 && !t.grid.widths.is_empty() { t.grid.row = 0; t.grid.col = 0; t.grid.to_row = rows - 1; t.grid.to_col = t.grid.widths.len() - 1 }; return .None }
+            else { return .None }
+        }
+        _ => return .None
+    }
+    let _ = vim
+    if rows == 0 || t.grid.widths.is_empty() { return .None }
+    if far {
+        let (kr, kc) = (t.grid.row, t.grid.col)
+        t.grid.go(r, c, false, rows)
+        t.grid.to_row = t.grid.row
+        t.grid.to_col = t.grid.col
+        t.grid.row = kr
+        t.grid.col = kc
+    } else { t.grid.go(r, c, false, rows) }
+    t.near_end()
+}
+
+/// The vim keys that make sense in a grid.
+priv fn Tab.grid_vim(mut t: Tab, key: str, rows: u64) -> Wish {
+    let all = "${t.grid.keys}${key}"
+    t.grid.keys = ""
+    let r = t.grid.row.to_i64()
+    let c = t.grid.col.to_i64()
+    match all {
+        "h" => t.grid.go(r, c - 1, false, rows)
+        "l" => t.grid.go(r, c + 1, false, rows)
+        "j" => t.grid.go(r + 1, c, false, rows)
+        "k" => t.grid.go(r - 1, c, false, rows)
+        "0" | "^" => t.grid.go(r, 0, false, rows)
+        "$" => t.grid.go(r, 100000, false, rows)
+        "G" => t.grid.go(rows.to_i64() - 1, c, false, rows)
+        "gg" => t.grid.go(0, c, false, rows)
+        "g" | "d" | "y" => { t.grid.keys = all; return .None }
+        "gd" => return .Follow
+        "dd" => return .Drop
+        "yy" => { t.grid.to_row = t.grid.row; t.grid.col = 0; t.grid.to_col = std.num.max<u64>(t.grid.widths.len(), 1) - 1; return .Copy }
+        "i" | "a" | "c" => return .Write { text: "", fresh: false }
+        "x" => return .Null
+        "u" => return .Undo
+        "o" => return .Add
+        "p" => return .Paste
+        "/" => return .None
+        _ => return .None
+    }
+    t.near_end()
+}
+
+/// Text for one line of a cell, cut to `n` letters.
+priv fn one_line(text: str, n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let used: u64 = 0
+    let from: u64 = 0
+    while i < text.len() {
+        let (c, k) = char_at(text, i)
+        let w = cells_of(c)
+        if used + w > n {
+            out.push_bytes(text[from..i])
+            out.push_str("…")
+            return std.text.from_utf8_lossy(out.view_of())
+        }
+        if c < 32 { out.push_bytes(text[from..i]); out.push_str(if c == 10 { "↵" } else { " " }); from = i + k }
+        used += w
+        i += k
+    }
+    if from == 0 { return text.clone() }
+    out.push_bytes(text[from..text.len()])
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Draws the grid in `w` by `h` points.
+pub fn draw_grid(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, h: f32) {
+    let l: view Look = a.look
+    let g: view Grid = t.grid
+    let size = a.store.settings.size.to_f32()
+    let letter = size * a.cell
+    let rows = t.count()
+    let first = (g.y / 26.0).floor()
+    let r0 = first.to_u64()
+    let dy = (g.y - first * 26.0).to_f32()
+    let c0 = g.col_at(g.x)
+    let dx = (g.x - g.left_of(c0)).to_f32()
+    let c1 = c0
+    let run: f32 = -dx
+    while c1 < g.widths.len() && run < w - GUTTER { run += g.widths[c1]; c1 += 1 }
+    let across = run + dx
+    let body_h = h - HEAD
+    let lines = ((body_h + dy) / ROW).ceil().to_u64()
+    let r1 = std.num.min<u64>(rows, r0 + lines)
+    let tall = lines.to_f32() * ROW
+    let (sa, sb, sc, sd) = g.area()
+    let many = sa != sb || sc != sd
+    let pad = (ROW - 1.0 - size * 1.24) * 0.5
+    let gut = v.style(ui.Style { font: ui.Font.aligned(size - 1.5, ui.FACE_MONO, .Right), color: .Some(l.faint), bg: .Some(l.card), pad: ui.Insets.xy(9.0, pad + 1.0), skip_text_measure: true })
+    let gut_on = v.style(ui.Style { font: ui.Font.aligned(size - 1.5, ui.FACE_MONO, .Right), color: .Some(l.ink), bg: .Some(l.card), pad: ui.Insets.xy(9.0, pad + 1.0), skip_text_measure: true })
+    let ruled = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(l.card, l.ink, if l.dark { 0.055 } else { 0.07 })) })
+    v.stack("grid", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(ui.Style { clip_children: true, bg: .Some(l.card) }) }) { mut v =>
+        v.col("under", ui.Box { h: .Fill, pad: ui.Insets { left: GUTTER, top: HEAD, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.stack("window", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                v.row("shift-y", ui.Box { h: .Fixed { pt: tall - dy }, w: .Fixed { pt: across }, align: .End }) { mut v =>
+                    v.col("shift-x", ui.Box { h: .Fixed { pt: tall }, w: .Fixed { pt: across - dx }, align: .End }) { mut v =>
+                        v.col("cells", ui.Box { h: .Fixed { pt: tall }, w: .Fixed { pt: across } }) { mut v =>
+                            for r in r0..r1 {
+                                v.row_ix(r, ui.Box { h: .Fixed { pt: ROW }, style: ruled }) { mut v =>
+                                    for c in c0..c1 {
+                                        let cw = g.widths[c]
+                                        let (kind, text, mark) = t.cell(r, c)
+                                        let on = r >= sa && r <= sb && c >= sc && c <= sd
+                                        let here = r == g.row && c == g.col
+                                        let bg = l.card
+                                        if mark is .Changed { bg = ui.Color.over_srgb(bg, l.warn, 0.20) } else if mark is .New { bg = ui.Color.over_srgb(bg, l.good, 0.14) } else if mark is .Gone { bg = ui.Color.over_srgb(bg, l.bad, 0.13) }
+                                        if on && many { bg = ui.Color.over_srgb(bg, l.accent, 0.16) }
+                                        let ink = if mark is .Gone { l.faint } else { l.kind(kind) }
+                                        let right = kind == NUMBER
+                                        let st = v.style(ui.Style {
+                                            font: if right { mono_right(size) } else { mono(size) }, color: .Some(ink), bg: .Some(bg), pad: ui.Insets.xy(9.0, pad), skip_text_measure: true,
+                                            border_w: if here { 1.5 } else { 0.0 }, border: if here { .Some(l.accent) } else { .None },
+                                        })
+                                        item_box(mut v, c, one_line(text, std.num.max<f32>((cw - 18.0) / letter, 1.0).to_u64()), cw, ROW - 1.0, st)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if g.typing is .Some(text) {
+                    let fx = (g.left_of(g.col) - g.x).to_f32()
+                    let fy = (g.row.to_f64() * 26.0 - g.y).to_f32()
+                    if fy > -ROW && fx > -4.0 && g.col < g.widths.len() {
+                        let fw = std.num.max<f32>(g.widths[g.col], 160.0)
+                        v.col("typing", ui.Box { h: .Fill, pad: ui.Insets { left: std.num.max<f32>(fx, 0.0), top: std.num.max<f32>(fy, 0.0), right: 0.0, bottom: 0.0 } }) { mut v =>
+                            let st = ui.Style { bg: .Some(if l.dark { ui.Color.over_srgb(l.card, l.ink, 0.08) } else { l.card }), color: .Some(l.ink), caret_ink: .Some(l.accent), font: mono(size), pad: ui.Insets.xy(8.0, pad - 0.5), radius: 3.0, border_w: 1.5, border: .Some(l.accent), shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: 0.22 }
+                            v.field("cell", "Value", text, ui.FieldSpec { w: .Fixed { pt: fw }, h: .Fixed { pt: ROW }, style: v.style(st) }) { move s => .CellText(s) }
+                        }
+                    }
+                }
+            }
+        }
+        // Row numbers
+        v.col("gutter", ui.Box { w: .Fixed { pt: GUTTER }, h: .Fill, pad: ui.Insets { left: 0.0, top: HEAD, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.stack("window", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                v.row("shift", ui.Box { h: .Fixed { pt: tall - dy }, w: .Fill, align: .End }) { mut v =>
+                    v.col("numbers", ui.Box { h: .Fixed { pt: tall } }) { mut v =>
+                        for r in r0..r1 { item_box(mut v, r, "${r + 1}", GUTTER, ROW, if r >= sa && r <= sb { gut_on } else { gut }) }
+                    }
+                }
+            }
+        }
+        grid_head(mut v, a, t, w, c0, c1, dx, across)
+        grid_bars(mut v, l, g, rows, w, h)
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Focus | .Blur | .Leave | .Mods | .KeyUp { .. } | .Composing { .. } => .Pass
+            .Move => if t.grid.hold is .None { .Pass } else { .Send(.GridIn(e)) }
+            .Key { key, .. } => if grid_leaves(key, e.mods) { .Pass } else { .Send(.GridIn(e)) }
+            _ => .Send(.GridIn(e))
+        }
+    }
+    v.describe(ui.SELECTABLE, "")
+}
+
+pub fn is_char(ch: u32, c: u8) -> bool { ch == c.to_u32() }
+
+/// Keys the grid leaves to the rest of the window.
+priv fn grid_leaves(key: ui.KeyIn, m: ui.Mods) -> bool {
+    match key {
+        .Escape | .F { .. } | .Hotkey { .. } => true
+        .Char { ch } => if m.cmd { !(is_char(ch, 'c') || is_char(ch, 'v') || is_char(ch, 'a') || is_char(ch, 'z')) || m.shift } else { !m.ctrl }
+        _ => false
+    }
+}
+
+/// One piece of text at a fixed size, named by its number.
+pub fn item_box(mut v: ui.View<Msg>, ix: u64, text: str, w: f32, h: f32, style: ui.StyleId) {
+    v.stack_ix(ix, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v => v.text_box("t", text, .Fixed { pt: w }, .Fixed { pt: h }, style) }
+}
+
+priv fn grid_head(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, c0: u64, c1: u64, dx: f32, across: f32) {
+    let l: view Look = a.look
+    v.row("head", ui.Box { h: .Fixed { pt: HEAD }, w: .Fixed { pt: w }, style: v.style(ui.Style { bg: .Some(l.card) }) }) { mut v =>
+        v.spacer("corner", .Fixed { pt: GUTTER }, .Fill)
+        v.stack("window", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            v.col("shift", ui.Box { h: .Fill, w: .Fixed { pt: across - dx }, align: .End }) { mut v =>
+                v.row("names", ui.Box { h: .Fill, w: .Fixed { pt: across } }) { mut v =>
+                    for c in c0..c1 {
+                        let cw = t.grid.widths[c]
+                        let col: view Column = t.results[t.at].rows.cols[c]
+                        let way: u8 = 0
+                        for s in t.ask.sorts { if t.kind is .Table && s.col == col.name { way = if s.down { 2 } else { 1 } } }
+                        let key = if t.shape is .Some(s) { if s.field(col.name) is .Some(f) { f.key > 0 } else { false } } else { false }
+                        let bond = if t.shape is .Some(s) { s.bond_at(col.name) is .Some(_) } else { false }
+                        v.row_ix(c, ui.Box { w: .Fixed { pt: cw }, h: .Fill, align: .Center, gap: 5.0, pad: ui.Insets { left: 9.0, top: 0.0, right: 6.0, bottom: 0.0 }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                            let f = face(12.0, ui.FACE_SEMIBOLD)
+                            let more: f32 = (if key || bond { 15.0 } else { 0.0 }) + (if way > 0 { 14.0 } else { 0.0 })
+                            let name = fit(mut v, col.name, f, cw - 15.0 - more)
+                            let nw = v.measure_text(name, f)
+                            if key { glyph(mut v, "key", "key.fill", 9.0, l.accent) } else if bond { glyph(mut v, "bond", "arrow.up.right", 8.5, l.accent) }
+                            words(mut v, "name", name, 12.0, ui.FACE_SEMIBOLD, l.ink)
+                            if way > 0 { glyph(mut v, "way", if way == 2 { "chevron.down" } else { "chevron.up" }, 8.5, l.accent) }
+                            let room = cw - 26.0 - more - nw
+                            if room > 26.0 {
+                                let tf = face(10.5, ui.FACE_REGULAR)
+                                words(mut v, "type", fit(mut v, short_type(col.type_name), tf, room), 10.5, ui.FACE_REGULAR, l.faint)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    v.col("rule", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: HEAD - 1.0, right: 0.0, bottom: 0.0 } }) { mut v => v.decorative(); line_across(mut v, l, "line") }
+}
+
+/// Long type names, said shorter.
+pub fn short_type(t: str) -> str {
+    match t { "timestamp without time zone" => "timestamp", "timestamp with time zone" => "timestamptz", "character varying" => "varchar", "double precision" => "double", "time without time zone" => "time", _ => t.replace("character varying", "varchar") }
+}
+
+priv fn grid_bars(mut v: ui.View<Msg>, l: Look, g: Grid, rows: u64, w: f32, h: f32) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.with_alpha(l.ink, 0.20)), hover_bg: .Some(ui.Color.with_alpha(l.ink, 0.36)), radius: 3.0 })
+    let room = (h - HEAD).to_f64()
+    let tall = rows.to_f64() * 26.0 + 14.0
+    if tall > room {
+        let len = bar_len(room, tall)
+        let at = (room - len) * g.y / (tall - room)
+        v.col("bar-y", ui.Box { h: .Fill, pad: ui.Insets { left: w - 9.0, top: HEAD + at.to_f32() + 2.0, right: 0.0, bottom: 0.0 } }) { mut v => v.decorative(); v.rect("thumb", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: len.to_f32() - 4.0 }, style: st }) }
+    }
+    let wide = g.wide() + 40.0
+    let across = (w - GUTTER).to_f64()
+    if wide > across + 40.0 {
+        let len = bar_len(across, wide)
+        let at = (across - len) * g.x / (wide - across)
+        v.col("bar-x", ui.Box { h: .Fill, pad: ui.Insets { left: GUTTER + at.to_f32() + 2.0, top: h - 9.0, right: 0.0, bottom: 0.0 } }) { mut v => v.decorative(); v.rect("thumb", ui.Box { w: .Fixed { pt: len.to_f32() - 4.0 }, h: .Fixed { pt: 6.0 }, style: st }) }
+    }
+}

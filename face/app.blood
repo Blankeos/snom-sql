@@ -1,0 +1,2 @@
+namespace snom
+pub fn App.engine(a: App) -> Engine { if a.here < a.sessions.len() { a.sessions[a.here].profile.engine } else { .Postgres } }

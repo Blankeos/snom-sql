@@ -1,0 +1,434 @@
+/// Where statements are written. Text sits on a grid of equal cells, so every place is exact.
+namespace snom
+
+pub const EDIT_GUTTER: f32 = 46.0
+
+@derive(Eq, Show)
+pub enum EditWish { None, Copy { text: str }, Paste, Suggest { eager: bool }, Find, Commands, Next { back: bool } }
+
+pub fn Tab.step_y(a: f32) -> f32 { (a * 1.62).round() }
+
+/// Brings colours and widths up to date with the text.
+pub fn Tab.refresh(mut t: Tab, e: Engine) {
+    if t.pieces_rev == t.script.rev && !t.pieces.is_empty() { return }
+    t.pieces = lex(t.script.text, e)
+    t.pieces_rev = t.script.rev
+    let most: u64 = 0
+    for i in 0..t.script.lines.len() { most = std.num.max<u64>(most, t.script.stop(i) - t.script.start(i)) }
+    t.widest = most
+}
+
+/// Keeps the scroll inside the text.
+pub fn Tab.limit_edit(mut t: Tab, size: f32, letter: f32) {
+    let step = Tab.step_y(size).to_f64()
+    t.ey = std.num.clamp<f64>(t.ey, 0.0, std.num.max<f64>(t.script.lines.len().to_f64() * step + 24.0 - t.eh.to_f64(), 0.0))
+    t.ex = std.num.clamp<f64>(t.ex, 0.0, std.num.max<f64>((t.widest.to_f32() * letter + EDIT_GUTTER + 60.0 - t.ew).to_f64(), 0.0))
+}
+
+/// Scrolls just enough to see the caret.
+pub fn Tab.reveal_caret(mut t: Tab, size: f32, letter: f32) {
+    let step = Tab.step_y(size).to_f64()
+    let top = t.script.line_of(t.script.caret).to_f64() * step + 8.0
+    let room = t.eh.to_f64()
+    if top - 8.0 < t.ey { t.ey = top - 8.0 } else if top + step + 8.0 > t.ey + room { t.ey = top + step + 8.0 - room }
+    let left = (t.script.column(t.script.caret).to_f32() * letter).to_f64()
+    let across = (t.ew - EDIT_GUTTER - 24.0).to_f64()
+    if left < t.ex + 20.0 { t.ex = std.num.max<f64>(left - 40.0, 0.0) } else if left > t.ex + across { t.ex = left - across + 40.0 }
+    t.limit_edit(size, letter)
+}
+
+priv fn Tab.place_at(t: Tab, x: f32, y: f32, size: f32, letter: f32) -> u64 {
+    let step = Tab.step_y(size)
+    let line = std.num.max<f64>((y - 8.0).to_f64() + t.ey, 0.0) / step.to_f64()
+    let l = line.to_u64()
+    if l >= t.script.lines.len() { return t.script.text.len() }
+    let col = std.num.max<f64>((x - EDIT_GUTTER).to_f64() + t.ex, 0.0) / letter.to_f64()
+    t.script.at_column(l, (col + 0.4).to_u64())
+}
+
+/// Takes one event. Coordinates are from the editor's own top left corner.
+pub fn Tab.edit_event(mut t: Tab, e: ui.InputEvent, vim: bool, engine: Engine, size: f32, letter: f32, now: u64) -> EditWish {
+    let before = t.script.rev
+    let wish = t.edit_step(e, vim, engine, size, letter, now)
+    if t.script.rev != before { t.wrong = .None; t.refresh(engine) }
+    wish
+}
+
+priv fn Tab.edit_step(mut t: Tab, e: ui.InputEvent, vim: bool, engine: Engine, size: f32, letter: f32, now: u64) -> EditWish {
+    let normal = vim && !(t.vim.mode is .Insert)
+    match e.kind {
+        .Wheel { dx, dy, .. } => { t.ex += dx.to_f64(); t.ey += dy.to_f64(); t.limit_edit(size, letter); t.hints = .None }
+        .Down { button, clicks } => {
+            if !(button is .Left) { return .None }
+            let at = t.place_at(e.x, e.y, size, letter)
+            t.hints = .None
+            if clicks == 2 { let w = t.script.word_at(at); t.script.go(w.at, false); t.script.go(w.end, true); return .None }
+            if clicks >= 3 { let l = t.script.line_of(at); t.script.go(t.script.start(l), false); t.script.go(t.script.start(l + 1), true); return .None }
+            t.script.go(at, e.mods.shift)
+            t.dragging = true
+        }
+        .Move => if t.dragging {
+            t.script.go(t.place_at(e.x, e.y, size, letter), true)
+            if e.y < 4.0 { t.ey -= 10.0 } else if e.y > t.eh - 4.0 { t.ey += 10.0 }
+            t.limit_edit(size, letter)
+        }
+        .Up { .. } | .Cancel => {
+            t.dragging = false
+            if normal && t.script.caret != t.script.anchor && t.vim.mode is .Normal { t.vim.mode = .Visual; if t.script.caret > t.script.anchor { t.script.caret = t.script.prev(t.script.caret) } }
+        }
+        .Composing { text, .. } => if !normal { t.composing = "${text}" }
+        .Text { text } => {
+            t.composing = ""
+            if normal { return t.vim_step("${text}", now, size, letter) }
+            if vim { t.vim.typed = "${t.vim.typed}${text}" }
+            t.type_text("${text}", now)
+            t.reveal_caret(size, letter)
+            return if text.len() == 1 && word_kind(text.byte(0)) != 1 && text != "." { t.hints = .None; .None } else { .Suggest { eager: false } }
+        }
+        .Key { key, .. } => return t.edit_key(key, e.mods, vim, normal, engine, size, letter, now)
+        _ => {}
+    }
+    .None
+}
+
+/// Types, closing brackets and quotes as they open.
+priv fn Tab.type_text(mut t: Tab, text: str, now: u64) {
+    let next: u8 = if t.script.caret < t.script.text.len() { t.script.text.byte(t.script.caret) } else { 0 }
+    let nothing = t.script.caret == t.script.anchor
+    if text.len() == 1 && nothing {
+        let c = text.byte(0)
+        if (c == ')' || c == ']' || c == '}' || c == '\'' || c == '"') && next == c { t.script.go(t.script.caret + 1, false); return }
+        let close = match c { 40u8 => ")", 91u8 => "]", 123u8 => "}", 39u8 => "'", 34u8 => "\"", _ => "" }
+        let quote = c == '\'' || c == '"'
+        let back: u8 = if t.script.caret > 0 { t.script.text.byte(t.script.caret - 1) } else { 0 }
+        if close.len() > 0 && (next == 0 || word_kind(next) == 0 || next == ')' || next == ',' || next == ';') && !(quote && word_kind(back) == 1 && back != 0) {
+            t.script.type_in("${text}${close}", now)
+            t.script.go(t.script.caret - 1, false)
+            return
+        }
+    } else if text.len() == 1 && (text == "(" || text == "'" || text == "\"") {
+        let s = t.script.selected()
+        t.script.type_in("${text}${s}${if text == "(" { ")" } else { text }}", now)
+        return
+    }
+    t.script.type_in(text, now)
+}
+
+priv fn Tab.vim_step(mut t: Tab, key: str, now: u64, size: f32, letter: f32) -> EditWish {
+    let did = t.vim.key(mut t.script, key, now)
+    t.reveal_caret(size, letter)
+    match did {
+        .Ask { mark } => if mark == ":" { .Commands } else if mark == "/" { .Find } else { .Next { back: mark == "N" } }
+        .Yanked => .Copy { text: t.vim.register.clone() }
+        _ => .None
+    }
+}
+
+priv fn Tab.edit_key(mut t: Tab, key: ui.KeyIn, m: ui.Mods, vim: bool, normal: bool, engine: Engine, size: f32, letter: f32, now: u64) -> EditWish {
+    let s_caret = t.script.caret
+    let hinting = t.hints is .Some(_)
+    if hinting {
+        let h: HintBox = match t.hints { .Some(x) => x.clone(), .None => HintBox { hints: Hints {} } }
+        let n = h.hints.items.len()
+        match key {
+            .Down => { h.at = if h.at + 1 < n { h.at + 1 } else { 0 }; t.hints = .Some(h); return .None }
+            .Up => { h.at = if h.at > 0 { h.at - 1 } else { n - 1 }; t.hints = .Some(h); return .None }
+            .Enter | .Tab => if !m.cmd { t.take_hint(h.at, now); t.reveal_caret(size, letter); return .None }
+            .Escape => { t.hints = .None; return .None }
+            _ => {}
+        }
+    }
+    if vim && key is .Escape { t.hints = .None; return t.vim_step("<esc>", now, size, letter) }
+    if normal && m.ctrl && key is .Char { ch } {
+        if is_char(ch, 'r') { return t.vim_step("<c-r>", now, size, letter) }
+        if is_char(ch, 'd') { return t.vim_step("<c-d>", now, size, letter) }
+        if is_char(ch, 'u') { return t.vim_step("<c-u>", now, size, letter) }
+    }
+    let wish: EditWish = .None
+    let line = t.script.line_of(s_caret)
+    match key {
+        .Left => {
+            let r = t.script.selection()
+            if r.at != r.end && !m.shift && !m.cmd && !m.opt { t.script.go(r.at, false) }
+            else { t.script.go(if m.cmd { let i = t.script.indent_end(line); if s_caret == i { t.script.start(line) } else { i } } else if m.opt { t.script.word_left(s_caret) } else { t.script.prev(s_caret) }, m.shift) }
+        }
+        .Right => {
+            let r = t.script.selection()
+            if r.at != r.end && !m.shift && !m.cmd && !m.opt { t.script.go(r.end, false) }
+            else { t.script.go(if m.cmd { t.script.stop(line) } else if m.opt { t.script.word_right(s_caret) } else { t.script.next(s_caret) }, m.shift) }
+        }
+        .Up => if m.cmd { t.script.go(0, m.shift) } else { t.script.vertical(-1, m.shift) }
+        .Down => if m.cmd { t.script.go(t.script.text.len(), m.shift) } else { t.script.vertical(1, m.shift) }
+        .PageUp => t.script.vertical(-(t.eh / Tab.step_y(size)).to_i64() + 1, m.shift)
+        .PageDown => t.script.vertical((t.eh / Tab.step_y(size)).to_i64() - 1, m.shift)
+        .Home => t.script.go(t.script.start(line), m.shift)
+        .End => t.script.go(t.script.stop(line), m.shift)
+        .Space => if normal { return t.vim_step(" ", now, size, letter) } else if m.ctrl { return .Suggest { eager: true } } else { t.script.type_in(" ", now); if vim { t.vim.typed = "${t.vim.typed} " } }
+        .Enter => if normal { t.script.vertical(1, false) } else { t.script.new_line(now); if vim { t.vim.typed = "${t.vim.typed}\n" } }
+        .Tab => if normal { return .None } else { t.script.indent(m.shift, now) }
+        .Backspace => {
+            if normal { return t.vim_step("h", now, size, letter) }
+            let r = t.script.selection()
+            if r.at != r.end { t.script.replace(r.at, r.end, "", now) }
+            else if s_caret > 0 {
+                let from = if m.cmd { std.num.min<u64>(t.script.start(line), s_caret - 1) } else if m.opt { t.script.word_left(s_caret) } else { t.script.prev(s_caret) }
+                let end = s_caret
+                // An empty pair goes together.
+                if from + 1 == s_caret && s_caret < t.script.text.len() {
+                    let two = t.script.text[from..s_caret + 1].clone()
+                    if two == "()" || two == "''" || two == "\"\"" || two == "[]" || two == "{}" { end = s_caret + 1 }
+                }
+                // Back over an indent, four spaces at a time.
+                let into = s_caret - t.script.start(line)
+                if !m.cmd && !m.opt && into >= 4 && into % 4 == 0 && s_caret <= t.script.indent_end(line) && t.script.text[s_caret - 4..s_caret] == "    " { from = s_caret - 4 }
+                t.script.replace(from, end, "", now)
+            }
+            if vim && t.vim.typed.len() > 0 { t.vim.typed = t.vim.typed[0..t.vim.typed.floor_char_boundary(t.vim.typed.len() - 1)].clone() }
+            if hinting { wish = .Suggest { eager: false } }
+        }
+        .Delete => {
+            let r = t.script.selection()
+            if r.at != r.end { t.script.replace(r.at, r.end, "", now) } else if s_caret < t.script.text.len() { t.script.replace(s_caret, if m.opt { t.script.word_right(s_caret) } else { t.script.next(s_caret) }, "", now) }
+        }
+        .Char { ch } => {
+            if !m.cmd { return .None }
+            if is_char(ch, 'a') { t.script.go(0, false); t.script.go(t.script.text.len(), true); return .None }
+            if is_char(ch, 'c') || is_char(ch, 'x') {
+                let r = t.script.selection()
+                // With nothing selected, the whole line.
+                if r.at == r.end { r = Span { at: t.script.start(line), end: t.script.start(line + 1) } }
+                let text = t.script.text[r.at..r.end].clone()
+                if is_char(ch, 'x') { t.script.replace(r.at, r.end, "", now) }
+                return if text.len() > 0 { .Copy { text } } else { .None }
+            }
+            if is_char(ch, 'v') { return .Paste }
+            if is_char(ch, 'z') { if m.shift { let _ = t.script.go_forward() } else { let _ = t.script.go_back() } }
+            else if is_char(ch, '/') { t.script.comment(if engine.traits().speech is .Mongo { "//" } else { "--" }, now) }
+            else if is_char(ch, 'f') { return .Find }
+            else if is_char(ch, 'g') { return .Next { back: m.shift } }
+            else { return .None }
+        }
+        _ => return .None
+    }
+    if !(wish is .Suggest { .. }) { t.hints = .None }
+    t.reveal_caret(size, letter)
+    wish
+}
+
+/// Puts a hint in place of the word being written.
+pub fn Tab.take_hint(mut t: Tab, at: u64, now: u64) {
+    let h: HintBox = match t.hints { .Some(x) => x.clone(), .None => return }
+    t.hints = .None
+    if at >= h.hints.items.len() || h.hints.from > t.script.caret { return }
+    let it = h.hints.items[at].clone()
+    let end = t.script.caret
+    if it.kind is .Call && !it.word.starts_with("current_") {
+        let open = end < t.script.text.len() && t.script.text.byte(end) == '('
+        t.script.replace(h.hints.from, end, if open { it.word.clone() } else { "${it.word}()" }, now)
+        if !open { t.script.go(t.script.caret - 1, false) }
+        return
+    }
+    t.script.replace(h.hints.from, end, it.word, now)
+}
+
+/// Keys the editor leaves to the rest of the window.
+priv fn editor_leaves(key: ui.KeyIn, m: ui.Mods, hinting: bool, vim: bool) -> bool {
+    match key {
+        .F { .. } | .Hotkey { .. } => true
+        .Escape => !(hinting || vim)
+        .Enter => m.cmd
+        .Char { ch } => if m.cmd { !(is_char(ch, 'a') || is_char(ch, 'c') || is_char(ch, 'x') || is_char(ch, 'v') || is_char(ch, 'z') || is_char(ch, '/') || is_char(ch, 'f') || is_char(ch, 'g')) } else { !m.ctrl }
+        _ => false
+    }
+}
+
+pub fn Look.part(l: Look, p: Part) -> ui.Color {
+    match p { .Keyword => l.word, .Number => l.number, .Text => l.string, .Note => l.faint, .Mark => l.dim, .Slot => l.time, _ => l.ink }
+}
+
+/// One line's text as boxes that each cover a whole number of cells.
+priv fn draw_run(mut v: ui.View<Msg>, mut ix: u64, text: str, from: u64, end: u64, mut col: u64, letter: f32, step: f32, style: ui.StyleId) {
+    let i = from
+    let start = from
+    let flat = std.bytes.Bytes.new()
+    let had = col
+    while i < end {
+        let (c, n) = char_at(text, i)
+        if c < 128 && c != 9 { flat.push_byte(c.to_u8()); col += 1; i += n; continue }
+        if c == 9 { let w = 4 - col % 4; for _ in 0..w { flat.push_byte(' ') }; col += w; i += n; continue }
+        // A letter outside ASCII may come from another font, so it gets a box of its own.
+        if flat.len() > 0 { item_box(mut v, ix, std.text.from_utf8_lossy(flat.view_of()), (col - had).to_f32() * letter, step, style); ix += 1; flat.clear() }
+        let w = cells_of(c)
+        let e = i + n
+        while e < end { let (d, k) = char_at(text, e); if cells_of(d) != 0 { break }; e += k }
+        item_box(mut v, ix, text[i..e].clone(), w.to_f32() * letter, step, style)
+        ix += 1
+        col += w
+        had = col
+        i = e
+    }
+    if flat.len() > 0 { item_box(mut v, ix, std.text.from_utf8_lossy(flat.view_of()), (col - had).to_f32() * letter, step, style); ix += 1 }
+    let _ = start
+}
+
+/// Draws an editor in `w` by `h` points. `send` says where its events go.
+pub fn draw_editor(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, h: f32) {
+    let l: view Look = a.look
+    let s: view Script = t.script
+    let size = a.store.settings.size.to_f32() + 0.5
+    let letter = size * a.cell
+    let step = Tab.step_y(size)
+    let first = ((t.ey - 8.0) / step.to_f64()).floor()
+    if first < 0.0 { first = 0.0 }
+    let l0 = std.num.min<u64>(first.to_u64(), s.lines.len() - 1)
+    let shift = (t.ey - 8.0 - l0.to_f64() * step.to_f64()).to_f32()
+    let l1 = std.num.min<u64>(s.lines.len(), l0 + (h / step).ceil().to_u64() + 2)
+    let tall = (l1 - l0).to_f32() * step
+    let across = std.num.max<f32>(t.widest.to_f32() * letter * 2.0, w) + 400.0
+    let dx = t.ex.to_f32()
+    let sel = s.selection()
+    let vim = a.store.settings.vim
+    let block = vim && !(t.vim.mode is .Insert)
+    if t.vim.mode is .Lines && vim { sel = Span { at: s.start(s.line_of(sel.at)), end: s.stop(s.line_of(sel.end)) } } else if t.vim.mode is .Visual && vim { sel.end = s.next(sel.end) }
+    let caret_line = s.line_of(s.caret)
+    let pad = (step - size * 1.24) * 0.5
+    let pair: Option<(u64, u64)> = if sel.at == sel.end { s.partner(a.engine()) } else { .None }
+    let hinting = t.hints is .Some(_)
+    let focused = true
+    let id_styles: Vec<ui.StyleId> = []
+    for p in [Part.Space, Part.Word, Part.Keyword, Part.Number, Part.Text, Part.Name, Part.Note, Part.Mark, Part.Slot] {
+        id_styles.push(v.style(ui.Style { font: mono(size), color: .Some(l.part(p)), pad: ui.Insets.xy(0.0, pad), skip_text_measure: true }))
+    }
+    v.stack("editor", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(ui.Style { clip_children: true, bg: .Some(l.card) }) }) { mut v =>
+        v.col("top", ui.Box { h: .Fill, pad: ui.Insets { left: EDIT_GUTTER, top: if shift < 0.0 { -shift } else { 0.0 }, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.stack("window", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                v.row("shift-y", ui.Box { h: .Fixed { pt: tall - std.num.max<f32>(shift, 0.0) }, w: .Fixed { pt: across }, align: .End }) { mut v =>
+                    v.col("shift-x", ui.Box { h: .Fixed { pt: tall }, w: .Fixed { pt: across - dx }, align: .End }) { mut v =>
+                        v.col("lines", ui.Box { h: .Fixed { pt: tall }, w: .Fixed { pt: across } }) { mut v =>
+                            let k = first_piece(t.pieces, s.start(l0))
+                            for line in l0..l1 {
+                                let from = s.start(line)
+                                let end = s.stop(line)
+                                v.stack_ix(line, ui.Box { h: .Fixed { pt: step } }) { mut v =>
+                                    if line == caret_line && sel.at == sel.end { v.rect("now", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.with_alpha(l.ink, if l.dark { 0.035 } else { 0.03 })) }) }) }
+                                    if sel.end > sel.at && sel.at <= end && sel.end >= from && !(sel.end == from && sel.at < from) {
+                                        let ca = if sel.at <= from { 0 } else { s.column(sel.at) }
+                                        let cb = if sel.end > end { s.column(end) + 1 } else { s.column(sel.end) }
+                                        band(mut v, "sel", ca.to_f32() * letter, (cb - ca).to_f32() * letter, step, v.style(ui.Style { bg: .Some(l.wash(if l.dark { 0.26 } else { 0.20 })) }))
+                                    }
+                                    if pair is .Some((p, q)) {
+                                        let box_st = v.style(ui.Style { radius: 3.0, bg: .Some(l.wash(0.22)) })
+                                        if p >= from && p < end + 1 && s.line_of(p) == line { band(mut v, "pa", s.column(p).to_f32() * letter, letter, step, box_st) }
+                                        if q >= from && q < end + 1 && s.line_of(q) == line { band(mut v, "pb", s.column(q).to_f32() * letter, letter, step, box_st) }
+                                    }
+                                    if t.wrong is .Some(x) { if x.at <= end && x.end >= from {
+                                        let ca = if x.at <= from { 0 } else { s.column(x.at) }
+                                        let cb = std.num.max<u64>(if x.end >= end { s.column(end) } else { s.column(x.end) }, ca + 1)
+                                        v.col("wrong", ui.Box { h: .Fill, pad: ui.Insets { left: ca.to_f32() * letter, top: step - 3.0, right: 0.0, bottom: 0.0 } }) { mut v => v.rect("under", ui.Box { w: .Fixed { pt: (cb - ca).to_f32() * letter }, h: .Fixed { pt: 2.0 }, style: v.style(ui.Style { bg: .Some(l.bad), radius: 1.0 }) }) }
+                                    } }
+                                    v.row("text", ui.Box { h: .Fill, w: .Fixed { pt: across } }) { mut v =>
+                                        let ix: u64 = 0
+                                        let col: u64 = 0
+                                        while k < t.pieces.len() && t.pieces[k].at < end {
+                                            let p = t.pieces[k]
+                                            let pa = std.num.max<u64>(p.at, from)
+                                            let pb = std.num.min<u64>(p.end, end)
+                                            if pb > pa { draw_run(mut v, mut ix, s.text, pa, pb, mut col, letter, step, id_styles[part_ix(p.part)]) }
+                                            if p.end > end { break }
+                                            k += 1
+                                        }
+                                    }
+                                    if line == caret_line && focused {
+                                        let cx = s.column(s.caret).to_f32() * letter
+                                        if t.composing.len() > 0 {
+                                            v.col("composing", ui.Box { h: .Fill, pad: ui.Insets { left: cx, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => v.text_box("t", t.composing, .Hug, .Fixed { pt: step }, v.style(ui.Style { font: mono(size), color: .Some(l.ink), bg: .Some(l.wash(0.18)), pad: ui.Insets.xy(0.0, pad) })) }
+                                        } else if block { band(mut v, "caret", cx, letter, step, v.style(ui.Style { bg: .Some(l.wash(0.55)), radius: 1.5 })) }
+                                        else { band(mut v, "caret", std.num.max<f32>(cx - 0.75, 0.0), 2.0, step, v.style(ui.Style { bg: .Some(l.accent), radius: 1.0 })) }
+                                    }
+                                }
+                                // A piece that goes on to the next line stays; others are done.
+                                while k < t.pieces.len() && t.pieces[k].end <= end { k += 1 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        v.col("gutter", ui.Box { w: .Fixed { pt: EDIT_GUTTER }, h: .Fill, pad: ui.Insets { left: 0.0, top: if shift < 0.0 { -shift } else { 0.0 }, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.decorative()
+            v.stack("window", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                v.row("shift", ui.Box { h: .Fixed { pt: tall - std.num.max<f32>(shift, 0.0) }, align: .End }) { mut v =>
+                    v.col("numbers", ui.Box { h: .Fixed { pt: tall } }) { mut v =>
+                        let f = ui.Font.aligned(size - 1.5, ui.FACE_MONO, .Right)
+                        let off = v.style(ui.Style { font: f, color: .Some(l.faint), pad: ui.Insets { left: 0.0, top: pad + 1.0, right: 14.0, bottom: 0.0 }, skip_text_measure: true })
+                        let on = v.style(ui.Style { font: f, color: .Some(l.ink), pad: ui.Insets { left: 0.0, top: pad + 1.0, right: 14.0, bottom: 0.0 }, skip_text_measure: true })
+                        for line in l0..l1 { item_box(mut v, line, "${line + 1}", EDIT_GUTTER, step, if line == caret_line { on } else { off }) }
+                    }
+                }
+            }
+        }
+        if s.text.len() == 0 && t.composing.len() == 0 {
+            v.col("empty", ui.Box { h: .Fill, pad: ui.Insets { left: EDIT_GUTTER + 6.0, top: 8.0 + pad, right: 0.0, bottom: 0.0 } }) { mut v => v.decorative(); words(mut v, "hint", if a.engine().traits().sql { "Write a statement, then ⌘↩" } else { "Write a command, then ⌘↩" }, size, ui.FACE_REGULAR, l.faint) }
+        }
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Focus | .Blur | .Leave | .Mods | .KeyUp { .. } => .Pass
+            .Move => if t.dragging { .Send(.EditIn(e)) } else { .Pass }
+            .Key { key, .. } => if editor_leaves(key, e.mods, hinting, vim) { .Pass } else { .Send(.EditIn(e)) }
+            _ => .Send(.EditIn(e))
+        }
+    }
+    v.describe(0u8, s.text)
+}
+
+priv fn part_ix(p: Part) -> u64 { match p { .Space => 0, .Word => 1, .Keyword => 2, .Number => 3, .Text => 4, .Name => 5, .Note => 6, .Mark => 7, .Slot => 8 } }
+
+/// The first piece that reaches past `at`.
+priv fn first_piece(ps: Vec<Piece>, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = ps.len()
+    while lo < hi { let mid = (lo + hi) / 2; if ps[mid].end <= at { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+
+/// A box somewhere along a line.
+priv fn band(mut v: ui.View<Msg>, key: str, x: f32, w: f32, h: f32, style: ui.StyleId) {
+    v.row(key, ui.Box { h: .Fill, pad: ui.Insets { left: x, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => v.rect("b", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style }) }
+}
+
+/// The hints under the caret, placed in the window. `x`, `y` is the editor's corner.
+pub fn draw_hints(mut v: ui.View<Msg>, a: App, t: Tab, x: f32, y: f32) {
+    let .Some(h) = t.hints else { return }
+    if h.hints.items.is_empty() { return }
+    let l: view Look = a.look
+    let size = a.store.settings.size.to_f32() + 0.5
+    let step = Tab.step_y(size)
+    let shown = std.num.min<u64>(h.hints.items.len(), 9)
+    let tall = shown.to_f32() * 25.0 + 8.0
+    let cx = x + EDIT_GUTTER + t.script.column(h.hints.from).to_f32() * size * a.cell - t.ex.to_f32() - 28.0
+    let cy = y + 8.0 + (t.script.line_of(t.script.caret).to_f64() * step.to_f64() - t.ey).to_f32() + step + 2.0
+    if cy + tall > a.h - 8.0 { cy = cy - step - tall - 4.0 }
+    cx = std.num.clamp<f32>(cx, x + 4.0, std.num.max<f32>(a.w - 348.0, x + 4.0))
+    let from = if h.at >= shown { h.at + 1 - shown } else { 0 }
+    v.col("hints", ui.Box { h: .Fill, w: .Fill, pad: ui.Insets { left: cx, top: cy, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let st = float_style(l)
+        st.pad = ui.Insets.all(4.0)
+        st.radius = 8.0
+        st.blocks_input = false
+        v.col("panel", ui.Box { w: .Fixed { pt: 340.0 }, h: .Fixed { pt: tall }, style: v.style(st) }) { mut v =>
+            for i in from..from + shown {
+                let it: view Hint = h.hints.items[i]
+                let on = i == h.at
+                v.row_ix(i, ui.Box { h: .Fixed { pt: 25.0 }, align: .Center, gap: 8.0, style: v.style(ui.Style { pad: ui.Insets.xy(7.0, 0.0), radius: 5.0, bg: .Some(if on { l.wash(0.20) } else { ui.Color.clear() }), hover_bg: .Some(l.hush) }) }) { mut v =>
+                    v.on_click(.Hint(i))
+                    let (sym, c) = match it.kind { .Column => ("circle.fill", l.number), .Table => ("tablecells", l.accent), .Schema => ("folder", l.time), .Alias => ("link", l.dim), .Word => ("textformat", l.word), .Call => ("function", l.string) }
+                    v.system_symbol("what", sym, 14.0, if it.kind is .Column { 6.0 } else { 10.5 }, ui.FACE_MEDIUM, ui.IconTint.Color { color: c })
+                    v.text_box("word", fit(mut v, it.word, mono(12.0), 190.0), .Hug, .Hug, v.style(ui.Style { font: mono(12.0), color: .Some(l.ink) }))
+                    v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                    words(mut v, "note", fit(mut v, it.note, face(11.0, ui.FACE_REGULAR), 90.0), 11.0, ui.FACE_REGULAR, l.faint)
+                }
+            }
+        }
+    }
+}

@@ -51,7 +51,7 @@ test "brackets find each other, but not inside texts" {
     assert s.partner(.Postgres) == .Some((1, 10))
 }
 
-test "words" {
+test "word edges" {
     let s = Script.of("foo.bar  baz")
     assert s.word_right(0) == 3 && s.word_right(3) == 4 && s.word_left(12) == 9
     assert s.word_at(5) == Span { at: 4, end: 7 }

@@ -1,0 +1,260 @@
+/// Everything the window knows, and every message that can change it.
+namespace snom
+
+// ---- The grid
+
+@derive(Copy, Eq, Show)
+pub enum Hold { None, Cells, Width { col: u64, from: f32, was: f32 }, BarY { from: f32, was: f64 }, BarX { from: f32, was: f64 } }
+
+pub struct Grid {
+    x: f64 = 0.0
+    y: f64 = 0.0
+    row: u64 = 0
+    col: u64 = 0
+    /// The other corner of the selection.
+    to_row: u64 = 0
+    to_col: u64 = 0
+    widths: Vec<f32> = []
+    hold: Hold = .None
+    /// The cell being typed in, and its text.
+    typing: Option<str> = .None
+    /// Keys of a vim command so far.
+    keys: str = ""
+    w: f32 = 600.0
+    h: f32 = 400.0
+}
+
+pub const ROW: f32 = 26.0
+pub const HEAD: f32 = 30.0
+pub const GUTTER: f32 = 50.0
+
+// ---- Tabs
+
+@derive(Copy, Eq, Show)
+pub enum TabKind { Query, Table }
+
+@derive(Copy, Eq, Show)
+pub enum Side { Data, Structure, Sql }
+
+pub struct HintBox { hints: Hints, at: u64 = 0 }
+
+pub struct Tab {
+    id: u64
+    kind: TabKind = .Query
+    title: str = ""
+    turn: u64 = 0
+    running: bool = false
+    began: u64 = 0
+    /// What was asked for has come at least once.
+    loaded: bool = false
+    fault: Option<Fault> = .None
+    // A query
+    script: Script = Script {}
+    vim: Vim = Vim {}
+    /// The script cut into pieces, for its colours, and how wide its longest line is.
+    pieces: Vec<Piece> = []
+    pieces_rev: u64 = 0
+    widest: u64 = 0
+    /// Letters an input method is still putting together.
+    composing: str = ""
+    dragging: bool = false
+    ew: f32 = 600.0
+    eh: f32 = 300.0
+    ex: f64 = 0.0
+    ey: f64 = 0.0
+    hints: Option<HintBox> = .None
+    /// The saved query this is, 0 for none, and the text as saved.
+    kept: u64 = 0
+    kept_text: str = ""
+    /// Where the running text starts in the script, to place mistakes.
+    ran_at: u64 = 0
+    wrong: Option<Span> = .None
+    find: Option<str> = .None
+    took_ns: u64 = 0
+    split: f32 = 0.42
+    // What came back: one outcome for each statement, or the page of a table
+    results: Vec<Outcome> = []
+    at: u64 = 0
+    grid: Grid = Grid {}
+    // A table
+    thing: Thing = Thing { name: "" }
+    ask: Ask = Ask { thing: Thing { name: "" } }
+    shape: Option<Shape> = .None
+    side: Side = .Data
+    total: Option<u64> = .None
+    draft: Draft = Draft {}
+    filtering: bool = false
+    /// Rows are being fetched to go below the ones already here.
+    adding: bool = false
+}
+
+pub fn Tab.rows(t: Tab) -> Option<view Rows> { if t.at < t.results.len() { .Some(t.results[t.at].rows) } else { .None } }
+
+// ---- Connections
+
+@derive(Copy, Eq, Show)
+pub enum Link2 { Opening, Up, Down }
+
+pub struct Session {
+    /// Its pair of lanes: `lanes` for browsing, `lanes + 1` for queries.
+    lanes: u64
+    profile: Profile
+    password: str = ""
+    link: Link2 = .Opening
+    /// The second lane has been told whom to call.
+    second: bool = false
+    greeting: str = ""
+    databases: Vec<str> = []
+    fault: Option<Fault> = .None
+    things: Vec<Thing> = []
+    listed: bool = false
+    find: str = ""
+    shut: Set<str> = Set.new()
+    /// The chosen line of the sidebar.
+    line: u64 = 0
+    sy: f64 = 0.0
+    shapes: Map<str, Shape> = Map.new()
+    asked: Set<str> = Set.new()
+    tabs: Vec<Tab> = []
+    tab: u64 = 0
+}
+
+/// One line of the sidebar.
+@derive(Eq, Show)
+pub enum Line2 { Schema { name: str, shut: bool, count: u64 }, Item { ix: u64 } }
+
+/// The form for a connection.
+pub struct Form {
+    profile: Profile
+    password: str = ""
+    ssh_password: str = ""
+    /// The password was left alone, so the saved one stays.
+    keep: bool = false
+    keep_ssh: bool = false
+    show: bool = false
+    url: str = ""
+    port: str = ""
+    ssh_port: str = "22"
+    more: bool = false
+    testing: bool = false
+    tried: Option<str> = .None
+    fault: Option<Fault> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Blank { Url, Name, Host, Port, User, Password, Database, Path, Options, SshHost, SshPort, SshUser, SshKey, SshPassword }
+
+@derive(Copy, Eq, Show)
+pub enum Hunt { Commands, Tables, History }
+
+pub struct Palette { hunt: Hunt = .Commands, text: str = "", at: u64 = 0, sy: f64 = 0.0 }
+
+/// A line of the palette and what it does.
+@derive(Eq, Show)
+pub struct Offer { name: str, note: str = "", keys: str = "", act: Act }
+
+@derive(Eq, Show)
+pub enum Act {
+    None, NewQuery, NewConnection, Home, Settings, Keys, History, Tables, Export, Import, Reload, SideBar, Details, Vim, Shade, CloseTab, Disconnect, Run, RunAll, Save, Format
+    Look { id: str }, Open { ix: u64 }, Structure { ix: u64 }, Past { ix: u64 }, Kept { id: u64 }, Connect { id: u64 }, Session { ix: u64 }, Database { name: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ColumnPart { Name, Type }
+
+/// Something that waits for a yes.
+@derive(Eq, Show)
+pub enum Wait { Run { parts: Vec<str>, at: u64 }, Forget { id: u64 }, CloseTab { ix: u64 }, Disconnect { ix: u64 }, Orders { orders: Vec<Order> }, DropThing { thing: Thing, empty: bool } }
+
+pub enum Sheet {
+    None
+    Form { form: Form }
+    /// Changes waiting to be applied, read before they run.
+    Review { orders: Vec<Order> }
+    Confirm { title: str, text: str, code: str, yes: str, wait: Wait }
+    Settings
+    Keys
+    Export { format: Format }
+    Import { rows: Rows, map: Vec<Option<u64>>, name: str }
+    /// One value at full size.
+    Value { row: u64, col: u64, script: Script, ey: f64, shown: str }
+    SaveQuery { name: str }
+    /// A statement to change the structure, shown before it runs.
+    Alter { what: Alter, name: str, type_name: str, default: str, nullable: bool, field: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Alter { AddColumn, RenameColumn, DropColumn, AddIndex, RenameTable }
+
+@derive(Eq, Show)
+pub enum Menu { None, Column { filter: u64, x: f32, y: f32 }, Op { filter: u64, x: f32, y: f32 }, Session, Database, Engine, Thing { ix: u64, x: f32, y: f32 }, Cell { x: f32, y: f32 }, MapTo { col: u64, x: f32, y: f32 } }
+
+/// Things only the Mac can do, asked for by the state and done by the window's loop.
+@derive(Eq, Show)
+pub enum Need {
+    Copy { text: str }, Paste
+    Job { lane: u64, job: u64 }, Stop { lane: u64 }
+    SaveSettings, SaveProfiles, SaveKept, SavePast, SaveDesks
+    PickFile, ImportFile, ExportFile { name: str }, DatabaseFile
+    Secret { name: str, text: str }, Title { text: str }, Shade, OpenUrl { url: str }, Reveal { path: str }, Quit
+}
+
+pub enum Msg {
+    None
+    // Raw input for the parts that draw themselves
+    GridIn(ui.InputEvent), EditIn(ui.InputEvent), SideIn(ui.InputEvent), ValueIn(ui.InputEvent)
+    Split(f32), SideDrag(f32)
+    // Everywhere
+    Do(Act), Escape, Enter, CloseMenu, Zoom
+    Pal(Option<Hunt>), PalText(str), PalMove(i64), PalPick(u64)
+    ShowMenu(Menu), Toasted
+    // Home and the form
+    HomeText(str), Connect(u64), Edit(u64), Forget(u64), Double(u64), Fresh(Engine), Fill(Blank, str), FormEngine(Engine), FormSecure(Secure), FormStage(Stage), FormFlag(u64), FormTest, FormSave, FormGo, FormFile
+    // Connection
+    Schema(str), OpenThing(u64), ThingMenu(u64, f32, f32), SideText(str), Session(u64), Leave(u64), Database(str), Retry
+    Pick(u64), Close(u64), Move(u64, u64)
+    // Query
+    RunHere, RunAll, Stop, Format2, Result(u64), Hint(u64), FindText(str), FindNext(bool), KeepName(str), KeepDone, OpenKept(u64), DropKept(u64)
+    // Table
+    Show2(Side), Filters, AddFilter, DropFilter(u64), FilterCol(u64, str), FilterOp(u64, Op), FilterText(u64, str), WhereText(str), Filter2, ClearFilters, Reload
+    AddRow, DropRows, SetNull, SetDefault, Undo2, Review, Discard, Apply, CellText(str), CellDone(i64, i64), Follow, OpenValue, SaveValue
+    CopyCells(Format), FilterByCell, Alter2(Alter, str), AlterName(str), AlterType(str), AlterDefault(str), AlterNull, AlterDo, FollowBond(u64, bool)
+    // Sheets
+    Yes, ExportAs(Format), ExportGo, MapTo(u64, Option<u64>), ImportGo, Pref(Pref), Pasted(str), GotFile(str), SaveTo(str)
+}
+
+@derive(Eq, Show)
+pub enum Pref { Shade(Shade), Light(str), Dark(str), Vim, Size(f64), Limit(u64), Guard, History, ClearHistory }
+
+pub struct App {
+    store: Store
+    look: Look
+    w: f32 = 1200.0
+    h: f32 = 760.0
+    /// Nanoseconds since the app began, and seconds since 1970.
+    now: u64 = 0
+    today: u64 = 0
+    calm: bool = false
+    dark: bool = false
+    /// How wide one letter of the fixed-width face is, for each point of its size.
+    cell: f32 = 0.6
+    home: bool = true
+    home_text: str = ""
+    sessions: Vec<Session> = []
+    here: u64 = 0
+    side: bool = true
+    details: bool = false
+    menu: Menu = .None
+    pal: Option<Palette> = .None
+    sheet: Sheet = .None
+    toast: str = ""
+    toast_bad: bool = false
+    toast_path: str = ""
+    toast_until: u64 = 0
+    needs: Vec<Need> = []
+    /// Jobs named by `Need.Job`. They wait here because they are not plain values.
+    jobs: Vec<Job> = []
+    next_tab: u64 = 1
+    focus: Option<ui.Id> = .None
+    side_from: f32 = 0.0
+}

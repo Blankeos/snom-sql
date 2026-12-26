@@ -1,0 +1,201 @@
+/// One connection at work on its own thread. The window sends jobs and gets news; nothing is shared but
+/// a flag that says stop.
+namespace snom
+
+/// Which tab a job is for, and which of its requests. Answers to an older request are dropped.
+@derive(Copy, Eq, Show)
+pub struct Ticket { tab: u64, turn: u64 }
+
+pub enum Job {
+    /// Remember who to connect to, and connect. `quiet` waits until there is something to do.
+    Open { profile: Profile, password: str, asks: str, quiet: bool }
+    Things
+    Shape { thing: Thing }
+    Page { to: Ticket, ask: Ask, shape: Option<Shape>, count: bool }
+    Run { to: Ticket, parts: Vec<str>, limit: u64 }
+    Apply { to: Ticket, orders: Vec<Order> }
+    /// Writes everything a statement gives to a file.
+    Export { ask: Option<Ask>, sql: str, shape: Option<Shape>, format: Format, path: str, table: str }
+    /// Adds the rows of a file to a table.
+    Import { target: Target, rows: Rows, map: Vec<Option<u64>> }
+    Close
+}
+
+pub enum News {
+    Opened { greeting: str, databases: Vec<str> }
+    Shut { fault: Fault }
+    Things { things: Vec<Thing> }
+    Shape { shape: Shape }
+    Page { to: Ticket, ask: Ask, got: Outcome, shape: Shape, count: Option<u64> }
+    /// One statement of several is done.
+    Ran { to: Ticket, got: Outcome }
+    /// All of them are, or one failed.
+    Finished { to: Ticket, fault: Option<Fault>, sql: str, took_ns: u64 }
+    Applied { to: Ticket, changed: u64 }
+    Failed { to: Option<Ticket>, what: str, fault: Fault }
+    Told { text: str, path: str }
+    Progress { text: str }
+}
+
+pub struct Note { lane: u64, news: News }
+
+/// What one lane keeps while its connection lives.
+priv struct Seat { profile: Option<Profile> = .None, password: str = "", asks: str = "", hop: Vec<Hop> = [], db: Vec<Db> = [] }
+
+pub bundle Tools = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, MacTls, Embedded, SqliteLib, Ssh }
+
+/// Serves jobs until told to close.
+pub fn lane(id: u64, jobs: std.sync.Channel<Job>, out: std.sync.Channel<Note>, stop: std.sync.Atomic<u64>) needs { Tools } {
+    let seat = Seat {}
+    while true {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        // A stop that came too late for the last job must not hit this one.
+        stop.store(0, .Release)
+        if job is .Close { seat.shut(); continue }
+        provide { Stop.On(stop) } { seat.take(id, job, out) }
+    }
+    provide { Stop.Never, Way.Direct } { for d in move seat.db { d.close() } }
+    for h in move seat.hop { Ssh.stop(h.h) }
+}
+
+priv fn Seat.shut(mut s: Seat) needs { Tools } {
+    provide { Stop.Never, Way.Direct } { for d in move std.mem.take(mut s.db) { d.close() } }
+    for h in move std.mem.take(mut s.hop) { Ssh.stop(h.h) }
+}
+
+priv fn send_news(out: std.sync.Channel<Note>, lane: u64, move news: News) { let _ = out.send(Note { lane, news }) }
+
+/// Connects when there is no connection, through ssh when the profile says so.
+priv fn Seat.ready(mut s: Seat) needs { Tools, Stop } fails { Fault } {
+    if !s.db.is_empty() { return }
+    let .Some(p) = s.profile else { fail Fault.lost("Not connected") }
+    if p.tunnel.on && !p.engine.traits().file {
+        if !s.hop.is_empty() && Ssh.alive(s.hop[0].h) == 0 { for h in move std.mem.take(mut s.hop) { Ssh.stop(h.h) } }
+        if s.hop.is_empty() { s.hop.push(provide { Way.Direct } { Hop.open(p, s.asks)? }) }
+    }
+    let port: u16 = if s.hop.is_empty() { 0 } else { s.hop[0].port }
+    provide { Way.Tunnel(port) } {
+        let d = Db.open(p, s.password)?
+        if p.read_only { d.only_read() }
+        s.db.push(d)
+    }
+}
+
+priv fn Seat.take(mut s: Seat, id: u64, job: Job, out: std.sync.Channel<Note>) needs { Tools, Stop } {
+    if job is .Open { profile, password, asks, quiet } {
+        s.shut()
+        s.profile = .Some(profile.clone())
+        s.password = password.clone()
+        s.asks = asks.clone()
+        if quiet { return }
+        try {
+            s.ready()?
+            let (greeting, databases) = provide { Way.Direct } { (s.db[0].greeting.clone(), s.db[0].databases() ?? []) }
+            send_news(out, id, .Opened { greeting, databases })
+        } catch { f => send_news(out, id, .Shut { fault: f }) }
+        return
+    }
+    let who: Option<Ticket> = match job { .Page { to: t, .. } => .Some(t), .Run { to: t, .. } => .Some(t), .Apply { to: t, .. } => .Some(t), _ => .None }
+    let what = match job { .Things => "list", .Shape { .. } => "shape", .Page { .. } => "page", .Run { .. } => "run", .Apply { .. } => "apply", .Export { .. } => "export", .Import { .. } => "import", _ => "" }
+    let began = std.sys.Clock.now()
+    // A connection that died while idle is opened again once, unless the job may have changed something.
+    let again = job is .Things | .Shape { .. } | .Page { .. }
+    let had = !s.db.is_empty()
+    for round in 0..2u64 {
+        let fault: Option<Fault> = try {
+            s.ready()?
+            let port: u16 = if s.hop.is_empty() { 0 } else { s.hop[0].port }
+            provide { Way.Tunnel(port) } { s.db[0].work(id, job, out)? }
+            .None
+        } catch { f => .Some(f) }
+        let .Some(f) = fault else { return }
+        if f.gone { let hop: Vec<Hop> = std.mem.replace(mut s.hop, []); s.shut(); s.hop = hop }
+        if f.gone && f.text != "Stopped" && again && had && round == 0 { continue }
+        if job is .Run { to: t, .. } { send_news(out, id, .Finished { to: t, fault: .Some(f), sql: "", took_ns: std.sys.Clock.now() - began }) }
+        else { send_news(out, id, .Failed { to: who, what, fault: f }) }
+        return
+    }
+}
+
+/// Tells the server that this connection only reads, where servers know such a thing.
+priv fn Db.only_read(mut d: Db) needs { Line } {
+    let sql = match d.engine.traits().speech {
+        .Pg => "SET default_transaction_read_only = on"
+        .MySql => "SET SESSION TRANSACTION READ ONLY"
+        .Sqlite => "PRAGMA query_only = ON"
+        _ => return
+    }
+    try { let _ = d.run(sql, [], 0)? } catch { Fault { .. } => () }
+}
+
+priv fn Db.work(mut d: Db, id: u64, job: Job, out: std.sync.Channel<Note>) needs { Line, std.sys.Fs } fails { Fault } {
+    match job {
+        .Things => { let things = d.things()?; send_news(out, id, .Things { things }) }
+        .Shape { thing } => { let shape = d.shape(thing)?; send_news(out, id, .Shape { shape }) }
+        .Page { to: t, ask, shape, count } => {
+            let known = if shape is .Some(s) { s.clone() } else { d.shape(ask.thing)? }
+            let got = d.page(ask, known)?
+            send_news(out, id, .Page { to: t, ask: ask.clone(), got, shape: known.clone(), count: .None })
+            // Counting can be slow, so the rows go first and a stop only loses the count.
+            if count {
+                let n: Option<u64> = try { .Some(d.count(ask, known)?) } catch { f => { if f.gone { fail f }; .None } }
+                if n is .Some(c) { send_news(out, id, .Page { to: t, ask: ask.clone(), got: Outcome {}, shape: Shape { thing: ask.thing.clone() }, count: .Some(c) }) }
+            }
+        }
+        .Run { to: t, parts, limit } => {
+            let began = std.sys.Clock.now()
+            for sql in parts {
+                let r: Result<Outcome, Fault> = try { .Ok(d.run(sql, [], limit)?) } catch { f => .Err(f) }
+                match move r {
+                    .Ok(got) => send_news(out, id, .Ran { to: t, got })
+                    .Err(f) => {
+                        if f.gone { fail f }
+                        send_news(out, id, .Finished { to: t, fault: .Some(f.clone()), sql: sql.clone(), took_ns: std.sys.Clock.now() - began })
+                        return
+                    }
+                }
+            }
+            send_news(out, id, .Finished { to: t, fault: .None, sql: "", took_ns: std.sys.Clock.now() - began })
+        }
+        .Apply { to: t, orders } => { let changed = d.apply(orders)?; send_news(out, id, .Applied { to: t, changed }) }
+        .Export { ask, sql, shape, format, path, table } => {
+            let got = if ask is .Some(a) {
+                let all = a.clone()
+                // Everything, not one page.
+                all.limit = 1_000_000_000
+                d.page(all, if shape is .Some(s) { s.clone() } else { d.shape(a.thing)? })?
+            } else { d.run(sql, [], 0)? }
+            write_rows(got.rows, format, path, d.engine, table)?
+            send_news(out, id, .Told { text: "${got.rows.count()} rows exported", path: path.clone() })
+        }
+        .Import { target, rows, map } => {
+            let total = rows.count()
+            let orders: Vec<Order> = []
+            for r in 0..total {
+                let row: Vec<Value> = []
+                for m in map {
+                    row.push(match m { .None => .Default, .Some(c) => match rows.value(r, c) { .None => .Null, .Some(text) => .Text { text } } })
+                }
+                let one = Draft {}
+                one.fresh.push(row)
+                for o in one.orders(target, Rows {})? { orders.push(o.clone()) }
+            }
+            let _ = d.apply(orders)?
+            send_news(out, id, .Told { text: "${total} rows imported into ${target.table}", path: "" })
+        }
+        _ => {}
+    }
+}
+
+priv fn write_rows(r: Rows, f: Format, path: str, e: Engine, table: str) needs { std.sys.Fs } fails { Fault } {
+    let all = file_head(f, r)
+    let at: u64 = 0
+    let n = r.count()
+    while at < n {
+        let end = std.num.min<u64>(at + 10000, n)
+        all.push_bytes(file_rows(f, r, at, end, at == 0, e, table).view_of())
+        at = end
+    }
+    all.push_str(file_tail(f))
+    try { std.sys.Fs.write_atomic(path, all.view_of())? } catch { std.sys.IoError { .. } => fail Fault { text: "The file could not be written", hint: path.clone() } }
+}
