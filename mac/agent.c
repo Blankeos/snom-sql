@@ -101,7 +101,8 @@ static bool make_room(Agent *a) {
     return mkdtemp(want) && realpath(want, a->room);
 }
 
-static void clear_room(Agent *a) { if (a->room[0]) nftw(a->room, drop, 16, FTW_DEPTH | FTW_PHYS); }
+// Only ever the folder made above. Links in it are removed, not followed.
+static void clear_room(Agent *a) { if (strstr(a->room, "/snom-ask-")) nftw(a->room, drop, 16, FTW_DEPTH | FTW_PHYS); }
 
 static int far(int fd) { fcntl(fd, F_SETFD, FD_CLOEXEC); return fd; }
 
@@ -261,8 +262,9 @@ void snom_agent_stop(uint64_t h) {
     Kin kin[512];
     int code, n = family(a->pid, kin, 0, 512);
     close(a->in);
-    for (int i = 0; i < 100 && !a->done; i++) {
-        // Closing its input is the polite way. After a moment it is told, and after a second it has no choice.
+    for (int i = 0; i < 400 && !a->done; i++) {
+        // Closing its input is the polite way. After a moment it is told, and after four seconds it has no choice.
+        // That is long enough for a download to be undone, which would otherwise leave half a program behind.
         if (i == 15) kill(-a->pid, SIGTERM);
         hear(a);
         if (waitpid(a->pid, &code, WNOHANG) == a->pid) a->done = true;

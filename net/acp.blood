@@ -96,7 +96,7 @@ pub fn Talk.hear(mut t: Talk, line: str) -> Vec<str> {
         if t.stage is .Hello && n == t.waits && code == -32022 && t.version == 1 { t.newer = true; t.stage = .Done; return back }
         // A mode or a model it will not take is no reason to give up.
         if t.stage is .Setup && n == t.waits { back.push(t.prompt()); return back }
-        if n == t.waits || t.stage is .Prompt && n == t.ask_id { t.fault = .Some(acp_fault(code, json_word(e, "message"), t.name)) }
+        if n == t.waits || t.stage is .Prompt && n == t.ask_id { t.fault = .Some(acp_fault(code, error_text(e), t.name)) }
         return back
     }
     let none = std.json.Value.Null
@@ -277,6 +277,14 @@ priv fn Talk.finish(mut t: Talk, why: str, error: str) {
         "max_tokens" => t.fault = .Some(Fault { text: "The answer got too long for the agent" })
         _ => if !have { t.fault = .Some(Fault { text: "The agent gave no answer" }) }
     }
+}
+
+/// What went wrong. Many only say `Internal error` and put the reason next to it.
+priv fn error_text(e: std.json.Value) -> str {
+    let said = json_word(e, "message")
+    let .Some(d) = e.get_view("data") else { return said }
+    for k in ["details", "message", "reason"] { let more = json_word(d, k); if more.len() > 0 && more != said { return if said == "Internal error" { more } else { "${said}. ${more}" } } }
+    said
 }
 
 pub fn acp_fault(code: i64, message: str, name: str) -> Fault {
