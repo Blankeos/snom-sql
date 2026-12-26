@@ -1,0 +1,104 @@
+/// Who writes a statement when somebody asks for one: a coding agent on this computer, or a model behind an address.
+namespace snom
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum HelperKind { None, Agent, Api }
+
+@derive(Eq, Show, std.Json)
+pub struct Helper {
+    kind: HelperKind = .None
+    /// How the agent is started.
+    command: str = ""
+    /// Where the model is, up to `/chat/completions`. Its key is in the Keychain.
+    base: str = ""
+    model: str = ""
+}
+
+/// An agent people have, and how it speaks the Agent Client Protocol.
+pub struct AgentKind { name: str, program: str, command: str }
+
+/// From the protocol's own registry. Any other agent works by its command.
+pub fn agents() -> Vec<AgentKind> { [
+    AgentKind { name: "Claude Code", program: "claude", command: "npx -y @agentclientprotocol/claude-agent-acp" },
+    AgentKind { name: "Codex", program: "codex", command: "npx -y @agentclientprotocol/codex-acp" },
+    AgentKind { name: "Gemini CLI", program: "gemini", command: "gemini --acp" },
+    AgentKind { name: "OpenCode", program: "opencode", command: "opencode acp" },
+    AgentKind { name: "Cursor", program: "cursor-agent", command: "cursor-agent acp" },
+    AgentKind { name: "GitHub Copilot", program: "copilot", command: "copilot --acp" },
+    AgentKind { name: "Goose", program: "goose", command: "goose acp" },
+    AgentKind { name: "Qwen Code", program: "qwen", command: "qwen --acp" },
+    AgentKind { name: "Kimi", program: "kimi", command: "kimi acp" },
+    AgentKind { name: "Cline", program: "cline", command: "cline --acp" },
+    AgentKind { name: "Auggie", program: "auggie", command: "auggie --acp" },
+    AgentKind { name: "Droid", program: "droid", command: "droid exec --output-format acp-daemon" },
+    AgentKind { name: "Grok", program: "grok", command: "grok agent stdio" },
+    AgentKind { name: "Kilo Code", program: "kilo", command: "kilo acp" },
+    AgentKind { name: "Kiro", program: "kiro-cli", command: "kiro-cli acp" },
+    AgentKind { name: "Junie", program: "junie", command: "junie --acp=true" },
+    AgentKind { name: "Mistral Vibe", program: "vibe-acp", command: "vibe-acp" },
+    AgentKind { name: "Devin", program: "devin", command: "devin acp" }
+] }
+
+/// A place that speaks the API most of them copy.
+pub struct ApiKind { name: str, base: str, key: bool }
+
+pub fn apis() -> Vec<ApiKind> { [
+    ApiKind { name: "AI Gateway", base: "https://ai-gateway.vercel.sh/v1", key: true },
+    ApiKind { name: "OpenRouter", base: "https://openrouter.ai/api/v1", key: true },
+    ApiKind { name: "OpenAI", base: "https://api.openai.com/v1", key: true },
+    ApiKind { name: "Ollama", base: "http://localhost:11434/v1", key: false },
+    ApiKind { name: "LM Studio", base: "http://localhost:1234/v1", key: false }
+] }
+
+/// What to call it in a sentence.
+pub fn Helper.label(h: Helper) -> str {
+    match h.kind {
+        .None => ""
+        .Agent => { for k in agents() { if k.command == h.command { return k.name.clone() } }; let w = command_words(h.command); if w.is_empty() { "" } else { std.path.file_name(w[0]) ?? w[0].clone() } }
+        .Api => { for k in apis() { if k.base == h.base { return if h.model.len() > 0 { "${h.model} on ${k.name}" } else { k.name.clone() } } }; if h.model.len() > 0 { h.model.clone() } else { h.base.clone() } }
+    }
+}
+
+/// Whether there is enough to ask it anything.
+pub fn Helper.ready(h: Helper) -> bool {
+    match h.kind { .None => false, .Agent => h.command.trim().len() > 0, .Api => h.base.trim().len() > 0 && h.model.trim().len() > 0 }
+}
+
+/// Where an API is.
+@derive(Eq, Show)
+pub struct Base { safe: bool, host: str, port: u16, path: str }
+
+pub fn read_base(text: str) -> Option<Base> {
+    let t = text.trim().clone()
+    let safe = !std.text.ascii_lower_str(t).starts_with("http://")
+    if cut_at(t, "://") is .Some((_, rest)) { t = rest }
+    // Neither belongs in an address, and a password there would end up in the settings file.
+    if t.contains("@") || t.contains("?") || t.contains("#") || t.contains(" ") { return .None }
+    while t.ends_with("/") { t = t[0..t.len() - 1].clone() }
+    if t.ends_with("/chat/completions") { t = t[0..t.len() - 17].clone() }
+    let (place, path) = if cut_at(t, "/") is .Some((a, b)) { (a, "/${b}") } else { (t.clone(), "") }
+    let (host, port): (str, u16) = (place.clone(), if safe { 443 } else { 80 })
+    if place.starts_with("[") {
+        let .Some((a, b)) = cut_at(place, "]") else { return .None }
+        host = a[1..a.len()].clone()
+        if b.starts_with(":") { port = (whole(b[1..b.len()].clone()) ?? return .None).to_u16() }
+    } else if cut_at(place, ":") is .Some((a, b)) { host = a; port = (whole(b) ?? return .None).to_u16() }
+    if host.len() == 0 || port == 0 { return .None }
+    .Some(Base { safe, host: std.text.ascii_lower_str(host).clone(), port, path })
+}
+
+/// Whether a host is this computer, where nobody can listen in between.
+pub fn is_here(host: str) -> bool { host == "localhost" || host == "::1" || host.starts_with("127.") && whole(host.replace(".", "")) is .Some(_) }
+
+/// Whether it is in the same house: a private address, or a name only this network knows.
+pub fn is_near(host: str) -> bool {
+    if is_here(host) || host.ends_with(".local") { return true }
+    let p = host.split(".")
+    if p.len() != 4 { return false }
+    let n: Vec<u64> = []
+    for x in p { n.push(whole(x.clone()) ?? return false) }
+    n[0] == 10 || n[0] == 192 && n[1] == 168 || n[0] == 172 && n[1] >= 16 && n[1] < 32
+}
+
+/// The Keychain item of an API's key. It belongs to one host, so another address never gets it.
+pub fn helper_key_name(base: str) -> str { if read_base(base) is .Some(b) { "ask@${b.host}:${b.port}" } else { "" } }

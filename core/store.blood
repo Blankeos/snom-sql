@@ -19,6 +19,7 @@ pub struct Settings {
     guard: bool = true
     history: bool = true
     next_id: u64 = 1
+    helper: Helper = Helper {}
 }
 
 @derive(Eq, Show, std.Json)
