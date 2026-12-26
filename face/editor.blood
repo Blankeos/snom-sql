@@ -50,7 +50,7 @@ priv fn Tab.place_at(t: Tab, x: f32, y: f32, size: f32, letter: f32) -> u64 {
 pub fn Tab.edit_event(mut t: Tab, e: ui.InputEvent, vim: bool, engine: Engine, size: f32, letter: f32, now: u64) -> EditWish {
     let before = t.script.rev
     let wish = t.edit_step(e, vim, engine, size, letter, now)
-    if t.script.rev != before { t.wrong = .None; t.refresh(engine) }
+    if t.script.rev != before { t.wrong = .None; t.refresh(engine); t.reveal_caret(size, letter) }
     wish
 }
 
@@ -299,7 +299,7 @@ pub fn draw_editor(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, h: f32) {
     for p in [Part.Space, Part.Word, Part.Keyword, Part.Number, Part.Text, Part.Name, Part.Note, Part.Mark, Part.Slot] {
         id_styles.push(v.style(ui.Style { font: mono(size), color: .Some(l.part(p)), pad: ui.Insets.xy(0.0, pad), skip_text_measure: true }))
     }
-    v.stack("editor", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(ui.Style { clip_children: true, bg: .Some(l.card) }) }) { mut v =>
+    v.stack("editor", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
         v.col("top", ui.Box { h: .Fill, pad: ui.Insets { left: EDIT_GUTTER, top: if shift < 0.0 { -shift } else { 0.0 }, right: 0.0, bottom: 0.0 } }) { mut v =>
             v.stack("window", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
                 v.row("shift-y", ui.Box { h: .Fixed { pt: tall - std.num.max<f32>(shift, 0.0) }, w: .Fixed { pt: across }, align: .End }) { mut v =>
@@ -310,11 +310,11 @@ pub fn draw_editor(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, h: f32) {
                                 let from = s.start(line)
                                 let end = s.stop(line)
                                 v.stack_ix(line, ui.Box { h: .Fixed { pt: step } }) { mut v =>
-                                    if line == caret_line && sel.at == sel.end { v.rect("now", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.with_alpha(l.ink, if l.dark { 0.035 } else { 0.03 })) }) }) }
+                                    if line == caret_line && sel.at == sel.end { v.rect("now", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.with_alpha(l.ink, if l.dark { 0.009 } else { 0.035 })) }) }) }
                                     if sel.end > sel.at && sel.at <= end && sel.end >= from && !(sel.end == from && sel.at < from) {
                                         let ca = if sel.at <= from { 0 } else { s.column(sel.at) }
                                         let cb = if sel.end > end { s.column(end) + 1 } else { s.column(sel.end) }
-                                        band(mut v, "sel", ca.to_f32() * letter, (cb - ca).to_f32() * letter, step, v.style(ui.Style { bg: .Some(l.wash(if l.dark { 0.26 } else { 0.20 })) }))
+                                        band(mut v, "sel", ca.to_f32() * letter, (cb - ca).to_f32() * letter, step, v.style(ui.Style { bg: .Some(l.wash(0.24)) }))
                                     }
                                     if pair is .Some((p, q)) {
                                         let box_st = v.style(ui.Style { radius: 3.0, bg: .Some(l.wash(0.22)) })

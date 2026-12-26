@@ -1,21 +1,24 @@
 /// The first screen: every saved connection, and the form that makes one.
 namespace snom
 
+/// The room on each side of something `most` wide in the middle.
+priv fn beside(all: f32, most: f32) -> f32 { std.num.max<f32>((all - most) * 0.5, 36.0) }
+
 pub fn draw_home(mut v: ui.View<Msg>, a: App) {
     let l: view Look = a.look
     let find = a.home_text.trim().clone()
     v.stack("face", ui.Box { h: .Fill }) { mut v =>
         draw_strip(mut v, a, "")
         if a.store.profiles.is_empty() { draw_first(mut v, a); return }
-        v.scroll("home", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 40.0, top: TOP + 34.0, right: 40.0, bottom: 40.0 } }) { mut v =>
-            v.col("body", ui.Box { max_w: 720.0, gap: 20.0 }) { mut v =>
+        v.scroll("home", ui.Box { h: .Fill, pad: ui.Insets { left: beside(a.w, 720.0), top: TOP + 34.0, right: beside(a.w, 720.0), bottom: 40.0 } }) { mut v =>
+            v.col("body", ui.Box { gap: 20.0 }) { mut v =>
                 v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                     v.text_box("title", "Connections", .Fill, .Hug, v.style(ui.Style { font: face(20.0, ui.FACE_SEMIBOLD), color: .Some(l.ink) }))
                     v.describe_heading()
                     if !a.sessions.is_empty() { press(mut v, l, "back", "Back to ${a.sessions[a.here].profile.label()}", .Soft, .Session(a.here)) }
                     press(mut v, l, "new", "New connection", .Main, .Do(.NewConnection))
                 }
-                v.field("find", "Search, or paste a connection URL", a.home_text, ui.FieldSpec { h: .Fixed { pt: 34.0 }, style: v.style(ui.Style { font: face(13.0, ui.FACE_REGULAR), pad: ui.Insets.xy(12.0, 8.5), radius: 9.0, ..field_style(l) }) }) { move t => if t.contains("://") { .Url(t) } else { .HomeText(t) } }
+                v.field("find", "Search, or paste a connection URL", a.home_text, ui.FieldSpec { h: .Fixed { pt: 34.0 }, style: v.style(ui.Style { font: face(13.0, ui.FACE_REGULAR), pad: ui.Insets.xy(12.0, 8.5), radius: 9.0, ..field_style(l, a.home_text) }) }) { move t => if t.contains("://") { .Url(t) } else { .HomeText(t) } }
                 v.on_key(.Enter, ui.Mods {}, home_go(a, find))
                 v.col("list", ui.Box { gap: 2.0 }) { mut v =>
                     let shown: u64 = 0
@@ -78,14 +81,14 @@ pub fn home_short(path: str) -> str {
 /// Nothing saved yet: one field, and every engine to pick from.
 priv fn draw_first(mut v: ui.View<Msg>, a: App) {
     let l: view Look = a.look
-    v.scroll("first", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 40.0, top: std.num.max<f32>((a.h - 520.0) * 0.5, TOP + 10.0), right: 40.0, bottom: 30.0 } }) { mut v =>
-        v.col("body", ui.Box { max_w: 640.0, gap: 22.0 }) { mut v =>
+    v.scroll("first", ui.Box { h: .Fill, pad: ui.Insets { left: beside(a.w, 660.0), top: std.num.max<f32>((a.h - 520.0) * 0.5, TOP + 10.0), right: beside(a.w, 660.0), bottom: 30.0 } }) { mut v =>
+        v.col("body", ui.Box { gap: 22.0 }) { mut v =>
             v.col("head", ui.Box { gap: 6.0 }) { mut v =>
                 v.text_box("title", "Open a database", .Fill, .Hug, v.style(ui.Style { font: face(24.0, ui.FACE_SEMIBOLD), color: .Some(l.ink) }))
                 v.describe_heading()
                 words_fill(mut v, "text", "Paste a URL, drop a file on the window, or pick what you have.", 13.0, ui.FACE_REGULAR, l.dim)
             }
-            v.field("url", "postgres://user@host/database", a.home_text, ui.FieldSpec { h: .Fixed { pt: 38.0 }, style: v.style(ui.Style { font: face(13.5, ui.FACE_REGULAR), pad: ui.Insets.xy(13.0, 10.0), radius: 10.0, ..field_style(l) }) }) { move t => if t.contains("://") { .Url(t) } else { .HomeText(t) } }
+            v.field("url", "postgres://user@host/database", a.home_text, ui.FieldSpec { h: .Fixed { pt: 38.0 }, style: v.style(ui.Style { font: face(13.5, ui.FACE_REGULAR), pad: ui.Insets.xy(13.0, 10.0), radius: 10.0, ..field_style(l, a.home_text) }) }) { move t => if t.contains("://") { .Url(t) } else { .HomeText(t) } }
             engine_grid(mut v, l, 4, |e| -> Msg { .Fresh(e) })
         }
     }
@@ -130,7 +133,7 @@ pub fn draw_form(mut v: ui.View<Msg>, a: App, f: Form) {
         }
         v.scroll("body", ui.Box { h: .Hug, max_h: a.h - 190.0, gap: 9.0, pad: ui.Insets { left: 22.0, top: 8.0, right: 22.0, bottom: 14.0 } }) { mut v =>
             if p.id == 0 {
-                v.field("url", "Paste a URL to fill this in", f.url, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: v.style(ui.Style { pad: ui.Insets.xy(10.0, 8.0), radius: 8.0, ..field_style(l) }) }) { move s => .Url(s) }
+                v.field("url", "Paste a URL to fill this in", f.url, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: v.style(ui.Style { pad: ui.Insets.xy(10.0, 8.0), radius: 8.0, ..field_style(l, f.url) }) }) { move s => .Url(s) }
                 v.spacer("gap", .Fill, .Fixed { pt: 4.0 })
             }
             labelled(mut v, l, "engine", "Database") { mut v =>
@@ -155,7 +158,7 @@ pub fn draw_form(mut v: ui.View<Msg>, a: App, f: Form) {
             } else {
                 labelled(mut v, l, "host", host_word(p.engine)) { mut v =>
                     input(mut v, l, "text", host_hint(p.engine), p.host, |move s| -> Msg { .Fill(.Host, s) })
-                    if !(p.engine is .Snowflake | .BigQuery | .Dynamo) { v.field("port", "Port", f.port, ui.FieldSpec { w: .Fixed { pt: 72.0 }, h: .Fixed { pt: 28.0 }, style: v.style(field_style(l)) }) { move s => .Fill(.Port, s) } }
+                    if !(p.engine is .Snowflake | .BigQuery | .Dynamo) { v.field("port", "Port", f.port, ui.FieldSpec { w: .Fixed { pt: 72.0 }, h: .Fixed { pt: 28.0 }, style: v.style(field_style(l, f.port)) }) { move s => .Fill(.Port, s) } }
                 }
                 if !(p.engine is .LibSql) { labelled(mut v, l, "user", user_word(p.engine)) { mut v => input(mut v, l, "text", if t.user.len() > 0 { t.user } else { "Optional" }, p.user, |move s| -> Msg { .Fill(.User, s) }) } }
                 labelled(mut v, l, "password", pass_word(p.engine)) { mut v =>
@@ -178,7 +181,7 @@ pub fn draw_form(mut v: ui.View<Msg>, a: App, f: Form) {
                 if p.tunnel.on {
                     labelled(mut v, l, "ssh-host", "SSH host") { mut v =>
                         input(mut v, l, "text", "bastion.example.com", p.tunnel.host, |move s| -> Msg { .Fill(.SshHost, s) })
-                        v.field("port", "Port", f.ssh_port, ui.FieldSpec { w: .Fixed { pt: 72.0 }, h: .Fixed { pt: 28.0 }, style: v.style(field_style(l)) }) { move s => .Fill(.SshPort, s) }
+                        v.field("port", "Port", f.ssh_port, ui.FieldSpec { w: .Fixed { pt: 72.0 }, h: .Fixed { pt: 28.0 }, style: v.style(field_style(l, f.ssh_port)) }) { move s => .Fill(.SshPort, s) }
                     }
                     labelled(mut v, l, "ssh-user", "SSH user") { mut v => input(mut v, l, "text", "From your ssh config", p.tunnel.user, |move s| -> Msg { .Fill(.SshUser, s) }) }
                     labelled(mut v, l, "ssh-key", "Key file") { mut v => input(mut v, l, "text", "From your ssh config or agent", p.tunnel.key, |move s| -> Msg { .Fill(.SshKey, s) }) }
@@ -202,7 +205,7 @@ pub fn draw_form(mut v: ui.View<Msg>, a: App, f: Form) {
 }
 
 priv fn secret_field(mut v: ui.View<Msg>, l: Look, hint: str, value: str, show: bool, b: Blank) {
-    v.field("text", hint, if show { value.clone() } else { masked(value) }, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: v.style(field_style(l)) }) { move s => .Fill(b, s) }
+    v.field("text", hint, if show { value.clone() } else { masked(value) }, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: v.style(field_style(l, value)) }) { move s => .Fill(b, s) }
 }
 
 priv fn host_word(e: Engine) -> str { match e { .Snowflake => "Account", .BigQuery => "Endpoint", .Dynamo => "Endpoint", _ => "Host" } }
