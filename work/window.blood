@@ -180,6 +180,7 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
     let pause: u64 = 0
     let shot = ""
     let settling: u64 = 0
+    let rush = false
     let first = true
     let drawn: u64 = 0
     let looked: u64 = 0
@@ -202,7 +203,7 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
         if watching { let _ = sh.route_event(ui.engine.HostEvent { kind: 1, mods: 0, a: 0, b: 0, t_ns: std.sys.Clock.now() }, mut scene, mut a) }
 
         // A script plays the part of the person.
-        if watching && shot.len() == 0 && !(a.awaits() && now < pause + 20 * SECOND) && now >= pause {
+        if watching && shot.len() == 0 && (rush || !(a.awaits() && now < pause + 20 * SECOND)) && now >= pause {
             if cue >= start.script.len() { break }
             else {
                 let s: view Cue = start.script[cue]
@@ -219,6 +220,9 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
                     "drop" => take_file(mut a, s.with)
                     "shot" => shot = "${start.watch}/${s.with}.png"
                     "idle" => {}
+                    // From here on nothing waits for the database, or waits again.
+                    "rush" => rush = true
+                    "calm" => rush = false
                     "wait" => pause = now + (std.num.parse_u64(s.with) ?? 100) * 1_000_000
                     "say" => std.sys.Stdio.write_out("${a.report()}\n") ?? ()
                     _ => std.sys.Stdio.write_out("unknown step ${s.what}\n") ?? ()
@@ -270,7 +274,7 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
             if first && start.watch == "-" { std.sys.Stdio.write_out("first picture after ${(std.sys.Clock.now() - began) / 1_000_000} ms\n") ?? () }
         }
         // What was asked to have the keyboard may only exist now that it has been drawn.
-        if shot.len() > 0 && !a.awaits() { if settling == 0 { settling = now }; if scene.wants_frame() && now < settling + SECOND / 3 { continue }; let _ = sh.screenshot(shot); shot = ""; settling = 0 }
+        if shot.len() > 0 && (rush || !a.awaits()) { if settling == 0 { settling = now }; if scene.wants_frame() && now < settling + SECOND / 3 { continue }; let _ = sh.screenshot(shot); shot = ""; settling = 0 }
         first = false
     }
     for i in 0..a.sessions.len() { a.note_desk(i) }

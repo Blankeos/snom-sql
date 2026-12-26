@@ -136,7 +136,7 @@ pub fn draw_form(mut v: ui.View<Msg>, a: App, f: Form) {
                 v.field("url", "Paste a URL to fill this in", f.url, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: v.style(ui.Style { pad: ui.Insets.xy(10.0, 8.0), radius: 8.0, ..field_style(l, f.url) }) }) { move s => .Url(s) }
                 v.spacer("gap", .Fill, .Fixed { pt: 4.0 })
             }
-            labelled(mut v, l, "engine", "Database") { mut v =>
+            labelled(mut v, l, "engine", "Type") { mut v =>
                 v.stack("pick", ui.Box { h: .Fixed { pt: 30.0 } }) { mut v =>
                     let id = v.scope_id().child("press")
                     v.button_box("press", "${t.name}. Change", .Fill, .Fill, v.style(ui.Style { font: face(0.0, 0), radius: 7.0, bg: .Some(l.hush), hover_bg: .Some(l.pick), pad: ui.Insets.zero(), focus_for: id }), .ShowMenu(if a.menu is .Engine { .None } else { .Engine }))
