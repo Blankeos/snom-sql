@@ -10,3 +10,9 @@ test "tidying goes deeper in a nested statement" {
     let t = tidy_sql("select * from a where x in (select id from b where y between 1 and 2)", .Postgres)
     assert t == "SELECT *\nFROM a\nWHERE x IN (\n  SELECT id\n  FROM b\n  WHERE y BETWEEN 1 AND 2\n)"
 }
+
+test "a table made on one line gets a line for every column" {
+    let one = "CREATE TABLE orders (id INTEGER PRIMARY KEY, total DECIMAL(10,2), status TEXT DEFAULT 'a, (b', note TEXT);\n\nCREATE INDEX i ON orders(id, total);"
+    assert tidy_ddl(one) == "CREATE TABLE orders (\n  id INTEGER PRIMARY KEY,\n  total DECIMAL(10,2),\n  status TEXT DEFAULT 'a, (b',\n  note TEXT\n);\n\nCREATE INDEX i ON orders(id, total);"
+    assert tidy_ddl("CREATE TABLE a (b INT, c INT)") == "CREATE TABLE a (b INT, c INT)"
+}

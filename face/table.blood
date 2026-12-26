@@ -46,7 +46,7 @@ pub fn draw_table(mut v: ui.View<Msg>, a: App, t: Tab, f: Frame) {
                 table_foot(mut v, a, t, f)
             }
             .Structure => draw_shape(mut v, a, t, f)
-            .Sql => v.col("sql-at", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: BAR, right: 0.0, bottom: 0.0 } }) { mut v => if t.shape is .Some(s) { draw_code(mut v, a, "ddl", s.ddl, f.w, f.h - BAR) } }
+            .Sql => v.col("sql-at", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: BAR, right: 0.0, bottom: 0.0 } }) { mut v => if t.shape is .Some(s) { draw_code(mut v, a, "ddl", wrap_code(tidy_ddl(s.ddl), std.num.max<u64>(((f.w - 40.0) / (a.store.settings.size.to_f32() * a.cell)).to_u64(), 20)), f.w, f.h - BAR) } }
         }
         if t.side is .Data && !t.results.is_empty() {
             // The grid places itself: its corner is at the bottom of whatever is above it.
@@ -145,7 +145,7 @@ priv fn draw_filters(mut v: ui.View<Msg>, a: App, t: Tab, f: Frame) {
         v.row("last", ui.Box { h: .Fixed { pt: FILTER }, align: .Center, gap: 6.0 }) { mut v =>
             press(mut v, l, "add", "Add filter", .Soft, .AddFilter)
             if a.engine().traits().sql || a.engine() is .Mongo {
-                v.field("where", if a.engine() is .Mongo { "or your own: {\"total\": {\"$$gt\": 10}}" } else { "or your own condition: total > 10" }, t.ask.where, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: v.style(ui.Style { font: mono(12.0), ..field_style(l) }) }) { move s => .WhereText(s) }
+                v.field("where", if a.engine() is .Mongo { "or your own: {\"total\": {\"$$gt\": 10}}" } else { "or your own condition: total > 10" }, t.ask.where, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: v.style(ui.Style { font: mono(12.0), ..field_style(l, t.ask.where) }) }) { move s => .WhereText(s) }
                 v.on_key(.Enter, ui.Mods {}, .Filter2)
             } else { v.spacer("gap", .Fill, .Fill) }
             press(mut v, l, "clear", "Clear", .Soft, .ClearFilters)
