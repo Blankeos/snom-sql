@@ -45,7 +45,7 @@ pub fn fit_end(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) -> str
 pub fn tone_style(l: Look, tone: Tone) -> ui.Style {
     match tone {
         .Main => ui.Style { bg: .Some(l.accent), hover_bg: .Some(ui.Color.over_srgb(l.accent, l.on_accent, 0.12)), pressed_bg: .Some(ui.Color.over_srgb(l.accent, l.on_accent, 0.22)), color: .Some(l.on_accent) }
-        .Soft => ui.Style { bg: .Some(l.hush), hover_bg: .Some(l.pick), pressed_bg: .Some(ui.Color.with_alpha(l.ink, 0.15)), color: .Some(l.ink) }
+        .Soft => ui.Style { bg: .Some(l.hush), hover_bg: .Some(l.pick), pressed_bg: .Some(ui.Color.with_alpha(l.ink, if l.dark { 0.04 } else { 0.18 })), color: .Some(l.ink) }
         .Bare => ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hush), pressed_bg: .Some(l.pick), color: .Some(l.dim), hover_color: .Some(l.ink) }
         .Danger => ui.Style { bg: .Some(l.bad), hover_bg: .Some(ui.Color.over_srgb(l.bad, l.card, 0.12)), pressed_bg: .Some(ui.Color.over_srgb(l.bad, l.card, 0.22)), color: .Some(if l.dark { l.paper } else { l.card }) }
     }
@@ -78,16 +78,16 @@ pub fn glyph(mut v: ui.View<Msg>, key: str, symbol: str, size: f32, color: ui.Co
     v.decorative()
 }
 
-/// The look of a field to type in.
-pub fn field_style(l: Look) -> ui.Style {
+/// The look of a field to type in. An empty one shows its hint, which is quieter than a value.
+pub fn field_style(l: Look, value: str) -> ui.Style {
     ui.Style {
-        bg: .Some(l.hush), color: .Some(l.ink), caret_ink: .Some(l.accent), radius: 7.0, pad: ui.Insets.xy(9.0, 6.0), font: face(12.5, ui.FACE_REGULAR),
+        bg: .Some(l.hush), color: .Some(if value.len() == 0 { l.faint } else { l.ink }), caret_ink: .Some(l.accent), radius: 7.0, pad: ui.Insets.xy(9.0, 6.0), font: face(12.5, ui.FACE_REGULAR),
         border_w: 1.0, border: .Some(ui.Color.clear()), hover_border: .Some(l.line),
     }
 }
 
 pub fn input(mut v: ui.View<Msg>, l: Look, key: str, hint: str, value: str, send: |move str| -> Msg) {
-    v.field(key, hint, value, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: v.style(field_style(l)) }, send)
+    v.field(key, hint, value, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: v.style(field_style(l, value)) }, send)
 }
 
 pub fn line_across(mut v: ui.View<Msg>, l: Look, key: str) { v.rect(key, ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(l.line) }) }) }
@@ -100,7 +100,7 @@ pub fn badge(mut v: ui.View<Msg>, l: Look, key: str, e: Engine, side: f32) {
     let bg = if l.dark { ui.Color.over_srgb(l.card, c, 0.24) } else { ui.Color.over_srgb(l.card, c, 0.16) }
     let ink = if l.dark { ui.Color.over_srgb(c, l.ink, 0.35) } else { ui.Color.over_srgb(c, l.ink, 0.38) }
     let size = side * 0.42
-    v.text_box(key, t.mark, .Fixed { pt: side }, .Fixed { pt: side }, v.style(ui.Style { font: centred(size, ui.FACE_SEMIBOLD), color: .Some(ink), bg: .Some(bg), radius: side * 0.27, squircle: true, pad: ui.Insets.xy(0.0, (side - size * 1.22) * 0.5) }))
+    v.row(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side }, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(bg), radius: side * 0.27, squircle: true }) }) { mut v => words(mut v, "mark", t.mark, size, ui.FACE_SEMIBOLD, ink) }
     v.decorative()
 }
 
@@ -113,7 +113,7 @@ pub fn choices(mut v: ui.View<Msg>, l: Look, key: str, labels: [str], at: u64, p
                 let id = v.scope_id().child("item")
                 let st = ui.Style {
                     font: centred(12.0, ui.FACE_MEDIUM), radius: 5.5, pad: ui.Insets.xy(11.0, 4.5), focus_for: id, animate: true,
-                    bg: .Some(if on { if l.dark { ui.Color.with_alpha(l.ink, 0.13) } else { l.card } } else { ui.Color.clear() }), color: .Some(if on { l.ink } else { l.dim }), hover_color: .Some(l.ink),
+                    bg: .Some(if on { if l.dark { ui.Color.with_alpha(l.ink, 0.038) } else { l.card } } else { ui.Color.clear() }), color: .Some(if on { l.ink } else { l.dim }), hover_color: .Some(l.ink),
                     shadow_blur: if on && !l.dark { 3.0 } else { 0.0 }, shadow_dy: if on && !l.dark { 1.0 } else { 0.0 }, shadow_alpha: if on && !l.dark { 0.12 } else { 0.0 },
                 }
                 v.button_box("item", labels[i], .Hug, .Fill, v.style(st), pick(i))
@@ -132,7 +132,7 @@ pub fn switch_row(mut v: ui.View<Msg>, l: Look, key: str, name: str, hint: str, 
         }
         let id = v.scope_id().child("track").child("press")
         v.stack("track", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 20.0 } }) { mut v =>
-            let st = v.style(ui.Style { font: ui.Font.sized(0.0, 0), radius: 10.0, bg: .Some(if on { l.accent } else { l.pick }), pad: ui.Insets.zero(), animate: true, focus_for: id })
+            let st = v.style(ui.Style { font: ui.Font.sized(0.0, 0), radius: 10.0, bg: .Some(if on { l.accent } else { ui.Color.over_srgb(l.card, l.ink, 0.20) }), pad: ui.Insets.zero(), animate: true, focus_for: id })
             v.button_box("press", name, .Fill, .Fill, st, move msg)
             v.describe_switch(on)
             v.row("over", ui.Box { h: .Fill, pad: ui.Insets { left: if on { 16.0 } else { 2.0 }, top: 2.0, right: 0.0, bottom: 0.0 }, style: v.style(ui.Style { animate: true }) }) { mut v =>
@@ -146,6 +146,7 @@ pub fn switch_row(mut v: ui.View<Msg>, l: Look, key: str, name: str, hint: str, 
 /// A sheet in the middle of the window. A click beside it sends `close`.
 pub fn sheet(mut v: ui.View<Msg>, l: Look, key: str, width: f32, max_h: f32, move close: Msg, body: |mut ui.View<Msg>| -> ()) {
     v.stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true, fade_enter: true, fade_exit: true }) }) { mut v =>
+        over_keys(mut v)
         v.rect("away", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(if l.dark { ui.Color.srgb(0, 0, 0, 0.5) } else { ui.Color.srgb(30, 34, 38, 0.22) }) }) })
         v.on_click(move close)
         v.decorative()
@@ -159,9 +160,18 @@ pub fn sheet(mut v: ui.View<Msg>, l: Look, key: str, width: f32, max_h: f32, mov
     }
 }
 
+/// What still works while something covers the window, whose own shortcuts then rest.
+pub fn over_keys(mut v: ui.View<Msg>) {
+    v.key(.Escape, ui.Mods {}, .Escape)
+    v.key(.Enter, mod_cmd(), .Enter)
+    v.key(.Char { ch: 115 }, mod_cmd(), .SaveKey)
+    v.key(.Char { ch: 107 }, mod_cmd(), .Pal(.Some(.Commands)))
+}
+
 /// A list that floats at a place in the window.
 pub fn popup(mut v: ui.View<Msg>, l: Look, key: str, x: f32, y: f32, width: f32, max_h: f32, move close: Msg, body: |mut ui.View<Msg>| -> ()) {
     v.stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+        over_keys(mut v)
         v.rect("away", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
         v.on_click(move close)
         v.decorative()
