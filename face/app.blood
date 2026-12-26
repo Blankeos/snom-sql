@@ -1,2 +1,600 @@
+/// What every message does. Nothing here draws, and nothing here touches the Mac or a database: it only
+/// changes what the app knows and asks for the rest through `needs`.
 namespace snom
+
+pub fn App.new(move store: Store, dark: bool, letter: f32) -> App {
+    let a = App { store, look: look_of("snow"), dark, cell: letter }
+    a.dress()
+    a
+}
+
+/// Puts on the theme that the settings and the Mac ask for.
+pub fn App.dress(mut a: App) {
+    let s = a.store.settings.clone()
+    let dark = match s.shade { .System => a.dark, .Light => false, .Dark => true }
+    a.look = look_of(if dark { s.dark } else { s.light })
+}
+
+pub fn App.need(mut a: App, move n: Need) { a.needs.push(n) }
+
 pub fn App.engine(a: App) -> Engine { if a.here < a.sessions.len() { a.sessions[a.here].profile.engine } else { .Postgres } }
+
+/// Whether a connection is open and shown.
+pub fn App.working(a: App) -> bool { !a.home && a.here < a.sessions.len() }
+
+pub fn App.has_tab(a: App) -> bool { a.working() && a.sessions[a.here].tab < a.sessions[a.here].tabs.len() }
+
+pub fn App.tell(mut a: App, text: str, bad: bool) {
+    a.toast = text.clone()
+    a.toast_bad = bad
+    a.toast_path = ""
+    a.toast_until = a.now + if bad { 7_000_000_000 } else { 3_500_000_000 }
+}
+
+pub fn App.letter(a: App) -> f32 { a.store.settings.size.to_f32() * a.cell }
+pub fn App.edit_size(a: App) -> f32 { a.store.settings.size.to_f32() + 0.5 }
+
+pub fn App.job(mut a: App, lane: u64, move j: Job) { a.jobs.push(move j); let n = a.jobs.len() - 1; a.need(.Job { lane, job: n }) }
+
+// ---- Connections
+
+pub fn App.profile(a: App, id: u64) -> Option<Profile> {
+    for p in a.store.profiles { if p.id == id { return .Some(p.clone()) } }
+    .None
+}
+
+pub fn secret_name(id: u64) -> str { "connection-${id}" }
+pub fn ssh_name(id: u64) -> str { "ssh-${id}" }
+
+/// A pair of lanes nobody uses.
+priv fn App.free_lanes(a: App) -> Option<u64> {
+    let n: u64 = 0
+    while n < LANES { if !(a.sessions.any { s => s.lanes == n }) { return .Some(n) }; n += 2 }
+    .None
+}
+
+pub const LANES: u64 = 12
+
+/// Opens a connection. The password is already at hand.
+pub fn App.connect(mut a: App, p: Profile, password: str) {
+    for i in 0..a.sessions.len() {
+        if p.id > 0 && a.sessions[i].profile.id == p.id {
+            a.here = i
+            a.home = false
+            if a.sessions[i].link is .Down { a.reopen(i) }
+            return
+        }
+    }
+    let .Some(lanes) = a.free_lanes() else { a.tell("Six connections are open already. Close one first.", true); return }
+    let s = Session { lanes, profile: p.clone(), password: password.clone() }
+    a.sessions.push(s)
+    a.here = a.sessions.len() - 1
+    a.home = false
+    a.side = true
+    a.restore(p.id)
+    a.reopen(a.here)
+    a.need(.Title { text: p.label() })
+}
+
+pub fn App.reopen(mut a: App, i: u64) {
+    a.sessions[i].link = .Opening
+    a.sessions[i].fault = .None
+    a.sessions[i].second = false
+    let p = a.sessions[i].profile.clone()
+    let password = a.sessions[i].password.clone()
+    let lane = a.sessions[i].lanes
+    let asks = if p.tunnel.on { ssh_name(p.id) } else { "" }
+    a.job(lane, .Open { profile: p, password, asks, quiet: false })
+}
+
+/// The lane for queries, told whom to call the first time it is used. Files in memory have only one.
+priv fn App.query_lane(mut a: App, i: u64) -> u64 {
+    let lane = a.sessions[i].lanes
+    let p = a.sessions[i].profile.clone()
+    if p.engine is .DuckDb || p.path == ":memory:" { return lane }
+    if !a.sessions[i].second {
+        a.sessions[i].second = true
+        let password = a.sessions[i].password.clone()
+        a.job(lane + 1, .Open { profile: p.clone(), password, asks: if p.tunnel.on { ssh_name(p.id) } else { "" }, quiet: true })
+    }
+    lane + 1
+}
+
+pub fn App.leave(mut a: App, i: u64) {
+    if i >= a.sessions.len() { return }
+    a.note_desk(i)
+    let lane = a.sessions[i].lanes
+    a.need(.Stop { lane }); a.need(.Stop { lane: lane + 1 })
+    a.job(lane, .Close); a.job(lane + 1, .Close)
+    let kept: Vec<Session> = []
+    for k in 0..a.sessions.len() { if k != i { kept.push(a.sessions[k].clone()) } }
+    a.sessions = kept
+    if a.here >= a.sessions.len() { a.here = if a.sessions.is_empty() { 0 } else { a.sessions.len() - 1 } }
+    if a.sessions.is_empty() { a.home = true }
+    a.need(.Title { text: if a.working() { a.sessions[a.here].profile.label() } else { "snom-sql" } })
+}
+
+/// Remembers the tabs of a connection.
+pub fn App.note_desk(mut a: App, i: u64) {
+    let id = a.sessions[i].profile.id
+    if id == 0 { return }
+    let tabs: Vec<TabNote> = []
+    for t in a.sessions[i].tabs {
+        if t.kind is .Table { tabs.push(TabNote { table: .Some(t.thing.clone()) }) }
+        else if t.script.text.trim().len() > 0 && !holds_secret(t.script.text) { tabs.push(TabNote { sql: t.script.text.clone(), title: t.title.clone(), kept: t.kept }) }
+    }
+    let at = a.sessions[i].tab
+    a.store.desks.retain { d => d.conn != id }
+    a.store.desks.push(Desk { conn: id, tabs, at })
+    a.need(.SaveDesks)
+}
+
+priv fn App.restore(mut a: App, id: u64) {
+    if id == 0 { return }
+    let desk: Option<Desk> = .None
+    for d in a.store.desks { if d.conn == id { desk = .Some(d.clone()) } }
+    if desk is .Some(d) {
+        for n in d.tabs {
+            let t = Tab { id: a.next_tab }
+            a.next_tab += 1
+            if n.table is .Some(th) { t.kind = .Table; t.thing = th.clone(); t.ask = Ask { thing: th.clone() }; t.title = th.name.clone() }
+            else { t.script = Script.of(n.sql); t.title = n.title.clone(); t.kept = n.kept; t.kept_text = if n.kept > 0 { n.sql.clone() } else { "" }; t.refresh(a.engine()) }
+            a.sessions[a.here].tabs.push(t)
+        }
+        a.sessions[a.here].tab = std.num.min<u64>(d.at, std.num.max<u64>(a.sessions[a.here].tabs.len(), 1) - 1)
+    }
+}
+
+// ---- Tabs
+
+pub fn App.query_tab(mut a: App, text: str, title: str) {
+    if !a.working() { return }
+    let n: u64 = 1
+    for t in a.sessions[a.here].tabs { if t.kind is .Query { n += 1 } }
+    let t = Tab { id: a.next_tab, title: if title.len() > 0 { title.clone() } else { "Query ${n}" } }
+    a.next_tab += 1
+    t.script = Script.of(text)
+    t.script.go(text.len(), false)
+    if a.store.settings.vim && text.len() == 0 { t.vim.mode = .Insert }
+    t.refresh(a.engine())
+    a.sessions[a.here].tabs.push(t)
+    a.pick_tab(a.sessions[a.here].tabs.len() - 1)
+}
+
+/// Ids of the parts that take the keyboard.
+pub fn editor_id() -> ui.Id { ui.key("root").child("face").child("main").child("query").child("editor") }
+pub fn grid_id(kind: TabKind) -> ui.Id { ui.key("root").child("face").child("main").child(if kind is .Table { "table" } else { "query" }).child("grid") }
+pub fn cell_id(kind: TabKind) -> ui.Id { grid_id(kind).child("under").child("window").child("typing").child("cell") }
+
+pub fn App.pick_tab(mut a: App, i: u64) {
+    if !a.working() || i >= a.sessions[a.here].tabs.len() { return }
+    a.sessions[a.here].tab = i
+    let kind = a.sessions[a.here].tabs[i].kind
+    if kind is .Table && !a.sessions[a.here].tabs[i].loaded && !a.sessions[a.here].tabs[i].running { a.load(true) }
+    a.focus = .Some(if kind is .Table { grid_id(.Table) } else { editor_id() })
+}
+
+pub fn App.close_tab(mut a: App, i: u64, sure: bool) {
+    if !a.working() || i >= a.sessions[a.here].tabs.len() { return }
+    let waiting = a.sessions[a.here].tabs[i].draft.count()
+    if !sure && waiting > 0 {
+        a.sheet = .Confirm { title: "Close ${a.sessions[a.here].tabs[i].title}?", text: "${waiting} changed ${if waiting == 1 { "row is" } else { "rows are" }} not saved.", code: "", yes: "Close", wait: .CloseTab { ix: i } }
+        return
+    }
+    if a.sessions[a.here].tabs[i].running { a.stop_tab(i) }
+    let kept: Vec<Tab> = []
+    for k in 0..a.sessions[a.here].tabs.len() { if k != i { kept.push(a.sessions[a.here].tabs[k].clone()) } }
+    a.sessions[a.here].tabs = kept
+    let at = a.sessions[a.here].tab
+    if at > i || at >= a.sessions[a.here].tabs.len() { at = if at > 0 { at - 1 } else { 0 } }
+    a.pick_tab(at)
+    a.sessions[a.here].tab = at
+}
+
+pub fn App.stop_tab(mut a: App, i: u64) {
+    let s = a.sessions[a.here].lanes
+    let lane = if a.sessions[a.here].tabs[i].kind is .Query && a.sessions[a.here].second { s + 1 } else { s }
+    a.need(.Stop { lane })
+}
+
+/// Opens a table, or goes to it when it is open already.
+pub fn App.open_thing(mut a: App, th: Thing, filters: Vec<Filter>, side: Side) {
+    if !a.working() { return }
+    for i in 0..a.sessions[a.here].tabs.len() {
+        let same = a.sessions[a.here].tabs[i].kind is .Table && a.sessions[a.here].tabs[i].thing.name == th.name && a.sessions[a.here].tabs[i].thing.schema == th.schema
+        if same && (filters.is_empty() || a.sessions[a.here].tabs[i].ask.filters == filters) {
+            a.sessions[a.here].tabs[i].side = side
+            a.pick_tab(i)
+            return
+        }
+    }
+    let t = Tab { id: a.next_tab, kind: .Table, title: th.name.clone(), thing: th.clone(), side }
+    a.next_tab += 1
+    t.ask = Ask { thing: th.clone(), filters: filters.clone(), limit: PAGE }
+    t.filtering = !filters.is_empty()
+    t.shape = a.shape_of(th)
+    a.sessions[a.here].tabs.push(t)
+    a.pick_tab(a.sessions[a.here].tabs.len() - 1)
+}
+
+/// Rows fetched at a time when a table is opened or scrolled.
+pub const PAGE: u64 = 500
+
+pub fn App.shape_of(a: App, t: Thing) -> Option<Shape> { if a.sessions[a.here].shapes.get_view(shape_key(t)) is .Some(s) { .Some(s.to_owned()) } else { .None } }
+
+/// Fetches the first page of the table in view again. Changes that wait are kept only with `keep`.
+pub fn App.load(mut a: App, count: bool) {
+    if !a.has_tab() { return }
+    let s = a.here
+    let i = a.sessions[s].tab
+    if !(a.sessions[s].tabs[i].kind is .Table) { return }
+    a.sessions[s].tabs[i].turn += 1
+    a.sessions[s].tabs[i].running = true
+    a.sessions[s].tabs[i].adding = false
+    a.sessions[s].tabs[i].began = a.now
+    a.sessions[s].tabs[i].fault = .None
+    if count { a.sessions[s].tabs[i].total = .None }
+    a.sessions[s].tabs[i].ask.offset = 0
+    a.sessions[s].tabs[i].ask.limit = PAGE
+    let t: view Tab = a.sessions[s].tabs[i]
+    let j: Job = .Page { to: Ticket { tab: t.id, turn: t.turn }, ask: t.ask.clone(), shape: t.shape.clone(), count }
+    a.job(a.sessions[s].lanes, move j)
+}
+
+priv fn App.load_more(mut a: App) {
+    let s = a.here
+    let i = a.sessions[s].tab
+    let t: view Tab = a.sessions[s].tabs[i]
+    if !(t.kind is .Table) || t.adding || t.running || t.at >= t.results.len() { return }
+    let ask = t.ask.clone()
+    ask.offset = t.results[t.at].rows.count()
+    let j: Job = .Page { to: Ticket { tab: t.id, turn: t.turn }, ask, shape: t.shape.clone(), count: false }
+    a.sessions[s].tabs[i].adding = true
+    a.job(a.sessions[s].lanes, move j)
+}
+
+// ---- Running
+
+/// Starts statements from the script. Dangerous ones ask first.
+pub fn App.run_parts(mut a: App, parts: Vec<str>, at: u64, sure: bool) {
+    if !a.has_tab() || parts.is_empty() { return }
+    let s = a.here
+    let i = a.sessions[s].tab
+    if a.sessions[s].tabs[i].running { return }
+    let e = a.engine()
+    let worst: Danger = .None
+    let which = ""
+    for p in parts {
+        let d = danger_of(p, e)
+        if d is .Destroys { if !(worst is .Destroys) { which = p.clone() }; worst = .Destroys } else if d is .Writes && worst is .None { worst = .Writes; which = p.clone() }
+    }
+    let p: Profile = a.sessions[s].profile.clone()
+    if p.read_only && !(worst is .None) { a.tell("This connection is read-only", true); return }
+    if !sure && (worst is .Destroys || worst is .Writes && p.stage is .Production && a.store.settings.guard) {
+        let title = if p.stage is .Production { "Run this in production?" } else { "Run this?" }
+        a.sheet = .Confirm { title, text: danger_words(which, e, worst), code: which, yes: "Run", wait: .Run { parts: parts.clone(), at } }
+        return
+    }
+    let lane = a.query_lane(s)
+    a.sessions[s].tabs[i].turn += 1
+    a.sessions[s].tabs[i].running = true
+    a.sessions[s].tabs[i].began = a.now
+    a.sessions[s].tabs[i].fault = .None
+    a.sessions[s].tabs[i].wrong = .None
+    a.sessions[s].tabs[i].ran_at = at
+    a.sessions[s].tabs[i].results = []
+    a.sessions[s].tabs[i].at = 0
+    a.sessions[s].tabs[i].grid = Grid { w: a.sessions[s].tabs[i].grid.w, h: a.sessions[s].tabs[i].grid.h }
+    let to = Ticket { tab: a.sessions[s].tabs[i].id, turn: a.sessions[s].tabs[i].turn }
+    a.job(lane, .Run { to, parts: parts.clone(), limit: a.store.settings.limit })
+}
+
+/// Says plainly what a statement is about to do.
+pub fn danger_words(sql: str, e: Engine, d: Danger) -> str {
+    let w = first_word(sql)
+    if d is .Destroys {
+        if w == "delete" { return "It has no WHERE, so it deletes every row." }
+        if w == "update" { return "It has no WHERE, so it changes every row." }
+        if w == "truncate" { return "It empties the table." }
+        if w == "drop" { return "It removes something for good." }
+        return "It throws something away for good."
+    }
+    let _ = e
+    "It changes data or structure."
+}
+
+priv fn App.run_here(mut a: App) {
+    if !a.has_tab() { return }
+    let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+    if !(t.kind is .Query) { a.load(true); return }
+    let sel = t.script.selection()
+    let e = a.engine()
+    if sel.end > sel.at {
+        let text = t.script.selected()
+        let parts: Vec<str> = []
+        for s in statements(text, e) { parts.push(text[s.at..s.end].clone()) }
+        a.run_parts(parts, sel.at, false)
+        return
+    }
+    if statement_at(t.script.text, e, t.script.caret) is .Some(s) { a.run_parts([t.script.text[s.at..s.end].clone()], s.at, false) }
+}
+
+priv fn App.run_all(mut a: App) {
+    if !a.has_tab() { return }
+    let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+    if !(t.kind is .Query) { return }
+    let parts: Vec<str> = []
+    let at: u64 = 0
+    for s in statements(t.script.text, a.engine()) { if parts.is_empty() { at = s.at }; parts.push(t.script.text[s.at..s.end].clone()) }
+    a.run_parts(parts, at, false)
+}
+
+// ---- Changing rows
+
+/// Whether the table in view can be changed, and if not, why.
+pub fn App.locked(a: App) -> str {
+    if !a.has_tab() { return "No table" }
+    let s: view Session = a.sessions[a.here]
+    let t: view Tab = s.tabs[s.tab]
+    if !(t.kind is .Table) { return "Results of a query cannot be changed here. Open the table." }
+    if s.profile.read_only { return "This connection is read-only" }
+    if !s.profile.engine.traits().edits { return "${s.profile.engine.name()} rows cannot be changed here" }
+    if t.thing.sort is .View | .Stored { return "Views cannot be changed" }
+    if t.shape is .None { return "Still loading" }
+    ""
+}
+
+/// The table in view as the statements need it.
+pub fn Tab.target(t: Tab, e: Engine) -> Target {
+    let cols: Vec<Column> = []
+    if t.at < t.results.len() { for c in t.results[t.at].rows.cols { cols.push(c.clone()) } }
+    let keys: Vec<u64> = []
+    if t.shape is .Some(s) { for k in s.keys() { for i in 0..cols.len() { if cols[i].name == k { keys.push(i) } } } }
+    Target { engine: e, schema: t.thing.schema.clone(), table: t.thing.name.clone(), cols, keys }
+}
+
+/// Sets a value in the draft, in rows that exist and in new ones.
+priv fn Tab.write(mut t: Tab, row: u64, col: u64, move v: Value) {
+    let n = t.results[t.at].rows.count()
+    if row >= n { if row - n < t.draft.fresh.len() { t.draft.fresh[row - n][col] = v }; return }
+    if t.draft.is_gone(row) { return }
+    t.draft.set(t.results[t.at].rows, row, col, v)
+}
+
+priv fn App.edit_ok(mut a: App) -> bool {
+    let why = a.locked()
+    if why.len() > 0 { a.tell(why, true); return false }
+    let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+    if t.grid.row < t.results[t.at].rows.count() && t.target(a.engine()).keys.is_empty() {
+        a.tell("This table has no primary key, so its rows cannot be told apart. New rows still work.", true)
+        return false
+    }
+    true
+}
+
+/// Sets every selected cell.
+priv fn App.set_area(mut a: App, v: Value) {
+    if !a.edit_ok() { return }
+    let s = a.here
+    let i = a.sessions[s].tab
+    let (r0, r1, c0, c1) = a.sessions[s].tabs[i].grid.area()
+    for r in r0..r1 + 1 { for c in c0..c1 + 1 { a.sessions[s].tabs[i].write(r, c, v.clone()) } }
+}
+
+priv fn App.add_row(mut a: App) {
+    let why = a.locked()
+    if why.len() > 0 { a.tell(why, true); return }
+    let s = a.here
+    let i = a.sessions[s].tab
+    if a.sessions[s].tabs[i].at >= a.sessions[s].tabs[i].results.len() { return }
+    let row: Vec<Value> = []
+    for _ in 0..a.sessions[s].tabs[i].width() { row.push(.Default) }
+    a.sessions[s].tabs[i].draft.fresh.push(row)
+    let n = a.sessions[s].tabs[i].count()
+    // The first column the database does not fill in by itself.
+    let col: i64 = 0
+    if a.sessions[s].tabs[i].shape is .Some(sh) { while col.to_u64() + 1 < sh.fields.len() && sh.fields[col.to_u64()].auto { col += 1 } }
+    a.sessions[s].tabs[i].grid.go(n.to_i64() - 1, col, false, n)
+    a.focus = .Some(grid_id(.Table))
+}
+
+priv fn App.drop_rows(mut a: App) {
+    if !a.edit_ok() { return }
+    let s = a.here
+    let i = a.sessions[s].tab
+    let (r0, r1, _, _) = a.sessions[s].tabs[i].grid.area()
+    let n = a.sessions[s].tabs[i].results[a.sessions[s].tabs[i].at].rows.count()
+    let fresh: Vec<Vec<Value>> = []
+    let f: view Vec<Vec<Value>> = a.sessions[s].tabs[i].draft.fresh
+    for k in 0..f.len() { if !(n + k >= r0 && n + k <= r1) { fresh.push(f[k].clone()) } }
+    a.sessions[s].tabs[i].draft.fresh = fresh
+    for r in r0..std.num.min<u64>(r1 + 1, n) { a.sessions[s].tabs[i].draft.toggle_gone(r) }
+    let all = a.sessions[s].tabs[i].count()
+    if all > 0 && a.sessions[s].tabs[i].grid.row >= all { a.sessions[s].tabs[i].grid.go(all.to_i64() - 1, a.sessions[s].tabs[i].grid.col.to_i64(), false, all) }
+}
+
+/// Takes back the changes in the selected cells.
+priv fn App.undo_cells(mut a: App) {
+    if !a.has_tab() || !(a.sessions[a.here].tabs[a.sessions[a.here].tab].kind is .Table) { return }
+    let s = a.here
+    let i = a.sessions[s].tab
+    let (r0, r1, c0, c1) = a.sessions[s].tabs[i].grid.area()
+    let n = a.sessions[s].tabs[i].draft.tweaks.len()
+    a.sessions[s].tabs[i].draft.tweaks.retain { t => !(t.row >= r0 && t.row <= r1 && t.col >= c0 && t.col <= c1) }
+    a.sessions[s].tabs[i].draft.gone.retain { g => !(g >= r0 && g <= r1) }
+    // Nothing changed here: take back the last change instead.
+    let m = a.sessions[s].tabs[i].draft.tweaks.len()
+    if n == m && m > 0 { a.sessions[s].tabs[i].draft.tweaks.truncate(m - 1) }
+}
+
+priv fn App.begin_cell(mut a: App, text: str, fresh: bool) {
+    let s = a.here
+    let i = a.sessions[s].tab
+    if a.sessions[s].tabs[i].kind is .Query { if !fresh { a.open_value() }; return }
+    if !a.edit_ok() { return }
+    let t: view Tab = a.sessions[s].tabs[i]
+    if t.count() == 0 { return }
+    let old = t.value(t.grid.row, t.grid.col) ?? ""
+    // Long values and values with lines in them get room of their own.
+    if !fresh && (old.contains("\n") || old.len() > 200) { a.open_value(); return }
+    a.sessions[s].tabs[i].grid.typing = .Some(if fresh { text.clone() } else { old })
+    a.sessions[s].tabs[i].grid.reveal(a.sessions[s].tabs[i].count())
+    a.focus = .Some(cell_id(.Table))
+}
+
+/// Ends typing in a cell. `down` and `right` say where to go next.
+priv fn App.end_cell(mut a: App, keep: bool, down: i64, right: i64) {
+    if !a.has_tab() { return }
+    let s = a.here
+    let i = a.sessions[s].tab
+    if a.sessions[s].tabs[i].grid.typing is .Some(text) {
+        let (r, c) = (a.sessions[s].tabs[i].grid.row, a.sessions[s].tabs[i].grid.col)
+        let old = a.sessions[s].tabs[i].value(r, c)
+        // Opening a NULL and leaving it alone does not turn it into an empty text.
+        if keep && !(old is .None && text.len() == 0) { a.sessions[s].tabs[i].write(r, c, .Text { text: "${text}" }) }
+    }
+    a.sessions[s].tabs[i].grid.typing = .None
+    let n = a.sessions[s].tabs[i].count()
+    if down != 0 || right != 0 { a.sessions[s].tabs[i].grid.go(a.sessions[s].tabs[i].grid.row.to_i64() + down, a.sessions[s].tabs[i].grid.col.to_i64() + right, false, n) }
+    a.focus = .Some(grid_id(.Table))
+}
+
+priv fn App.open_value(mut a: App) {
+    if !a.has_tab() { return }
+    let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+    if t.count() == 0 { return }
+    let (r, c) = (t.grid.row, t.grid.col)
+    let raw = t.value(r, c) ?? ""
+    let shown = if json_ok(raw) && (raw.starts_with("{") || raw.starts_with("[")) { std.json.format_pretty(raw) ?? raw } else { raw.clone() }
+    let v = Tab { id: 0, title: t.results[t.at].rows.cols[c].name.clone() }
+    v.script = Script.of(shown)
+    v.refresh(.Mongo)
+    a.sheet = .Value { row: r, col: c, tab: v, raw: shown }
+    a.focus = .Some(value_id())
+}
+
+pub fn value_id() -> ui.Id { ui.key("root").child("value").child("frame").child("panel").child("editor") }
+
+/// The statements for what waits in the table in view.
+pub fn App.orders(a: App) -> Vec<Order> fails { Fault } {
+    let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+    if t.at >= t.results.len() { return [] }
+    t.draft.orders(t.target(a.engine()), t.results[t.at].rows)?
+}
+
+priv fn App.review(mut a: App) {
+    if !a.has_tab() || a.sessions[a.here].tabs[a.sessions[a.here].tab].draft.is_empty() { return }
+    try { let o = a.orders()?; a.sheet = .Review { orders: o } } catch { f => a.tell(f.text, true) }
+}
+
+priv fn App.apply(mut a: App, orders: Vec<Order>) {
+    let s = a.here
+    let i = a.sessions[s].tab
+    a.sheet = .None
+    a.sessions[s].tabs[i].running = true
+    a.sessions[s].tabs[i].began = a.now
+    let to = Ticket { tab: a.sessions[s].tabs[i].id, turn: a.sessions[s].tabs[i].turn }
+    a.job(a.sessions[s].lanes, .Apply { to, orders: orders.clone() })
+}
+
+/// Goes where a foreign key points.
+priv fn App.follow(mut a: App) {
+    if !a.has_tab() { return }
+    let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+    if t.count() == 0 { return }
+    let .Some(sh) = t.shape else { return }
+    let name = t.results[t.at].rows.cols[t.grid.col].name.clone()
+    let .Some(b) = sh.bond_at(name) else { a.tell("${name} does not point at another table", true); return }
+    a.go_bond(b, t.grid.row, false)
+}
+
+/// Opens the other end of a foreign key for one row. `back` goes from a table to the rows that point at it.
+priv fn App.go_bond(mut a: App, b: Bond, row: u64, back: bool) {
+    let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+    let filters: Vec<Filter> = []
+    for k in 0..b.cols.len() {
+        for c in 0..t.width() {
+            if t.results[t.at].rows.cols[c].name != b.cols[k] { continue }
+            if t.value(row, c) is .Some(v) { filters.push(Filter { col: b.to_cols[k].clone(), op: .Is, text: v }) } else { a.tell("${b.cols[k]} is NULL here", true); return }
+        }
+    }
+    let _ = back
+    let to = Thing { schema: b.schema.clone(), name: b.table.clone() }
+    for x in a.sessions[a.here].things { if x.name == b.table && (x.schema == b.schema || b.schema.len() == 0) { to = x.clone() } }
+    a.open_thing(to, filters, .Data)
+}
+
+// ---- The sidebar
+
+/// The lines the sidebar shows: schemas, then what is in them, unless a schema is shut.
+pub fn Session.side_lines(s: Session) -> Vec<Line2> {
+    let out: Vec<Line2> = []
+    let find = s.find.trim().clone()
+    if find.len() > 0 {
+        let found: Vec<(u64, u64)> = []
+        for i in 0..s.things.len() { let m = match_score(s.things[i].name, find); if m > 0 { found.push((m, i)) } }
+        found.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else if a.1 < b.1 { .Less } else { .Greater } }
+        for f in found { out.push(.Item { ix: f.1 }) }
+        return out
+    }
+    let many = s.profile.engine.traits().schemas || (s.things.any { t => t.schema.len() > 0 })
+    let last = ""
+    let shut = false
+    for i in 0..s.things.len() {
+        let t: view Thing = s.things[i]
+        if many && (i == 0 || t.schema != last) {
+            last = t.schema.clone()
+            shut = s.shut.contains(t.schema.clone())
+            out.push(.Schema { name: t.schema.clone(), shut, count: s.things.count { x => x.schema == t.schema } })
+        }
+        if !shut { out.push(.Item { ix: i }) }
+    }
+    out
+}
+
+// ---- Hints
+
+pub fn App.ask_hints(mut a: App, eager: bool) {
+    if !a.has_tab() { return }
+    let s = a.here
+    let i = a.sessions[s].tab
+    let e = a.engine()
+    let h = suggest(a.sessions[s].tabs[i].script.text, a.sessions[s].tabs[i].script.caret, e, a.sessions[s].things, a.sessions[s].shapes, eager)
+    for w in h.wanted {
+        let k = shape_key(w)
+        if a.sessions[s].asked.contains(k.clone()) { continue }
+        let _ = a.sessions[s].asked.insert(k)
+        a.job(a.sessions[s].lanes, .Shape { thing: w.clone() })
+    }
+    // A word already written in full needs no hint.
+    let caret = a.sessions[s].tabs[i].script.caret
+    let typed = a.sessions[s].tabs[i].script.text[std.num.min<u64>(h.from, caret)..caret].clone()
+    let done = h.items.len() == 1 && std.text.ascii_lower_str(h.items[0].word) == std.text.ascii_lower_str(typed)
+    a.sessions[s].tabs[i].hints = if h.items.is_empty() || done { .None } else { .Some(HintBox { hints: h }) }
+}
+
+/// Finds the next place of the search text, and goes round at the end.
+priv fn App.find_next(mut a: App, back: bool) {
+    if !a.has_tab() { return }
+    let s = a.here
+    let i = a.sessions[s].tab
+    let find = a.sessions[s].tabs[i].find ?? ""
+    if find.len() == 0 { return }
+    let text = std.text.ascii_lower_str(a.sessions[s].tabs[i].script.text).clone()
+    let what = std.text.ascii_lower_str(find).clone()
+    let sel = a.sessions[s].tabs[i].script.selection()
+    let places: Vec<u64> = []
+    let at: u64 = 0
+    while at + what.len() <= text.len() {
+        let k = text[at..text.len()].find(what) ?? text.len()
+        if k == text.len() { break }
+        places.push(at + k)
+        at += k + what.len()
+    }
+    if places.is_empty() { a.tell("${find} is not in this query", true); return }
+    let to = if back { places[places.len() - 1] } else { places[0] }
+    if back { for p in places { if p < sel.at { to = p } } } else { for p in places { if p > sel.at || p == sel.at && sel.end == sel.at { to = p; break } } }
+    a.sessions[s].tabs[i].script.go(to, false)
+    a.sessions[s].tabs[i].script.go(to + what.len(), true)
+    a.sessions[s].tabs[i].reveal_caret(a.edit_size(), a.edit_size() * a.cell)
+}

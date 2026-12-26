@@ -177,7 +177,7 @@ pub enum Sheet {
     Export { format: Format }
     Import { rows: Rows, map: Vec<Option<u64>>, name: str }
     /// One value at full size.
-    Value { row: u64, col: u64, script: Script, ey: f64, shown: str }
+    Value { row: u64, col: u64, tab: Tab, raw: str }
     SaveQuery { name: str }
     /// A statement to change the structure, shown before it runs.
     Alter { what: Alter, name: str, type_name: str, default: str, nullable: bool, field: str }
