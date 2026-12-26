@@ -169,6 +169,8 @@ pub fn statements(text: str, engine: Engine) -> Vec<Span> {
         if from is .None { from = .Some(p.at) }
         if word.len() > 0 {
             words += 1
+            // A variable lives until the end of its batch, so the batch stays whole.
+            if speech is .Tds && words == 1 && word == "declare" { body = true }
             if words == 1 && (word == "create" || word == "alter") { create = true }
             if create && words <= 8 && (word == "trigger" || word == "procedure" || word == "function" || word == "package") { body = !(speech is .Pg) }
             if body {

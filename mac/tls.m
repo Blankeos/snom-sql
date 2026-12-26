@@ -10,10 +10,60 @@
 // which is how Postgres, MySQL and SQL Server start TLS.
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
-typedef struct { SSLContextRef ssl; int fd; OSStatus err; bool wants_write; bool check; } Tls;
+typedef struct { SSLContextRef ssl; int fd; OSStatus err; bool wants_write; bool check;
+    // SQL Server puts its own 8 byte packet heads around the handshake.
+    bool wrap; uint8_t out[16384]; size_t held; uint8_t head[8]; size_t head_len, left; } Tls;
+
+// Sends what the handshake has to say as one SQL Server packet.
+static bool flush_wrapped(Tls *t) {
+    if (!t->held) return true;
+    size_t n = t->held + 8, sent = 0;
+    uint8_t *p = t->out;
+    p[0] = 0x12; p[1] = 1; p[2] = (uint8_t)(n >> 8); p[3] = (uint8_t)n; p[4] = p[5] = p[6] = p[7] = 0;
+    while (sent < n) {
+        ssize_t k = send(t->fd, p + sent, n - sent, 0);
+        if (k > 0) { sent += (size_t)k; continue; }
+        if (k < 0 && errno == EINTR) continue;
+        if (k == 0 || errno != EAGAIN) return false;
+        fd_set w;
+        FD_ZERO(&w);
+        FD_SET(t->fd, &w);
+        struct timeval tv = { 5, 0 };
+        if (select(t->fd + 1, NULL, &w, NULL, &tv) <= 0) return false;
+    }
+    t->held = 0;
+    return true;
+}
+
+static OSStatus pull_wrapped(Tls *t, uint8_t *data, size_t *len) {
+    size_t want = *len, got = 0;
+    if (!flush_wrapped(t)) { *len = 0; return errSSLClosedAbort; }
+    while (got < want) {
+        bool in_head = t->left == 0;
+        ssize_t n = in_head ? recv(t->fd, t->head + t->head_len, 8 - t->head_len, 0)
+                            : recv(t->fd, data + got, MIN(want - got, t->left), 0);
+        if (n > 0 && in_head) {
+            t->head_len += (size_t)n;
+            if (t->head_len < 8) continue;
+            size_t whole = (size_t)t->head[2] << 8 | t->head[3];
+            t->head_len = 0;
+            if (whole < 8) { *len = got; return errSSLProtocol; }
+            t->left = whole - 8;
+            continue;
+        }
+        if (n > 0) { got += (size_t)n; t->left -= (size_t)n; continue; }
+        *len = got;
+        if (n == 0) return errSSLClosedGraceful;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN) { t->wants_write = false; return errSSLWouldBlock; }
+        return errSSLClosedAbort;
+    }
+    return noErr;
+}
 
 static OSStatus pull(SSLConnectionRef c, void *data, size_t *len) {
     Tls *t = (Tls *)c;
+    if (t->wrap) return pull_wrapped(t, data, len);
     size_t want = *len, got = 0;
     while (got < want) {
         ssize_t n = recv(t->fd, (char *)data + got, want - got, 0);
@@ -29,6 +79,12 @@ static OSStatus pull(SSLConnectionRef c, void *data, size_t *len) {
 
 static OSStatus push(SSLConnectionRef c, const void *data, size_t *len) {
     Tls *t = (Tls *)c;
+    if (t->wrap) {
+        if (t->held + *len + 8 > sizeof t->out) return errSSLProtocol;
+        memcpy(t->out + 8 + t->held, data, *len);
+        t->held += *len;
+        return noErr;
+    }
     size_t want = *len, sent = 0;
     while (sent < want) {
         ssize_t n = send(t->fd, (const char *)data + sent, want - sent, 0);
@@ -41,11 +97,13 @@ static OSStatus push(SSLConnectionRef c, const void *data, size_t *len) {
     return noErr;
 }
 
-uint64_t snom_tls_open(int32_t fd, const uint8_t *host, size_t len, uint64_t check) {
+/// `how` 1 checks the certificate, 2 wraps the handshake for SQL Server.
+uint64_t snom_tls_open(int32_t fd, const uint8_t *host, size_t len, uint64_t how) {
     Tls *t = calloc(1, sizeof(Tls));
     if (!t) return 0;
     t->fd = fd;
-    t->check = check != 0;
+    t->check = how & 1;
+    t->wrap = how & 2;
     t->ssl = SSLCreateContext(NULL, kSSLClientSide, kSSLStreamType);
     if (!t->ssl) { free(t); return 0; }
     SSLSetIOFuncs(t->ssl, pull, push);
@@ -60,7 +118,11 @@ uint64_t snom_tls_shake(uint64_t h) {
     Tls *t = (Tls *)h;
     for (;;) {
         OSStatus s = SSLHandshake(t->ssl);
-        if (s == noErr) return 0;
+        if (s == noErr) {
+            if (t->wrap && !flush_wrapped(t)) { t->err = errSSLClosedAbort; return 3; }
+            t->wrap = false;
+            return 0;
+        }
         if (s == errSSLWouldBlock) return t->wants_write ? 2 : 1;
         // Reached only when the caller chose not to check the certificate.
         if (s == errSSLServerAuthCompleted && !t->check) continue;
@@ -116,6 +178,13 @@ void snom_tls_close(uint64_t h) {
     Tls *t = (Tls *)h;
     if (!t) return;
     SSLClose(t->ssl);
+    CFRelease(t->ssl);
+    free(t);
+}
+
+/// Lets go of TLS without a word to the server, which goes on in plain text.
+void snom_tls_drop(uint64_t h) {
+    Tls *t = (Tls *)h;
     CFRelease(t->ssl);
     free(t);
 }

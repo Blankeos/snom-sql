@@ -23,7 +23,8 @@ pub bundle Line = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.s
 
 /// The Mac's own TLS, over a socket that is already open.
 pub extern service MacTls {
-    fn open(fd: i32, host: [u8], check: u64) -> u64 = "snom_tls_open"
+    /// `how` adds up: 1 checks the certificate, 2 wraps the handshake in SQL Server's packets.
+    fn open(fd: i32, host: [u8], how: u64) -> u64 = "snom_tls_open"
     /// 0 done, 1 waits to read, 2 waits to write, 3 failed.
     fn shake(h: u64) -> u64 = "snom_tls_shake"
     /// Bytes read, 0 at the end, -1 when nothing is there yet, -2 failed.
@@ -32,6 +33,8 @@ pub extern service MacTls {
     fn write(h: u64, from: [u8]) -> i64 = "snom_tls_write"
     fn why(h: u64, mut into: [u8]) -> u64 = "snom_tls_why"
     fn close(h: u64) = "snom_tls_close"
+    /// Ends TLS and leaves the socket as it is.
+    fn drop(h: u64) = "snom_tls_drop"
 }
 
 /// How much of the server's identity to check.
@@ -210,9 +213,24 @@ priv fn Wire.secure_blood(mut w: Wire) needs { Line } fails { Fault } {
 }
 
 /// Encrypts with the Mac's TLS, which also knows TLS 1.2.
-pub fn Wire.secure_mac(mut w: Wire, check: bool) needs { Line } fails { Fault } {
+pub fn Wire.secure_mac(mut w: Wire, check: bool) needs { Line } fails { Fault } { w.shake_mac(if check { 1 } else { 0 })? }
+
+/// The same, with the handshake inside SQL Server's own packets.
+pub fn Wire.secure_tds(mut w: Wire, check: bool) needs { Line } fails { Fault } { w.shake_mac(if check { 3 } else { 2 })? }
+
+/// Goes back to plain text. SQL Server encrypts only the login when nobody asks for more.
+pub fn Wire.unsecure(mut w: Wire) needs { Line } {
+    let link = std.mem.replace(mut w.link, .Shut)
+    match move link {
+        .Mac { fd, handle } => { MacTls.drop(handle); w.hold(.Plain(fd)) }
+        other => w.hold(move other)
+    }
+    w.secured = false
+}
+
+priv fn Wire.shake_mac(mut w: Wire, how: u64) needs { Line } fails { Fault } {
     let handle: u64 = match w.link {
-        .Plain(fd) => MacTls.open(fd.borrow().raw_fd(), w.host, if check { 1 } else { 0 })
+        .Plain(fd) => MacTls.open(fd.borrow().raw_fd(), w.host, how)
         _ => 0
     }
     if handle == 0 { fail Fault.lost("The Mac could not start TLS") }

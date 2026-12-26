@@ -1,0 +1,22 @@
+namespace snom
+
+test "UTF-16 there and back" {
+    let out: Vec<u8> = []
+    put_utf16(mut out, "aé雪🐞")
+    assert out.len() == 10
+    assert utf16_text(out.view_of()) == "aé雪🐞"
+    assert utf16_text([0x00, 0xD8, 0x41, 0x00]) == "\u{fffd}A"
+}
+
+test "old alphabets" {
+    assert from_code_page([0x63, 0xE9, 0x80], 1252) == "cé€"
+    assert from_code_page([0xCF, 0xF0, 0xE8], 1251) == "При"
+    assert from_code_page([0xFF], 1258) == "ÿ"
+    assert from_code_page([0x41, 0x81], 0) == "A?"
+    assert page_of_language(0x419) == 1251
+}
+
+test "a batch with variables stays whole" {
+    assert statements("DECLARE @a int = 1; SELECT @a", .SqlServer).len() == 1
+    assert statements("SELECT 1; SELECT 2", .SqlServer).len() == 2
+}
