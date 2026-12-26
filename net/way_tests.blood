@@ -1,0 +1,14 @@
+namespace snom
+
+test "ssh gets its words apart, and a host cannot pose as an option" {
+    let p = Profile.fresh(.Postgres)
+    p.host = "db.internal"
+    p.tunnel = Tunnel { on: true, host: "-oProxyCommand=x", port: 2222, user: "me" }
+    let text = std.text.from_utf8_lossy(ssh_words(p, 4000, false).view_of()).replace("\0", " ")
+    assert text.contains("-L 127.0.0.1:4000:db.internal:5432 -p 2222")
+    assert text.contains("BatchMode=yes") && text.ends_with("-l me -- -oProxyCommand=x ")
+}
+
+test "the reason ssh gives is found among its warnings" {
+    assert ssh_reason("Warning: Permanently added 'x'\nme@host: Permission denied (publickey).\r\n") == "me@host: Permission denied (publickey)."
+}

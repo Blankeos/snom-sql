@@ -1,0 +1,111 @@
+/// What the app remembers between runs: small JSON files in one folder. No password is ever among them.
+namespace snom
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Shade { System, Light, Dark }
+
+@derive(Eq, Show, std.Json)
+pub struct Settings {
+    shade: Shade = .System
+    light: str = "snow"
+    dark: str = "night"
+    vim: bool = false
+    /// Text size in grids and editors.
+    size: f64 = 12.5
+    /// Rows a query gives at most, so nobody loads a whole table by accident.
+    limit: u64 = 1000
+    side: f64 = 248.0
+    /// Ask before every write in production.
+    guard: bool = true
+    history: bool = true
+    next_id: u64 = 1
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Past { sql: str, conn: u64 = 0, when: u64 = 0, ms: u64 = 0, rows: u64 = 0, ok: bool = true }
+
+@derive(Eq, Show, std.Json)
+pub struct Kept { id: u64, name: str, sql: str, conn: u64 = 0 }
+
+/// A tab as it was when the connection was last used.
+@derive(Eq, Show, std.Json)
+pub struct TabNote { sql: str = "", title: str = "", table: Option<Thing> = .None, kept: u64 = 0 }
+
+@derive(Eq, Show, std.Json)
+pub struct Desk { conn: u64, tabs: Vec<TabNote>, at: u64 = 0 }
+
+pub struct Store {
+    folder: str
+    settings: Settings = Settings {}
+    profiles: Vec<Profile> = []
+    kept: Vec<Kept> = []
+    past: Vec<Past> = []
+    desks: Vec<Desk> = []
+}
+
+priv const PAST_KEPT: u64 = 3000
+
+priv fn read_file(folder: str, name: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(std.path.join(folder, name))? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+}
+
+/// A file that cannot be read is put aside, never overwritten.
+priv fn put_aside(folder: str, name: str, text: str) needs { std.sys.Fs } {
+    if text.len() == 0 { return }
+    try { std.sys.Fs.write_atomic(std.path.join(folder, "${name}.broken"), bytes_of(text).view_of())? } catch { std.sys.IoError { .. } => () }
+}
+
+pub fn Store.open(folder: str) -> Store needs { std.sys.Fs } {
+    let s = Store { folder: folder.clone() }
+    let text = read_file(folder, "settings.json")
+    s.settings = try { std.json.decode(text)? } catch { std.json.Bad { .. } => { put_aside(folder, "settings.json", text); Settings {} } }
+    text = read_file(folder, "connections.json")
+    s.profiles = try { std.json.decode(text)? } catch { std.json.Bad { .. } => { put_aside(folder, "connections.json", text); [] } }
+    text = read_file(folder, "queries.json")
+    s.kept = try { std.json.decode(text)? } catch { std.json.Bad { .. } => { put_aside(folder, "queries.json", text); [] } }
+    text = read_file(folder, "tabs.json")
+    s.desks = try { std.json.decode(text)? } catch { std.json.Bad { .. } => [] }
+    for line in read_file(folder, "history.jsonl").split("\n") {
+        if line.len() == 0 { continue }
+        let one: Option<Past> = try { .Some(std.json.decode(line)?) } catch { std.json.Bad { .. } => .None }
+        if one is .Some(p) { s.past.push(p) }
+    }
+    if s.past.len() > PAST_KEPT { s.past = s.past.view_of()[s.past.len() - PAST_KEPT..].to_vec() }
+    s
+}
+
+priv fn write_file(folder: str, name: str, text: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.write_atomic(std.path.join(folder, name), bytes_of(text).view_of())? } catch { std.sys.IoError { .. } => () }
+}
+
+pub fn Store.save_settings(s: Store) needs { std.sys.Fs } { write_file(s.folder, "settings.json", std.json.encode(s.settings)) }
+pub fn Store.save_profiles(s: Store) needs { std.sys.Fs } { write_file(s.folder, "connections.json", std.json.encode(s.profiles)) }
+pub fn Store.save_kept(s: Store) needs { std.sys.Fs } { write_file(s.folder, "queries.json", std.json.encode(s.kept)) }
+pub fn Store.save_desks(s: Store) needs { std.sys.Fs } { write_file(s.folder, "tabs.json", std.json.encode(s.desks)) }
+pub fn Store.save_past(s: Store) needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for p in s.past { out.push(std.json.encode(p)) }
+    write_file(s.folder, "history.jsonl", std.text.join(out, "\n"))
+}
+
+/// Whether a statement carries a password in its text. Those are not remembered.
+pub fn holds_secret(sql: str) -> bool {
+    let low = std.text.ascii_lower_str(sql)
+    low.contains("password") || low.contains("identified by") || low.contains("secret") || low.contains("credentials") || low.contains("access_key")
+}
+
+pub fn Store.remember(mut s: Store, p: Past) {
+    if !s.settings.history || holds_secret(p.sql) { return }
+    // The same statement again moves up instead of filling the list.
+    let n = s.past.len()
+    if n > 0 && s.past[n - 1].sql == p.sql && s.past[n - 1].conn == p.conn { s.past[n - 1] = p.clone() } else { s.past.push(p.clone()) }
+    if s.past.len() > PAST_KEPT + 500 { s.past = s.past.view_of()[s.past.len() - PAST_KEPT..].to_vec() }
+}
+
+pub fn Store.new_id(mut s: Store) -> u64 {
+    let id = s.settings.next_id
+    for p in s.profiles { if p.id >= id { id = p.id + 1 } }
+    for k in s.kept { if k.id >= id { id = k.id + 1 } }
+    s.settings.next_id = id + 1
+    id
+}

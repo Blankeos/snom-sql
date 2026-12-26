@@ -19,7 +19,7 @@ pub layer Stop.On(flag: view std.sync.Atomic<u64>): Stop {
 }
 
 /// What a driver may use.
-pub bundle Line = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, MacTls, Embedded, SqliteLib, Stop }
+pub bundle Line = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, MacTls, Embedded, SqliteLib, Stop, Way }
 
 /// The Mac's own TLS, over a socket that is already open.
 pub extern service MacTls {
@@ -35,7 +35,7 @@ pub extern service MacTls {
 }
 
 /// How much of the server's identity to check.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum Secure {
     /// Plain text.
     Off
@@ -86,7 +86,8 @@ priv fn wire_addresses(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { 
 
 /// Connects to `host:port`, trying every address it has.
 pub fn Wire.dial(host: str, port: u16, wait_ms: u64) -> Wire needs { Line } fails { Fault } {
-    let addresses = wire_addresses(host, port)?
+    let local = Way.port_for(host, port)
+    let addresses = if local is .Some(l) { wire_addresses("127.0.0.1", l)? } else { wire_addresses(host, port)? }
     let why = Fault { text: "No server is called ${host}", gone: true }
     for a in addresses {
         if Stop.asked() { fail Fault.stopped() }

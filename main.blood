@@ -1,10 +1,15 @@
-/// A database app: `snom-sql` opens the window, `--query URL SQL` prints, `--probe URL` tests a database.
+/// A database app: `snom-sql` opens the window. `--query URL SQL`, `--look URL` and `--probe URL` work without one.
 namespace snom
+
+/// What drivers need from outside, when nothing stops them and nothing is in between.
+pub bundle Plain = { MacTls, Embedded, SqliteLib, Stop.Never, Way.Direct }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     let args = std.os.args()
-    if args.len() >= 2 && args[0] == "--probe" { return provide { MacTls, Embedded, SqliteLib, Stop.Never } { probe(args[1]) } }
-    if args.len() >= 3 && args[0] == "--query" { return provide { MacTls, Embedded, SqliteLib, Stop.Never } { query(args[1], args[2], 100) } }
-    if args.len() >= 2 && args[0] == "--look" { return provide { MacTls, Embedded, SqliteLib, Stop.Never } { look(args[1], if args.len() > 2 { args[2] } else { "" }) } }
+    let first = if args.len() > 0 { args[0].clone() } else { "" }
+    if first == "--probe" && args.len() >= 2 { return provide { Plain } { probe(args[1]) } }
+    if first == "--query" && args.len() >= 3 { return provide { Plain } { query(args[1], args[2], 100) } }
+    if first == "--look" && args.len() >= 2 { return provide { Plain } { look(args[1], if args.len() > 2 { args[2] } else { "" }) } }
+    if first == "--spike" && args.len() >= 2 { return provide { ui.WindowHost } { spike(args[1]) } }
     0
 }

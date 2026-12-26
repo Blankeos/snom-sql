@@ -1,0 +1,20 @@
+namespace snom
+
+test "connections are saved whole, and read back when fields are missing" {
+    let p = Profile.fresh(.Cassandra)
+    p.tunnel.on = true
+    p.stage = .Production
+    let list: Vec<Profile> = [p.clone()]
+    let back: Vec<Profile> = std.json.decode(std.json.encode(list))?
+    assert back == [p]
+    let old: Vec<Profile> = std.json.decode("[{\"host\":\"x\",\"later\":1}]")?
+    assert old[0].host == "x" && old[0].engine is .Postgres
+}
+
+test "statements with passwords are not remembered" {
+    let s = Store { folder: "" }
+    s.remember(Past { sql: "ALTER ROLE a PASSWORD 'x'" })
+    s.remember(Past { sql: "select 1" })
+    s.remember(Past { sql: "select 1", ms: 4 })
+    assert s.past.len() == 1 && s.past[0].ms == 4
+}

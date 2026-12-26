@@ -1,0 +1,88 @@
+/// How to get to a server: straight there, or through `ssh`. Drivers never know which.
+namespace snom
+
+/// The address to really dial for a server. TLS still checks the server's own name.
+pub service Way {
+    fn port_for(host: str, port: u16) -> Option<u16>
+}
+
+pub layer Way.Direct: Way {
+    fn port_for(host: str, port: u16) -> Option<u16> { .None }
+}
+
+/// Everything goes to one local port, where `ssh` is listening. 0 is no tunnel.
+pub layer Way.Tunnel(local: u16): Way {
+    fn port_for(host: str, port: u16) -> Option<u16> { if local == 0 { .None } else { .Some(local) } }
+}
+
+pub extern service Ssh {
+    fn free_port() -> u64 = "snom_free_port"
+    fn start(args: [u8], ask: [u8]) -> u64 = "snom_ssh_start"
+    fn alive(h: u64) -> u64 = "snom_ssh_alive"
+    fn log(h: u64, mut out: [u8]) -> u64 = "snom_ssh_log"
+    fn stop(h: u64) = "snom_ssh_stop"
+    fn nap(ms: u64) = "snom_nap"
+}
+
+/// The words `ssh` is started with, each ended by a zero byte.
+pub fn ssh_words(p: Profile, local: u16, asks: bool) -> Vec<u8> {
+    let t = p.tunnel
+    let words: Vec<str> = [
+        "-N", "-T", "-L", "127.0.0.1:${local}:${p.host}:${p.port}", "-p", "${t.port}",
+        "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=20", "-o", "ConnectTimeout=12",
+        "-o", if asks { "NumberOfPasswordPrompts=1" } else { "BatchMode=yes" },
+    ]
+    if t.key.len() > 0 { words.push("-i"); words.push(t.key.clone()) }
+    if t.user.len() > 0 { words.push("-l"); words.push(t.user.clone()) }
+    // After `--`, a host that starts with a dash is still only a host.
+    words.push("--")
+    words.push(t.host.clone())
+    let out: Vec<u8> = []
+    for w in words { let b: [u8] = w; for c in b { if c != 0 { out.push(c) } }; out.push(0) }
+    out
+}
+
+pub struct Hop { h: u64, port: u16 }
+
+/// Starts the tunnel and waits until it listens. `asks` names the Keychain item with the SSH password.
+pub fn Hop.open(p: Profile, asks: str) -> Hop needs { Ssh, Line } fails { Fault } {
+    let port = Ssh.free_port().to_u16()
+    let key = p.clone()
+    key.tunnel.key = full_path(key.tunnel.key)
+    let h = Ssh.start(ssh_words(key, port, asks.len() > 0).view_of(), asks)
+    if h == 0 { fail Fault.lost("ssh could not be started") }
+    let said = ""
+    let began = std.sys.Clock.now()
+    loop {
+        said = "${said}${ssh_log(h)}"
+        if Ssh.alive(h) == 0 {
+            said = "${said}${ssh_log(h)}"
+            Ssh.stop(h)
+            fail Fault { text: "The SSH tunnel did not open", hint: ssh_reason(said), gone: true }
+        }
+        let up = provide { Way.Direct } { try { let w = Wire.dial("127.0.0.1", port, 200)?; w.close(); true } catch { Fault { .. } => false } }
+        if up { return Hop { h, port } }
+        if Stop.asked() || std.sys.Clock.now() - began > 20_000_000_000 {
+            Ssh.stop(h)
+            fail if Stop.asked() { Fault.stopped() } else { Fault { text: "The SSH tunnel took too long to open", hint: ssh_reason(said), gone: true } }
+        }
+        Ssh.nap(60)
+    }
+}
+
+priv fn ssh_log(h: u64) -> str needs { Ssh } {
+    let out: Vec<u8> = Vec.filled(4096, 0u8)
+    let n = { let into: [u8] = out.slice_mut(0, 4096); Ssh.log(h, mut into) }
+    std.text.from_utf8_lossy(out.view_of()[0..n])
+}
+
+/// The line that matters in what ssh printed: the last one that is not a warning.
+pub fn ssh_reason(said: str) -> str {
+    let best = ""
+    for l in said.split("\n") {
+        let t = l.trim()
+        if t.len() == 0 || t.starts_with("Warning:") || t.starts_with("**") || t.starts_with("debug") { continue }
+        best = t.clone()
+    }
+    best
+}

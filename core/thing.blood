@@ -1,11 +1,11 @@
 /// The things a database holds, and what each one is made of.
 namespace snom
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum Sort { Table, View, Stored, Collection, Key, Foreign }
 
 /// One table, view, collection or key.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Thing {
     schema: str = ""
     name: str

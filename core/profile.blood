@@ -2,13 +2,13 @@
 namespace snom
 
 /// What a database is for. Production is marked wherever it shows, and asks before it changes.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum Stage { None, Dev, Staging, Production }
 
 pub fn Stage.word(s: Stage) -> str { match s { .None => "", .Dev => "Development", .Staging => "Staging", .Production => "Production" } }
 
 /// A hop over SSH, using the Mac's own `ssh` with its keys, agent and config.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Tunnel {
     on: bool = false
     host: str = ""
@@ -17,7 +17,7 @@ pub struct Tunnel {
     key: str = ""
 }
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Profile {
     id: u64 = 0
     name: str = ""

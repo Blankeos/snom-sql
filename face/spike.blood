@@ -1,0 +1,82 @@
+namespace snom
+
+pub enum SMsg { In(ui.InputEvent) }
+struct Spike { look: Look, rows: Rows, x: f64 = 0.0, y: f64 = 0.0, w: f32, h: f32, keys: Vec<str>, seen: str = "" }
+
+impl ui.App<SMsg> for Spike {
+    fn draw(a: Spike, mut v: ui.View<SMsg>) {
+        let l = a.look
+        let cw: f32 = 130.0
+        let rh: f32 = 26.0
+        v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(l.card), clip_children: true }) }) { mut v =>
+            let first = (a.y / 26.0).floor().to_u64()
+            let c0 = (a.x / 130.0).floor().to_u64()
+            let top = (first.to_f64() * 26.0 - a.y).to_f32()
+            let left = (c0.to_f64() * 130.0 - a.x).to_f32()
+            let st = v.style(ui.Style { font: mono(12.0), color: .Some(l.ink), skip_text_measure: true, pad: ui.Insets.xy(8.0, 5.0) })
+            let nm = v.style(ui.Style { font: mono_right(12.0), color: .Some(l.number), skip_text_measure: true, pad: ui.Insets.xy(8.0, 5.0) })
+            let ch = a.h + 2.0 * rh
+            let wide = a.w + 2.0 * cw
+            v.row("shift-y", ui.Box { h: .Fixed { pt: ch + top }, w: .Fixed { pt: wide }, align: .End }) { mut v =>
+            v.col("shift-x", ui.Box { h: .Fixed { pt: ch }, w: .Fixed { pt: wide + left }, align: .End }) { mut v =>
+            v.col("body", ui.Box { h: .Fixed { pt: ch }, w: .Fixed { pt: wide } }) { mut v =>
+                let r = first
+                while r < a.rows.count() && (r - first).to_f32() * rh < a.h + rh {
+                    v.row_ix(r, ui.Box { h: .Fixed { pt: rh }, w: .Fill }) { mut v =>
+                        let c = c0
+                        while c < a.rows.width() && (c - c0).to_f32() * cw < a.w + cw {
+                            v.text_box(a.keys[c], a.rows.cell(r, c), .Fixed { pt: cw - 1.0 }, .Fixed { pt: rh }, if a.rows.kind(r, c) == NUMBER { nm } else { st })
+                            c += 1
+                        }
+                    }
+                    r += 1
+                }
+            } } }
+        }
+        v.on_input { move e => .Send(.In(e)) }
+    }
+    fn on(mut a: Spike, msg: SMsg, mut cmds: ui.Cmds<SMsg>) {
+        match msg {
+            .In(e) => match e.kind {
+                .Wheel { dx, dy, .. } => { a.x = (a.x + dx.to_f64()).max(0.0); a.y = (a.y + dy.to_f64()).max(0.0) }
+                .Text { text } => a.seen = "${a.seen}${text}"
+                .Key { .. } => a.seen = "${a.seen}#"
+                _ => {}
+            }
+        }
+        let _ = cmds
+    }
+}
+
+pub fn spike(dir: str) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Stdio } {
+    let sh = ui.Window.open(1200.0, 760.0, "snom-sql", .Dark, ui.SurfaceMode.Headless {})
+    if !sh.is_open() { return 2 }
+    defer sh.close()
+    let cols: Vec<Column> = []
+    let keys: Vec<str> = []
+    for i in 0..12u64 { cols.push(Column { name: "c${i}" }); keys.push("c${i}") }
+    let rows = Rows.new(move cols)
+    let t0 = std.sys.Clock.now()
+    for r in 0..1000000u64 { rows.put_str(NUMBER, "${r}"); for c in 1..12u64 { rows.put_str(TEXT, "value ${r}·${c}") } }
+    std.sys.Stdio.write_out("fill ${(std.sys.Clock.now() - t0) / 1000000} ms, ${rows.weight() / 1048576} MB\n") ?? ()
+    let a = Spike { look: look_of("night"), rows, w: 1200.0, h: 760.0, keys }
+    let scene = ui.Scene.open<SMsg>(8192, 1200.0, 760.0)
+    let worst: u64 = 0
+    let total: u64 = 0
+    for f in 0..600u64 {
+        a.y = f.to_f64() * 43210.7
+        a.x = (f % 200).to_f64() * 2.3
+        let s = std.sys.Clock.now()
+        scene.invalidate()
+        let kind = scene.step_host(a, mut sh)
+        let shown: ui.engine.FrameKind = if kind is .Idle { .Paint } else { kind }
+        sh.encode(scene, shown)
+        let took = std.sys.Clock.now() - s
+        let _ = sh.present_offscreen(mut scene, shown, false)
+        total += took
+        if took > worst && f > 3 { worst = took }
+    }
+    let _ = sh.screenshot("${dir}/spike.png")
+    std.sys.Stdio.write_out("frame ${total / 600000} µs mean, ${worst / 1000} µs worst, ${scene.node_count()} nodes\n") ?? ()
+    0
+}

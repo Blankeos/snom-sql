@@ -1,0 +1,85 @@
+/// Colours, type and spacing. Every screen is built from these and nothing else.
+namespace snom
+
+/// One theme: every colour the app uses, by what it is for.
+pub struct Look {
+    id: str
+    name: str
+    dark: bool = false
+    /// The window behind everything.
+    paper: ui.Color
+    /// Where the work is: grids, editors, sheets.
+    card: ui.Color
+    ink: ui.Color
+    /// Secondary words.
+    dim: ui.Color
+    /// Hints, and things that are not there.
+    faint: ui.Color
+    /// Hairlines.
+    line: ui.Color
+    /// A quiet fill: under the pointer, or a field at rest.
+    hush: ui.Color
+    /// A stronger one: what is chosen.
+    pick: ui.Color
+    accent: ui.Color
+    /// Words on the accent.
+    on_accent: ui.Color
+    bad: ui.Color
+    warn: ui.Color
+    good: ui.Color
+    /// Kinds of values and pieces of SQL.
+    number: ui.Color
+    string: ui.Color
+    time: ui.Color
+    word: ui.Color
+}
+
+priv fn paint(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+/// A theme from its few real decisions. Everything quieter is ink laid thinly over the paper.
+priv fn shade(id: str, name: str, dark: bool, paper: u32, card: u32, ink: u32, accent: u32, on_accent: u32, number: u32, string: u32, time: u32, word: u32) -> Look {
+    let p = paint(card)
+    let i = paint(ink)
+    Look {
+        id: id.clone(), name: name.clone(), dark, paper: paint(paper), card: p, ink: i,
+        dim: ui.Color.over_srgb(p, i, if dark { 0.64 } else { 0.66 }),
+        faint: ui.Color.over_srgb(p, i, if dark { 0.40 } else { 0.44 }),
+        line: ui.Color.with_alpha(i, if dark { 0.075 } else { 0.095 }),
+        hush: ui.Color.with_alpha(i, if dark { 0.05 } else { 0.045 }),
+        pick: ui.Color.with_alpha(i, if dark { 0.10 } else { 0.085 }),
+        accent: paint(accent), on_accent: paint(on_accent),
+        bad: if dark { paint(0xF08A84) } else { paint(0xB8352D) },
+        warn: if dark { paint(0xE6B566) } else { paint(0x96600A) },
+        good: if dark { paint(0x8CCB9B) } else { paint(0x2E7D4B) },
+        number: paint(number), string: paint(string), time: paint(time), word: paint(word),
+    }
+}
+
+pub fn looks() -> Vec<Look> {
+    [
+        shade("snow", "Snow", false, 0xF6F5F1, 0xFFFFFF, 0x1D1E20, 0x1B6E8C, 0xFFFFFF, 0x2A62A8, 0x3E7A4A, 0x8A5A14, 0x8A3A6B),
+        shade("frost", "Frost", false, 0xEAF0F3, 0xF9FBFC, 0x16232B, 0x0F6A8F, 0xFFFFFF, 0x2660A6, 0x2F7663, 0x7E5A1E, 0x6B45A0),
+        shade("sand", "Sand", false, 0xEFE7DA, 0xFBF7EF, 0x2A221A, 0x8A4B1F, 0xFFFFFF, 0x3C6690, 0x5D7328, 0x94591A, 0x93384A),
+        shade("night", "Night", true, 0x0C0D0E, 0x131415, 0xECEEEF, 0x93D0E3, 0x0C1A20, 0x9CC3F0, 0xA5D1A8, 0xE2BE85, 0xDDA6C8),
+        shade("fjord", "Fjord", true, 0x0D141B, 0x131C25, 0xE3EBF1, 0x82B8EC, 0x0B1826, 0x9AD0D8, 0xA9D3A0, 0xE3C08A, 0xB9AEF2),
+        shade("moss", "Moss", true, 0x0F1411, 0x161D18, 0xE7ECE4, 0xA4CF98, 0x101A0E, 0x9CCBD9, 0xD5CB8B, 0xE0AF87, 0xB9D79F),
+        shade("dusk", "Dusk", true, 0x161211, 0x1E1917, 0xF0E8E1, 0xEBB48C, 0x24140A, 0xA9C5E6, 0xBFCB8D, 0xE8CC8F, 0xEBA4A0),
+        shade("ink", "Ink", true, 0x000000, 0x000000, 0xF2F2F2, 0xF2F2F2, 0x000000, 0xA9C9F2, 0xA9D9B0, 0xE6C78F, 0xD9B0E0),
+    ]
+}
+
+pub fn look_of(id: str) -> Look {
+    for l in looks() { if l.id == id { return l.clone() } }
+    looks()[0].clone()
+}
+
+/// The colour for a kind of value.
+pub fn Look.kind(l: Look, kind: u8) -> ui.Color {
+    match kind { NULL => l.faint, NUMBER => l.number, BOOL => l.word, TIME => l.time, JSON => l.string, BYTES => l.dim, _ => l.ink }
+}
+
+pub fn mono(size: f32) -> ui.Font { ui.Font.sized(size, ui.FACE_MONO) }
+pub fn mono_right(size: f32) -> ui.Font { ui.Font.aligned(size, ui.FACE_MONO, .Right) }
+
+/// The accent laid thinly, for selections.
+pub fn Look.wash(l: Look, amount: f32) -> ui.Color { ui.Color.with_alpha(l.accent, amount) }

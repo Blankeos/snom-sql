@@ -1,0 +1,33 @@
+namespace snom
+
+priv fn two_rows() -> Rows {
+    let r = Rows.new([Column { name: "a", kind: NUMBER }, Column { name: "b\"" }])
+    r.put_str(NUMBER, "1"); r.put_str(TEXT, "x, \"y\"\nz")
+    r.put_str(NUMBER, "NaN"); r.put_null()
+    r
+}
+priv fn whole_file(f: Format, e: Engine) -> str { let r = two_rows(); "${std.text.from_utf8_lossy(file_head(f, r).view_of())}${std.text.from_utf8_lossy(file_rows(f, r, 0, 2, true, e, "t").view_of())}${file_tail(f)}" }
+
+test "CSV goes out and comes back the same" {
+    let text = whole_file(.Csv, .Postgres)
+    assert text == "a,\"b\"\"\"\n1,\"x, \"\"y\"\"\nz\"\nNaN,\n"
+    let r = read_csv(text)
+    assert r.count() == 2 && r.cols[1].name == "b\"" && r.cell(0, 1) == "x, \"y\"\nz" && r.is_null(1, 1)
+}
+
+test "JSON goes out and comes back the same" {
+    let text = whole_file(.Json, .Postgres)
+    assert json_ok(text)
+    let r = read_json(text)?
+    assert r.count() == 2 && r.cell(0, 0) == "1" && r.cell(1, 0) == "NaN" && r.is_null(1, 1)
+    assert read_json(whole_file(.JsonLines, .Postgres))?.cell(0, 1) == "x, \"y\"\nz"
+}
+
+test "SQL inserts quote names and values" {
+    assert whole_file(.Sql, .MySql) == "INSERT INTO t (`a`, `b\"`) VALUES\n  (1, 'x, \"y\"\nz'),\n  ('NaN', NULL);\n"
+}
+
+test "semicolons, a byte order mark and Windows lines" {
+    let r = read_csv("\u{feff}a;b\r\n1;\"\"\r\n;2\r\n")
+    assert r.count() == 2 && r.cols[0].name == "a" && !r.is_null(0, 1) && r.is_null(1, 0) && r.cell(1, 1) == "2"
+}

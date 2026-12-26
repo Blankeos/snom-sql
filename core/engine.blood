@@ -1,7 +1,7 @@
 /// Every database this app speaks to, and how each one likes things written.
 namespace snom
 
-@derive(Copy, Eq, Hash, Show)
+@derive(Copy, Eq, Hash, Show, std.Json)
 pub enum Engine {
     Postgres, Cockroach, Redshift, Greengage
     MySql, MariaDb, TiDb

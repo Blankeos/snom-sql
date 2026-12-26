@@ -1,0 +1,230 @@
+/// Rows in and out of files: CSV, JSON, JSON lines, SQL and Markdown.
+namespace snom
+
+@derive(Copy, Eq, Show)
+pub enum Format { Csv, Tsv, Json, JsonLines, Sql, Markdown }
+
+pub fn formats() -> Vec<Format> { [.Csv, .Tsv, .Json, .JsonLines, .Sql, .Markdown] }
+
+pub fn Format.word(f: Format) -> str { match f { .Csv => "CSV", .Tsv => "TSV", .Json => "JSON", .JsonLines => "JSON lines", .Sql => "SQL inserts", .Markdown => "Markdown" } }
+pub fn Format.ext(f: Format) -> str { match f { .Csv => "csv", .Tsv => "tsv", .Json => "json", .JsonLines => "jsonl", .Sql => "sql", .Markdown => "md" } }
+
+/// `text` as a JSON string, quotes included.
+pub fn json_text(text: str) -> str {
+    let out = "\""
+    let from: u64 = 0
+    let b: [u8] = text
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 32 && c != '"' && c != '\\' { continue }
+        out.push(text[from..i])
+        from = i + 1
+        match c {
+            '"' => out.push("\\\"")
+            '\\' => out.push("\\\\")
+            '\n' => out.push("\\n")
+            '\r' => out.push("\\r")
+            '\t' => out.push("\\t")
+            _ => { let h = std.bytes.Bytes.new(); push_hex(mut h, [c]); out.push("\\u00${std.text.from_utf8_lossy(h.view_of())}") }
+        }
+    }
+    out.push(text[from..b.len()])
+    out.push("\"")
+    out
+}
+
+/// Whether text is a number JSON would accept, so `007` and `NaN` stay text.
+pub fn json_number(text: str) -> bool {
+    let b: [u8] = text
+    let i: u64 = 0
+    let n = b.len()
+    if i < n && b[i] == '-' { i += 1 }
+    if i >= n || !(b[i] >= '0' && b[i] <= '9') { return false }
+    if b[i] == '0' && i + 1 < n && b[i + 1] >= '0' && b[i + 1] <= '9' { return false }
+    while i < n && b[i] >= '0' && b[i] <= '9' { i += 1 }
+    if i < n && b[i] == '.' { i += 1; if i >= n || !(b[i] >= '0' && b[i] <= '9') { return false }; while i < n && b[i] >= '0' && b[i] <= '9' { i += 1 } }
+    if i < n && (b[i] == 'e' || b[i] == 'E') { i += 1; if i < n && (b[i] == '+' || b[i] == '-') { i += 1 }; if i >= n { return false }; while i < n && b[i] >= '0' && b[i] <= '9' { i += 1 } }
+    i == n
+}
+
+/// Whether text is one whole JSON value.
+pub fn json_ok(text: str) -> bool { try { let _ = std.json.Value.parse(text)?; true } catch { std.json.Bad { .. } => false } }
+
+/// A cell as JSON.
+pub fn json_cell(r: Rows, row: u64, col: u64) -> str {
+    let t = r.cell(row, col)
+    match r.kind(row, col) {
+        NULL => "null"
+        NUMBER => if json_number(t) { t } else { json_text(t) }
+        BOOL => if t == "true" || t == "1" { "true" } else if t == "false" || t == "0" { "false" } else { json_text(t) }
+        JSON => if json_ok(t) { t } else { json_text(t) }
+        _ => json_text(t)
+    }
+}
+
+priv fn csv_cell(mut out: std.bytes.Bytes, text: str, mark: str) {
+    if text.contains(mark) || text.contains("\"") || text.contains("\n") || text.contains("\r") { out.push_str("\"${text.replace("\"", "\"\"")}\"") } else { out.push_str(text) }
+}
+
+/// What goes before the first row.
+pub fn file_head(f: Format, r: Rows) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    match f {
+        .Csv | .Tsv => {
+            let mark = if f is .Csv { "," } else { "\t" }
+            for c in 0..r.width() { if c > 0 { out.push_str(mark) }; csv_cell(mut out, r.cols[c].name, mark) }
+            out.push_str("\n")
+        }
+        .Json => out.push_str("[")
+        .Markdown => {
+            for c in r.cols { out.push_str("| ${c.name.replace("|", "\\|")} ") }
+            out.push_str("|\n")
+            for _ in r.cols { out.push_str("| --- ") }
+            out.push_str("|\n")
+        }
+        _ => {}
+    }
+    out
+}
+
+pub fn file_tail(f: Format) -> str { if f is .Json { "\n]\n" } else { "" } }
+
+/// Rows as the body of a file. `first` is whether nothing has been written before them.
+pub fn file_rows(f: Format, r: Rows, from: u64, end: u64, first: bool, e: Engine, table: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let names: Vec<str> = []
+    for c in r.cols { names.push(if f is .Sql { e.ident(c.name) } else { json_text(c.name) }) }
+    let i = from
+    while i < end {
+        match f {
+            .Csv | .Tsv => {
+                let mark = if f is .Csv { "," } else { "\t" }
+                for c in 0..r.width() { if c > 0 { out.push_str(mark) }; if !r.is_null(i, c) { csv_cell(mut out, r.cell(i, c), mark) } }
+                out.push_str("\n")
+            }
+            .Json | .JsonLines => {
+                if f is .Json { out.push_str(if first && i == from { "\n  {" } else { ",\n  {" }) } else { out.push_str("{") }
+                for c in 0..r.width() { if c > 0 { out.push_str(", ") }; out.push_str(names[c]); out.push_str(": "); out.push_str(json_cell(r, i, c)) }
+                out.push_str(if f is .Json { "}" } else { "}\n" })
+            }
+            .Markdown => {
+                for c in 0..r.width() { out.push_str("| ${r.cell(i, c).replace("|", "\\|").replace("\n", " ")} ") }
+                out.push_str("|\n")
+            }
+            .Sql => {
+                // A hundred rows to a statement.
+                let k = i - from
+                if k % 100 == 0 { out.push_str("INSERT INTO ${table} (${std.text.join(names, ", ")}) VALUES\n") }
+                out.push_str("  (")
+                for c in 0..r.width() {
+                    if c > 0 { out.push_str(", ") }
+                    let kind = r.kind(i, c)
+                    let t = r.cell(i, c)
+                    if kind == NULL { out.push_str("NULL") } else if kind == NUMBER && json_number(t) { out.push_str(t) }
+                    else if kind == BYTES && t.starts_with("0x") && e.traits().speech is .MySql | .Tds { out.push_str(t) }
+                    else if kind == BYTES && t.starts_with("0x") && e.traits().speech is .Pg { out.push_str("'\\x${t[2..t.len()]}'") }
+                    else if kind == BYTES && t.starts_with("0x") && e.traits().speech is .Sqlite | .Hrana | .Duck { out.push_str("X'${t[2..t.len()]}'") }
+                    else { out.push_str(e.literal(t)) }
+                }
+                out.push_str(if k % 100 == 99 || i + 1 == end { ");\n" } else { "),\n" })
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Reads CSV or TSV, quotes and new lines inside cells included. The first line gives the names.
+/// An empty cell without quotes is NULL.
+pub fn read_csv(text: str) -> Rows {
+    let b: [u8] = text
+    let at: u64 = if b.len() >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF { 3 } else { 0 }
+    let mark = csv_mark(b, at)
+    let heads: Vec<str> = []
+    let rows = Rows {}
+    let line: Vec<(str, bool)> = []
+    while at < b.len() || !line.is_empty() {
+        let cell = std.bytes.Bytes.new()
+        let quoted = false
+        if at < b.len() && b[at] == '"' {
+            quoted = true
+            at += 1
+            while at < b.len() {
+                if b[at] == '"' { if at + 1 < b.len() && b[at + 1] == '"' { cell.push_byte('"'); at += 2; continue }; at += 1; break }
+                cell.push_byte(b[at])
+                at += 1
+            }
+        }
+        while at < b.len() && b[at] != mark && b[at] != '\n' && b[at] != '\r' { cell.push_byte(b[at]); at += 1 }
+        line.push((std.text.from_utf8_lossy(cell.view_of()), quoted))
+        if at < b.len() && b[at] == mark { at += 1; if at < b.len() { continue }; line.push(("", false)) }
+        if at < b.len() && b[at] == '\r' { at += 1 }
+        if at < b.len() && b[at] == '\n' { at += 1 }
+        let blank = line.len() == 1 && line[0].0.len() == 0 && !line[0].1
+        if heads.is_empty() {
+            for c in line { heads.push(c.0.trim().clone()) }
+            let cols: Vec<Column> = []
+            for h in heads { cols.push(Column { name: h.clone() }) }
+            rows = Rows.new(move cols)
+        } else if !blank || heads.len() == 1 && at < b.len() {
+            for i in 0..heads.len() {
+                if i < line.len() && (line[i].0.len() > 0 || line[i].1) { rows.put_str(TEXT, line[i].0) } else { rows.put_null() }
+            }
+        }
+        line.clear()
+    }
+    rows
+}
+
+/// The mark between cells: whichever of `,` `;` tab and `|` the first line has most of.
+priv fn csv_mark(b: [u8], from: u64) -> u8 {
+    let best: u8 = ','
+    let most: u64 = 0
+    for m in [44u8, 59u8, 9u8, 124u8] {
+        let n: u64 = 0
+        let i = from
+        let inside = false
+        while i < b.len() && (b[i] != '\n' || inside) { if b[i] == '"' { inside = !inside }; if b[i] == m && !inside { n += 1 }; i += 1 }
+        if n > most { most = n; best = m }
+    }
+    best
+}
+
+/// One member of a JSON object.
+pub fn member(v: std.json.Value, name: str) -> Option<std.json.Value> {
+    if v is .Object { keys, values } { for i in 0..keys.len() { if keys.get(i) == name { return .Some(values.get(i).clone()) } } }
+    .None
+}
+
+/// Reads a JSON list of objects, or one object on each line.
+pub fn read_json(text: str) -> Rows fails { Fault } {
+    let list: Vec<std.json.Value> = []
+    let t = text.trim()
+    if t.starts_with("[") {
+        let v = try { std.json.Value.parse(t)? } catch { _ => fail Fault.of("That file is not valid JSON") }
+        if v is .List { items } { for i in 0..items.len() { list.push(items.get(i).clone()) } }
+    } else {
+        for l in t.split("\n") { if l.trim().len() > 0 { list.push(try { std.json.Value.parse(l)? } catch { _ => fail Fault.of("Line ${list.len() + 1} is not valid JSON") }) } }
+    }
+    let cols: Vec<Column> = []
+    let known: Set<str> = Set.new()
+    for v in list {
+        if v is .Object { keys, .. } { for i in 0..keys.len() { let k = keys.get(i).clone(); if !known.contains(k.clone()) { let _ = known.insert(k.clone()); cols.push(Column { name: k.clone() }) } } }
+        else { fail Fault.of("The file must hold a list of objects") }
+    }
+    let names = cols.map { c => c.name.clone() }
+    let rows = Rows.new(move cols)
+    for v in list {
+        for n in names {
+            let one: Option<std.json.Value> = member(v, n)
+            match one {
+                .None | .Some(.Null) => rows.put_null()
+                .Some(.Str { value }) => rows.put_str(TEXT, value)
+                .Some(.Number { value }) => rows.put_str(NUMBER, value.text)
+                .Some(.Bool { value }) => rows.put_str(BOOL, if value { "true" } else { "false" })
+                .Some(other) => rows.put_str(JSON, other.encode())
+            }
+        }
+    }
+    rows
+}
