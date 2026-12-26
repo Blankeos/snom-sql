@@ -10,7 +10,8 @@ priv fn as_text(e: Engine, name: str) -> str {
         .MySql => "CAST(${name} AS CHAR)"
         .Click => "toString(${name})"
         .Tds => "CAST(${name} AS nvarchar(max))"
-        .Oracle => "TO_CHAR(${name})"
+        // Joining nothing to it makes text of any type, where TO_CHAR refuses raw bytes and long texts.
+        .Oracle => "(${name} || '')"
         .Fire => "CAST(${name} AS VARCHAR(8000))"
         .Big => "CAST(${name} AS STRING)"
         .Trino | .Snow => "CAST(${name} AS VARCHAR)"

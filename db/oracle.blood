@@ -1191,8 +1191,12 @@ pub fn ora_number(b: [u8]) -> str {
     // Digits after the point; below zero there are that many zeros missing at the end.
     let scale = digits.len().to_i64() - (power + 1) * 2
     while digits.len() > 1 && digits.starts_with("0") { digits = digits[1..].clone() }
+    while digits.len() > 1 && digits.ends_with("0") { digits = digits[0..digits.len() - 1].clone(); scale -= 1 }
+    // A hundred zeros help nobody.
+    if scale < -45 || scale > 45 + digits.len().to_i64() {
+        return "${if up { "" } else { "-" }}${digits[0..1]}${if digits.len() > 1 { ".${digits[1..]}" } else { "" }}E${digits.len().to_i64() - 1 - scale}"
+    }
     while scale < 0 { digits = "${digits}0"; scale += 1 }
-    while scale > 0 && digits.len() > 1 && digits.ends_with("0") { digits = digits[0..digits.len() - 1].clone(); scale -= 1 }
     point_text(digits, scale, !up)
 }
 
@@ -1279,12 +1283,11 @@ pub fn Db.ora_shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault }
     let c = d.run("SELECT c.column_name, ${ORA_TYPE}, c.nullable, c.identity_column, c.virtual_column, m.comments, c.data_default FROM all_tab_cols c LEFT JOIN all_col_comments m ON m.owner = c.owner AND m.table_name = c.table_name AND m.column_name = c.column_name WHERE c.owner ${me} AND c.table_name ${table} AND c.hidden_column = 'NO' ORDER BY c.column_id", [], 0)?
     for i in 0..c.rows.count() {
         let ty = c.rows.cell(i, 1)
-        let low = std.text.ascii_lower_str(ty).clone()
         let auto = c.rows.cell(i, 3) == "YES"
         let made = c.rows.cell(i, 4) == "YES"
         let default = c.rows.cell(i, 6).trim().clone()
         s.fields.push(Field {
-            name: c.rows.cell(i, 0), kind: if low.starts_with("raw") || low == "long raw" { BYTES } else { kind_of_type(low) }, type_name: ty, nullable: c.rows.cell(i, 2) == "Y"
+            name: c.rows.cell(i, 0), kind: kind_of_type(ty), type_name: ty, nullable: c.rows.cell(i, 2) == "Y"
             default: if auto || made || std.text.ascii_lower_str(default) == "null" { "" } else { default.clone() }
             auto: auto || made, note: if made { "computed (${default})" } else { c.rows.cell(i, 5) }
         })

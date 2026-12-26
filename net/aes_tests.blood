@@ -1,0 +1,13 @@
+namespace snom
+
+test "AES against openssl" {
+    let text = "it took sixteen bytes and more"
+    let all: Vec<u8> = []
+    for i in 0..32u64 { all.push(i.to_u8()) }
+    for x in [(16u64, "91d0f7ebf4671a5f733e2e5a8a2292311258b418e287be5232aa67dde1682e03"), (24, "87af12a46aaff8d0b8029591c34a490ca6a874dda3f1472150453257c3d171b5"), (32, "e6dd173d0adb676c41a72f7538b36fb244028fb3561afe8779a14a6497fa79ef")] {
+        let key = all.view_of()[0..x.0]
+        let hidden = aes_seal(key, text)
+        assert std.enc.hex_str(hidden.view_of()) == x.1
+        assert std.text.from_utf8_lossy(aes_open(key, hidden.view_of()).view_of()[0..30]) == text
+    }
+}

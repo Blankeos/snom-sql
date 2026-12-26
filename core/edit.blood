@@ -102,6 +102,8 @@ pub fn give(e: Engine, ty: str, kind: u8, text: str, mut args: Vec<Option<str>>)
         // A list is typed as JSON; each of its parts gets the list's own type.
         .Big if ty.starts_with("ARRAY<") => "ARRAY(SELECT CAST(JSON_VALUE(x) AS ${ty[6..ty.len() - 1]}) FROM UNNEST(JSON_QUERY_ARRAY(PARSE_JSON(${slot}))) AS x)"
         .Snow if kind == JSON => "PARSE_JSON(${slot})"
+        // Oracle reads this one type without its zone unless it is told.
+        .Oracle => if ty.contains("LOCAL TIME ZONE") { "TO_TIMESTAMP_TZ(${slot}, 'YYYY-MM-DD HH24:MI:SS.FF TZH:TZM')" } else { slot }
         .Click | .Trino | .Snow | .Big => "CAST(${slot} AS ${ty})"
         // A column without a declared type compares text with text only.
         .Sqlite | .Hrana => if kind == NUMBER { "CAST(${slot} AS NUMERIC)" } else { slot }

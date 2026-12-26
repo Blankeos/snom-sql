@@ -6,3 +6,75 @@ test "an Oracle error keeps its words" {
     assert f.code == "ORA-00904"
     assert f.at == 8
 }
+
+test "an error inside a block points at its line" {
+    let f = ora_fault(6550, "ORA-06550: line 2, column 3:\nPLS-00201: identifier 'NOPE' must be declared\nORA-06550: line 2, column 3:\nPL/SQL: Statement ignored\n", 0)
+    assert f.text == "PLS-00201: identifier 'NOPE' must be declared"
+    fire_place(mut f, "BEGIN\n  nope; END;")
+    assert f.at == 9
+}
+
+priv fn bytes_from(first: u64, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..n { out.push((first + i).to_u8()) }
+    out
+}
+
+test "both login proofs against another implementation" {
+    let new = ora_proof("snom", 0x4815, bytes_from(0, 16), 4096, std.enc.hex_decode_vec("E26AAD8A2C2AE3656D73AFEDFFC8ECD4FB06F16AD9EAA7896ADB2D450EB442B7") ?? [], bytes_from(50, 32), bytes_from(16, 16), 3)?
+    assert new.session == "5EF57248232428CD2E199670C720051944CCDE214ECAB5255B53D4E6C197DD50"
+    assert hex_up(new.key.view_of()) == "FBF0BA1D287602BF9E78238F915A617491598DB3FC265747529FA2615BA9523D"
+    assert new.speedy.len() == 160 && new.speedy.starts_with("8DE5E63B6405F31739330A71A06CAF73") && new.speedy.ends_with("6785FD02EBED007E4C4E64D11C47FC3F")
+    let old = ora_proof("snom", 0x1B25, bytes_from(0, 10), 0, std.enc.hex_decode_vec("C3004B6C8F985A2E397021BDE000D46AA7B3D84E2DED1C6E3A7D2B7AB079E0BFA666BA8AAD54EA2B92260807BD2D0453") ?? [], bytes_from(50, 48), [], 0)?
+    assert old.session == "DBC89D039C13D77C018359F5432D56FDDD0B5C94F8062CB03E5EDF28BD303E2EB7C289BE159782E0CA65475EA5BCFA48"
+    assert hex_up(old.key.view_of()) == "E7DCD2058AFB1A0F76EAF64CF71E1F5F37C0D57A1FB5C8AC"
+    assert old.speedy == ""
+}
+
+priv fn ora_one(type: u64, hex: str) -> str {
+    let rows = Rows.new([Column { name: "x" }])
+    let b = std.enc.hex_decode_vec(hex) ?? []
+    try { ora_put(OraCol { type }, b.view_of(), 2000, mut rows)? } catch { f => return f.text }
+    rows.cell(0, 0)
+}
+
+test "Oracle numbers" {
+    assert ora_one(2, "80") == "0"
+    assert ora_one(2, "c202") == "100"
+    assert ora_one(2, "c2020102") == "100.01"
+    assert ora_one(2, "3e64434166") == "-1.3436"
+    assert ora_one(2, "c033") == "0.5"
+    assert ora_one(2, "c00b") == "0.1"
+    assert ora_one(2, "ff0b") == "1E125"
+    assert ora_one(100, "bfc00000") == "1.5"
+    assert ora_one(101, "4046666666666665") == "-0.1"
+}
+
+test "Oracle times" {
+    assert ora_one(12, "787e0203050607") == "2026-02-03 04:05:06"
+    assert ora_one(12, "64650203010101") == "0001-02-03 00:00:00"
+    assert ora_one(180, "787e02030506071dcd6500") == "2026-02-03 04:05:06.5"
+    // Sent in UTC, shown where it was.
+    assert ora_one(181, "787e02030101011dcd65000d1e") == "2026-02-02 16:30:00.5 -07:30"
+    assert ora_one(182, "7ffffffd38") == "-03-04"
+    assert ora_one(183, "80000005403f3e85f5e100") == "+05 04:03:02.1"
+}
+
+test "a rowid" { assert rowid_text(73_194, 4, 151, 0) == "AAAR3qAAEAAAACXAAA" }
+
+priv fn ora_split(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in statements(text, .Oracle) { out.push(text[s.at..s.end].clone()) }
+    out
+}
+
+test "PL/SQL stays whole" {
+    assert ora_split("select 1/2 from dual; select 2 from dual\n/\nselect 3 from dual") == ["select 1/2 from dual", "select 2 from dual", "select 3 from dual"]
+    let block = "DECLARE a INT; PROCEDURE p IS BEGIN NULL; END; BEGIN IF 1=1 THEN p; END IF; LOOP EXIT; END LOOP; a := CASE WHEN 1=1 THEN 1 END; END"
+    assert ora_split("${block};\n/\nselect 1 from dual;") == [block.clone(), "select 1 from dual"]
+    let body = "CREATE OR REPLACE PACKAGE BODY k IS PROCEDURE a IS BEGIN NULL; END a; FUNCTION f RETURN INT IS BEGIN RETURN 1; END f; END k"
+    assert ora_split("${body};\nselect 1 from dual") == [body.clone(), "select 1 from dual"]
+    assert ora_split("CREATE PACKAGE k IS PROCEDURE a; END k; select 1 from dual").len() == 2
+    assert ora_split("WITH FUNCTION f RETURN INT IS BEGIN RETURN 1; END; SELECT f FROM dual; select 1 from dual").len() == 2
+    assert ora_split("CREATE TRIGGER t BEFORE INSERT ON x FOR EACH ROW BEGIN :new.a := 1; END; select 1 from dual").len() == 2
+}
