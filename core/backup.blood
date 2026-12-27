@@ -61,7 +61,7 @@ pub fn Kind.home(k: Kind) -> str {
 pub fn Engine.no_copy(e: Engine) -> (str, str) {
     match e {
         .Redshift => ("Redshift only copies to and from S3", "pg_dump does not work with it. Take a snapshot in the AWS console, or run UNLOAD and COPY with a bucket. Single tables: Export rows.")
-        .Greengage => ("Greengage is backed up on its own server", "Run gpbackup on the coordinator, and gprestore to go back. pg_dump from here would lose how tables are spread over the segments.")
+        .Greengage => ("Greengage is backed up on its own server", "Run gpbackup on the coordinator, and gprestore to go back. PostgreSQL's own pg_dump does not know how its tables are spread over the segments.")
         .Trino => ("Trino keeps no data of its own", "Back up the databases behind its catalogs. Single tables: Export rows.")
         .Snowflake => ("Snowflake only copies to a stage", "Time Travel and CLONE go back in time without a file. For files, run COPY INTO @~ and fetch them with snow stage copy. Single tables: Export rows.")
         .BigQuery => ("BigQuery only copies to Cloud Storage", "Run bq extract with a bucket, or make a table snapshot. Single tables: Export rows.")

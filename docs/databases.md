@@ -35,6 +35,36 @@ The connection form says so too.
 | Amazon Redshift | nothing | Speaks PostgreSQL's protocol, with its own catalog queries. |
 | Greengage | PostgreSQL 9.4, which version 6 is built on | |
 
+## Backing up and restoring
+
+"Tried" means a database with odd types, NULLs, big numbers, blobs, views, indexes and keys was backed up, restored into an empty one and compared, along with a wrong password, a full disk and a file cut short: `scripts/try-copies NAME`. The programs are the databases' own. The app finds them and never installs them.
+
+| Database | Back up | Restore | Tried |
+| --- | --- | --- | --- |
+| PostgreSQL | `pg_dump` | `pg_restore`, `psql` | 17 with 18.7 |
+| MySQL | `mysqldump` | `mysql` | 8.4 with 8.4.13. Client 9 cannot log in to old accounts. |
+| MariaDB | `mariadb-dump` | `mariadb` | 11.8 with 13.1.2 |
+| TiDB | `mysqldump`, from one snapshot | `mysql` | 8.5.4 |
+| SQLite | `sqlite3` | `sqlite3` | 3.54 |
+| SQL Server | `sqlpackage`, a .bacpac | `sqlpackage` | 2022, emulated |
+| MongoDB | `mongodump` | `mongorestore` | 8 with 100.14.0 |
+| Redis | the app, or `redis-cli` for a snapshot | the app. A snapshot (.rdb) only goes back on the server. | 7 with 8.10.3 |
+| Firebird | `gbak` | `gbak`, as a new database | 5 with 5.0.5 |
+| DuckDB | the app, with DuckDB's own copy | the app | 2.0.1 |
+| Oracle | Data Pump, on the server, fetched by the app | Data Pump | 23ai Free. The user needs a directory it may write to. |
+| CockroachDB | the app | the app | 25.4 |
+| ClickHouse | the app | the app | 25.8 |
+| Cassandra | the app, one keyspace | the app | 5.0 |
+| ScyllaDB | the app, one keyspace | the app | 6.2.3. Decimals keep their value, not their trailing zeros. |
+| libSQL, Turso | the app | the app, into an empty one | sqld. Turso's own service is untested. |
+| SurrealDB | the app, with its export | the app | 3 |
+| DynamoDB | the app | the app, into an account without those tables | DynamoDB Local, never AWS |
+| Amazon Redshift, Greengage, Trino, Snowflake, BigQuery | no | no | They only copy on their own servers or to a bucket, or keep no data. The app says what to run instead. |
+
+"The app" means there is no program for a Mac that does it right, so it reads and writes everything over the connection it has. Oracle is copied as of one moment. With the others, rows written while the copy runs may or may not be in it.
+
+Through SSH it was tried with Redis, and with TLS with PostgreSQL.
+
 ## URLs
 
 `postgres://`, `mysql://`, `mongodb://` and the like work as other tools write them. `?sslmode=` and its relatives set the encryption. A path opens a file.

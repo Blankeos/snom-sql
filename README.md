@@ -12,6 +12,7 @@ A small, quick database app for the Mac. One window for 23 databases, usable wit
 - **Ask.** Say what you want and get a change to accept or discard, from a coding agent you already use or any OpenAI-compatible API. It never runs anything. [What is sent, and what is not](docs/asking.md).
 - **Structure.** Columns, indexes, keys both ways, and changes with the SQL in view.
 - **Files.** Import and export CSV, JSON and SQL.
+- **Backups.** Back up and restore whole databases with their own tools, like `pg_dump` and `mongodump`. [Which, and how](docs/databases.md#backing-up-and-restoring).
 - **Careful.** Read-only connections, production marked and confirmed, a question before anything is dropped or emptied.
 - **Yours.** Six themes, each light and dark, following the Mac if you like, or [your own from a few colours](docs/themes.md). Vim keys, a command palette (`⌘K`), and every shortcut under `⌘/`.
 
