@@ -1,4 +1,4 @@
-// DuckDB, from a libduckdb found on this Mac when it is first needed. Values are read straight from its
+// DuckDB, from a libduckdb found here when it is first needed. Values are read straight from its
 // vectors and written as text, so nothing depends on how a query casts them.
 #include "embed.h"
 #include <dlfcn.h>
@@ -32,8 +32,14 @@ static int load_duck(void) {
     if (dk.ready) return 0;
     const char *home = getenv("HOME"), *own = getenv("SNOM_DUCKDB");
     char mine[1100];
+#ifdef __APPLE__
     snprintf(mine, sizeof mine, "%s/Library/Application Support/snom-sql/libduckdb.dylib", home ? home : "");
     const char *places[] = { own ? own : "", "@executable_path/../Frameworks/libduckdb.dylib", mine, "/opt/homebrew/lib/libduckdb.dylib", "/usr/local/lib/libduckdb.dylib", "libduckdb.so" };
+#else
+    // The last one is looked for beside the app and wherever the system keeps libraries.
+    snprintf(mine, sizeof mine, "%s/.local/share/snom-sql/libduckdb.so", home ? home : "");
+    const char *places[] = { own ? own : "", mine, "/usr/local/lib/libduckdb.so", "/home/linuxbrew/.linuxbrew/lib/libduckdb.so", "libduckdb.so" };
+#endif
     void *lib = NULL;
     for (size_t i = 0; i < sizeof places / sizeof *places && !lib; i++) if (*places[i]) lib = dlopen(places[i], RTLD_NOW | RTLD_LOCAL);
     if (!lib) return 1;

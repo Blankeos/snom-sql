@@ -39,8 +39,8 @@ static size_t add_path(char *all, size_t n, size_t cap, const char *path) {
     return n + l + 1;
 }
 
-/// Every copy of a program on this Mac, one to a line, the one a terminal would take first. Homebrew keeps
-/// some out of the way on purpose, and people keep several versions, so those places are looked in too.
+/// Every copy of a program here, one to a line, the one a terminal would take first. Homebrew and
+/// Debian keep some out of the way on purpose, and people keep several versions, so those places are looked in too.
 size_t snom_tool_find(const uint8_t *name, size_t n, uint8_t *out, size_t cap) {
     char word[128], list[16384], path[PATH_MAX];
     if (n == 0 || n >= sizeof word || memchr(name, '/', n)) return 0;
@@ -54,8 +54,13 @@ size_t snom_tool_find(const uint8_t *name, size_t n, uint8_t *out, size_t cap) {
     while ((dir = strsep(&rest, ":"))) { snprintf(path, sizeof path, "%s/%s", dir, word); got = add_path((char *)out, got, cap, path); }
     if (only) return got;
     static const char *more[] = {
+#ifdef __APPLE__
         "/opt/homebrew/opt/*/bin", "/usr/local/opt/*/bin", "/usr/local/mysql/bin", "/Applications/Postgres.app/Contents/Versions/*/bin", "/Library/PostgreSQL/*/bin",
         "/Library/Frameworks/Firebird.framework/Versions/*/Resources/bin", "~/.dotnet/tools", "/usr/local/share/dotnet", "/opt/sqlpackage",
+#else
+        "/usr/lib/postgresql/*/bin", "/usr/pgsql-*/bin", "/usr/lib/postgresql*/bin", "/usr/local/pgsql/bin", "/home/linuxbrew/.linuxbrew/opt/*/bin", "/usr/local/mysql/bin",
+        "/opt/firebird/bin", "/usr/lib/firebird/*/bin", "/opt/mssql-tools*/bin", "/opt/cassandra/bin", "~/.dotnet/tools", "/usr/share/dotnet", "/usr/lib/dotnet", "/opt/sqlpackage",
+#endif
     };
     for (size_t i = 0; i < sizeof more / sizeof *more; i++) {
         const char *home = getenv("HOME");
@@ -116,7 +121,9 @@ uint64_t snom_tool_start(const uint8_t *words, size_t words_n, const uint8_t *en
     posix_spawnattr_setsigmask(&at, &none);
     posix_spawnattr_setsigdefault(&at, &all);
     // A session of its own has no terminal, so a tool that wants to ask for a password fails instead of waiting.
-    posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_CLOEXEC_DEFAULT);
+    short how = POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
+    only_those(&fa, &how);
+    posix_spawnattr_setflags(&at, how);
     int bad = posix_spawn(&t->pid, argv[0], &fa, &at, argv, vars);
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&at);
@@ -223,9 +230,15 @@ size_t snom_tool_peek(const uint8_t *path, size_t n, uint8_t *out, size_t cap) {
 static bool ours(const char *path) { const char *name = strrchr(path, '/'); return name && strncmp(name, "/snom-copy-", 11) == 0; }
 
 static size_t temp_dir(char *out, size_t cap) {
+#ifdef __APPLE__
     size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, out, cap);
-    if (n == 0 || n > cap) { snprintf(out, cap, "/tmp/"); n = 6; }
-    return n - 1;
+    if (n > 0 && n <= cap) return n - 1;
+#else
+    // Its own folder of this person, in memory. Without one, the folder that is made in /tmp is just as closed.
+    const char *run = getenv("XDG_RUNTIME_DIR");
+    if (run && run[0] == '/' && access(run, W_OK) == 0 && strlen(run) + 2 < cap) return (size_t)snprintf(out, cap, "%s/", run);
+#endif
+    return (size_t)snprintf(out, cap, "/tmp/");
 }
 
 /// Removes a private folder. Links in it are removed, not followed.
