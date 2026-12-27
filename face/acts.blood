@@ -119,6 +119,7 @@ pub fn App.offers(a: App) -> Vec<Offer> {
                 let side = a.sessions[a.here].tabs[a.sessions[a.here].tab].side
                 if a.locked().len() == 0 { all.push(Offer { name: "Add a row", act: .AddRow }); all.push(Offer { name: "Import rows", act: .Import }) }
                 if side is .Data { all.push(Offer { name: "Filter", keys: "⌘F", act: .Filter }) }
+                if a.sessions[a.here].tabs[a.sessions[a.here].tab].has_map() && !(side is .Map) { all.push(Offer { name: "Show the map", act: .Show { side: .Map } }) }
                 if !(side is .Data) { all.push(Offer { name: "Show rows", act: .Show { side: .Data } }) }
                 if !(side is .Structure) { all.push(Offer { name: "Show structure", act: .Show { side: .Structure } }) }
                 if !(side is .Sql) { all.push(Offer { name: "Show SQL", act: .Show { side: .Sql } }) }

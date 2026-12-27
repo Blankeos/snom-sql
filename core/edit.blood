@@ -92,6 +92,7 @@ pub fn give(e: Engine, ty: str, kind: u8, text: str, mut args: Vec<Option<str>>)
             _ => slot
         }
     }
+    if geo_type(e, ty) { if give_shape(e, ty, text, mut args) is .Some(x) { return x } }
     args.push(.Some(text.clone()))
     if ty.len() == 0 { return slot }
     match speech {
@@ -108,6 +109,26 @@ pub fn give(e: Engine, ty: str, kind: u8, text: str, mut args: Vec<Option<str>>)
         // A column without a declared type compares text with text only.
         .Sqlite | .Hrana => if kind == NUMBER { "CAST(${slot} AS NUMERIC)" } else { slot }
         _ => slot
+    }
+}
+
+/// A shape written as text, in the words each database has for it. The others read it from a cast.
+priv fn give_shape(e: Engine, ty: str, text: str, mut args: Vec<Option<str>>) -> Option<str> {
+    let speech = e.traits().speech
+    if !(speech is .MySql | .Tds | .Duck) { return .None }
+    let g = try { typed_geo(text)? } catch { NotGeo { .. } => return .None }
+    let slot = e.slot(args.len() + 1)
+    match speech {
+        .MySql => {
+            args.push(.Some(g.wkt()))
+            // MySQL 8 reads latitude first unless it is told. MariaDB always reads x first, and knows no such words.
+            .Some(if g.srid > 0 && e is .MySql && system_of(g.srid) is .Globe { "ST_GeomFromText(${slot}, ${g.srid}, 'axis-order=long-lat')" } else { "ST_GeomFromText(${slot}, ${g.srid})" })
+        }
+        .Tds => {
+            args.push(.Some(g.wkt().replace(" ZM (", " (").replace(" Z (", " (").replace(" ZM(", " (").replace(" Z(", " (")))
+            .Some("${if std.text.ascii_lower_str(ty).contains("geography") { "geography" } else { "geometry" }}::STGeomFromText(${slot}, ${g.srid})")
+        }
+        _ => { args.push(.Some(g.wkt())); .Some("ST_GeomFromText(${slot})") }
     }
 }
 

@@ -47,6 +47,7 @@ pub fn draw_sheets(mut v: ui.View<Msg>, a: App) {
                 sheet_title(mut v, l, "Export rows")
                 words_fill(mut v, "text", if a.has_tab() && a.sessions[a.here].tabs[a.sessions[a.here].tab].kind is .Table { "Every row that matches the filters, in this order." } else { "Runs the statement again, without the row limit." }, BODY, ui.FACE_REGULAR, l.dim)
                 let all = formats()
+                if a.has_tab() && a.sessions[a.here].tabs[a.sessions[a.here].tab].has_map() { all.push(.GeoJson) }
                 let at: u64 = 0
                 let names: Vec<str> = []
                 for i in 0..all.len() { names.push(all[i].word()); if all[i] == format { at = i } }
@@ -58,7 +59,7 @@ pub fn draw_sheets(mut v: ui.View<Msg>, a: App) {
             }
         }
         .Import { rows, map, name } => draw_import(mut v, a, rows, map, name)
-        .Value { tab, .. } => {
+        .Value { tab, row, col, .. } => {
             let (w, h) = (std.num.min<f32>(a.w - 80.0, 700.0), std.num.min<f32>(a.h - 180.0, std.num.clamp<f32>(tab.script.lines.len().to_f32() * Tab.step_y(a.edit_size()) + 40.0, 140.0, 460.0)))
             sheet(mut v, l, "value", w, a.h - 48.0, .Escape) { mut v =>
                 v.row("top", ui.Box { h: .Fixed { pt: 52.0 }, align: .Center, gap: S2, pad: ui.Insets { left: S5, top: 0.0, right: S4, bottom: 0.0 } }) { mut v =>
@@ -70,7 +71,10 @@ pub fn draw_sheets(mut v: ui.View<Msg>, a: App) {
                 sheet_foot(mut v) { mut v =>
                     let text = tab.script.text
                     let deep = text.starts_with("{") || text.starts_with("[")
-                    words_fill(mut v, "note", if deep && !json_ok(text) { "Not valid JSON" } else { "${grouped(text.len())} bytes" }, 12.0, ui.FACE_REGULAR, if deep && !json_ok(text) { l.warn } else { l.faint })
+                    let shape = a.shape_column(col)
+                    let (says, bad) = if shape { a.shape_note(row, col, text) } else { ("", false) }
+                    if shape { words_fill(mut v, "note", fit(mut v, says, face(12.0, ui.FACE_REGULAR), w - 260.0), 12.0, ui.FACE_REGULAR, if bad { l.warn } else { l.faint }) }
+                    else { words_fill(mut v, "note", if deep && !json_ok(text) { "Not valid JSON" } else { "${grouped(text.len())} bytes" }, 12.0, ui.FACE_REGULAR, if deep && !json_ok(text) { l.warn } else { l.faint }) }
                     press(mut v, l, "no", if free { "Cancel" } else { "Close" }, .Soft, .Escape)
                     if free { press_key(mut v, l, "yes", "Set value", "⌘↩", .Main, .SaveValue) }
                 }
@@ -364,11 +368,17 @@ pub fn draw_menus(mut v: ui.View<Msg>, a: App) {
             let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
             let table = t.kind is .Table
             let free = a.locked().len() == 0
-            popup(mut v, l, "menu", std.num.min<f32>(x, a.w - 240.0), std.num.max<f32>(std.num.min<f32>(y, a.h - (if free { 350.0 } else { 230.0 })), 40.0), 220.0, 400.0, move close) { mut v =>
+            popup(mut v, l, "menu", std.num.min<f32>(x, a.w - 240.0), std.num.max<f32>(std.num.min<f32>(y, a.h - (if free { 350.0 } else { 230.0 }) - (if t.shape_here() { 95.0 } else { 0.0 })), 40.0), 220.0, 400.0, move close) { mut v =>
                 menu_item(mut v, l, 0, "Whole value", "Space", false, .OpenValue)
                 if table && t.width() > t.grid.col && t.shape is .Some(s) && s.bond_at(t.results[t.at].rows.cols[t.grid.col].name) is .Some(b) { menu_item(mut v, l, 1, fit(mut v, "Go to ${b.table}", face(BODY, ui.FACE_REGULAR), 140.0), "⌘↩", false, .Follow) }
                 if table { menu_item(mut v, l, 2, "Only rows like this", "", false, .FilterByCell) }
                 menu_rule(mut v, l, "rule")
+                if t.shape_here() {
+                    menu_item(mut v, l, 7, "Copy as GeoJSON", "", false, .OnMap(.CopyAs(.Json)))
+                    menu_item(mut v, l, 8, "Copy as WKT", "", false, .OnMap(.CopyAs(.Wkt)))
+                    menu_item(mut v, l, 9, "Copy as WKB", "", false, .OnMap(.CopyAs(.Wkb)))
+                    menu_rule(mut v, l, "rule3")
+                }
                 menu_item(mut v, l, 10, "Copy as CSV", "", false, .CopyCells(.Csv))
                 menu_item(mut v, l, 11, "Copy as JSON", "", false, .CopyCells(.Json))
                 menu_item(mut v, l, 12, "Copy as SQL", "", false, .CopyCells(.Sql))
@@ -453,4 +463,15 @@ pub fn draw_palette(mut v: ui.View<Msg>, a: App, p: Palette) {
             }
         }
     }
+}
+
+/// What the sheet says under a shape while it is typed: what it is, or what is wrong with it.
+priv fn App.shape_note(a: App, row: u64, col: u64, text: str) -> (str, bool) {
+    // Reading a very long one on every key would be felt.
+    if text.len() > 200000 { return ("${grouped(text.len())} bytes", false) }
+    try {
+        let g = typed_geo(text)?
+        if g.srid == 0 { let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]; g.srid = type_srid(t.results[t.at].rows.cols[col].type_name); if g.srid == 0 && a.shape_in(row, col) is .Some(old) { g.srid = old.srid } }
+        ("${g.brief()}${if g.srid > 0 { " · SRID ${g.srid}" } else { "" }}", false)
+    } catch { NotGeo { why } => (if text.trim().is_empty() { "WKT or GeoJSON" } else { why }, !text.trim().is_empty()) }
 }

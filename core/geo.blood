@@ -1015,9 +1015,18 @@ priv fn turned(t: f64) -> f64 {
 
 // ---- Which form is it? ----
 
+/// A type in small letters, without the schema it lives in: `postgis.geometry(Point,4326)` is `geometry(point,4326)`.
+priv fn bare_type(type_name: str) -> str {
+    let t = std.text.ascii_lower_str(type_name).replace("\"", "")
+    let paren = t.find("(") ?? t.len()
+    let dot = t[0..paren].rfind(".") ?? paren
+    let from = if dot < paren { dot + 1 } else { 0 }
+    t[from..t.len()].clone()
+}
+
 /// Types that hold nothing but shapes. `geography(Point,4326)` and `POLYGON` count, `point` in PostgreSQL does not.
 pub fn geo_type(e: Engine, type_name: str) -> bool {
-    let t = std.text.ascii_lower_str(type_name)
+    let t = bare_type(type_name)
     if t.starts_with("geometry") || t.starts_with("geography") || t.starts_with("geomcollection") { return true }
     if e.traits().speech is .Pg { return false }
     let word = t.split("(")[0].trim().clone()
@@ -1033,7 +1042,7 @@ pub fn geo_type(e: Engine, type_name: str) -> bool {
 pub fn geo_cell(e: Engine, type_name: str, kind: u8, raw: [u8]) -> Option<Geo> {
     if raw.len() < 5 || kind == NULL || kind == NUMBER || kind == BOOL || kind == TIME { return .None }
     let known = geo_type(e, type_name)
-    let globe = known && std.text.ascii_lower_str(type_name).starts_with("geography")
+    let globe = known && bare_type(type_name).starts_with("geography")
     let c = raw[0]
     if kind == BYTES || c == '0' {
         // The smallest shape is a point: five bytes and two numbers.
@@ -1072,7 +1081,7 @@ priv fn geo_bytes(e: Engine, known: bool, globe: bool, b: Vec<u8>) -> Option<Geo
 
 /// ClickHouse's shapes are lists of pairs: `(1,2)`, `[(0,0),(1,0)]`, `[[(0,0),…]]`.
 priv fn click_geo(type_name: str, raw: [u8]) -> Option<Geo> {
-    let kind: u8 = match std.text.ascii_lower_str(type_name) { "point" => 1, "ring" => 30, "linestring" => 2, "polygon" => 3, "multilinestring" => 5, "multipolygon" => 6, _ => return .None }
+    let kind: u8 = match bare_type(type_name) { "point" => 1, "ring" => 30, "linestring" => 2, "polygon" => 3, "multilinestring" => 5, "multipolygon" => 6, _ => return .None }
     let t = std.text.from_utf8_lossy(raw).replace("(", "[").replace(")", "]")
     let v = try { std.json.Value.parse(t)? } catch { _ => return .None }
     let g = Geo {}
@@ -1089,6 +1098,61 @@ pub fn typed_geo(text: str) -> Geo fails { NotGeo } {
     let g = if t.starts_with("{") { read_geojson(t)? } else { read_wkt(t)? }
     g.check()?
     g
+}
+
+/// The SRID a type names, as `geometry(Point,4326)` does.
+pub fn type_srid(type_name: str) -> u32 {
+    let t = bare_type(type_name)
+    let n: u64 = 0
+    let on = false
+    let b: [u8] = t
+    for c in b {
+        if c == ',' { on = true; n = 0 } else if on && c >= '0' && c <= '9' && n < 1000000 { n = n * 10 + (c - '0').to_u64() }
+    }
+    if n > 0 && n <= 999999 { n.to_u32() } else if t.starts_with("geography") { 4326 } else { 0 }
+}
+
+/// A shape as text or bytes that the column it goes into understands. `peer` is another cell of that column, or empty:
+/// a file does not say which of the three forms its shapes are kept in, but its shapes do.
+pub fn Geo.stored(g: Geo, e: Engine, type_name: str, peer: str, packaged: bool) -> str fails { NotGeo } {
+    match e.traits().speech {
+        .Click => g.tuples(type_name)?
+        .Sqlite | .Hrana => {
+            let raw = from_hex(peer) ?? []
+            let gp = raw.len() > 2 && raw[0] == 'G' && raw[1] == 'P'
+            if peer.len() > 0 && !peer.starts_with("0x") { return g.ewkt() }
+            let b: Vec<u8> = if gp || raw.is_empty() && packaged { g.gpkg() } else if raw.is_empty() || raw.len() > 40 && raw[0] == 0 && raw[38] == 0x7C { match g.spatialite() { .Some(x) => x, .None => fail NotGeo { why: "SpatiaLite cannot keep this shape" } } } else { g.wkb(false) }
+            let out = std.bytes.Bytes.new()
+            out.push_str("0x")
+            push_hex(mut out, b.view_of())
+            std.text.from_utf8_lossy(out.view_of())
+        }
+        _ => g.ewkt()
+    }
+}
+
+/// ClickHouse's lists of pairs.
+priv fn Geo.tuples(g: Geo, type_name: str) -> str fails { NotGeo } {
+    let ty = bare_type(type_name)
+    let want: u8 = match ty { "point" => 1, "ring" => 3, "linestring" => 2, "polygon" => 3, "multilinestring" => 5, "multipolygon" => 6, _ => 0 }
+    if g.kind() != want || ty == "ring" && g.nodes[0].count != 1 { fail NotGeo { why: "This column takes a ${ty}" } }
+    if g.z || g.m { fail NotGeo { why: "ClickHouse keeps two numbers for each point" } }
+    let out = std.bytes.Bytes.new()
+    let w = Walk {}
+    if ty == "ring" { let _ = w.next(g) }
+    put_tuples(mut out, g, mut w)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn put_tuples(mut out: std.bytes.Bytes, g: Geo, mut w: Walk) {
+    let n = w.next(g)
+    if n.kind == G_POINT { out.push_str("("); put_place(mut out, g, mut w, 2, ","); out.push_str(")"); return }
+    out.push_str("[")
+    for i in 0..n.count {
+        if i > 0 { out.push_str(",") }
+        if n.kind == G_LINE || n.kind == G_RING { out.push_str("("); put_place(mut out, g, mut w, 2, ","); out.push_str(")") } else { put_tuples(mut out, g, mut w) }
+    }
+    out.push_str("]")
 }
 
 /// Refuses what databases refuse: open rings and lines of one point.

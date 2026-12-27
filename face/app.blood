@@ -465,6 +465,7 @@ pub fn App.begin_cell(mut a: App, text: str, fresh: bool) {
     let t: view Tab = a.sessions[s].tabs[i]
     if t.count() == 0 { return }
     let old = t.value(t.grid.row, t.grid.col) ?? ""
+    if a.shape_column(t.grid.col) { a.open_value(); return }
     // Long values and values with lines in them get room of their own.
     if !fresh && (old.contains("\n") || old.len() > 200) { a.open_value(); return }
     a.sessions[s].tabs[i].grid.typing = .Some(if fresh { text.clone() } else { old })
@@ -495,7 +496,8 @@ pub fn App.open_value(mut a: App) {
     if t.count() == 0 { return }
     let (r, c) = (t.grid.row, t.grid.col)
     let raw = t.value(r, c) ?? ""
-    let shown = if json_ok(raw) && (raw.starts_with("{") || raw.starts_with("[")) { std.json.format_pretty(raw) ?? raw } else { raw.clone() }
+    let shape: Option<Geo> = if a.shape_column(c) { a.shape_in(r, c) } else { .None }
+    let shown = if shape is .Some(g) { g.wkt() } else if json_ok(raw) && (raw.starts_with("{") || raw.starts_with("[")) { std.json.format_pretty(raw) ?? raw } else { raw.clone() }
     let v = Tab { id: 0, title: t.results[t.at].rows.cols[c].name.clone() }
     v.script = Script.of(shown)
     v.refresh(.Mongo)

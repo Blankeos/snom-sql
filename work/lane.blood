@@ -215,6 +215,7 @@ priv fn send_charts(out: std.sync.Channel<Note>, id: u64, t: Ticket, at: u64, fi
 }
 
 priv fn write_rows(r: Rows, f: Format, path: str, e: Engine, table: str) needs { std.sys.Fs } fails { Fault } {
+    if f is .GeoJson && not_geojson(r, e) is .Some(bad) { fail bad }
     let all = file_head(f, r)
     let at: u64 = 0
     let n = r.count()

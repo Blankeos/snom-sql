@@ -85,6 +85,7 @@ pub fn App.refocus(mut a: App) {
     if a.home || !a.working() { a.focus = .Some(ui.key("root").child("face").child(if a.store.profiles.is_empty() { "first" } else { "home" }).child("body").child("head").child(if a.store.profiles.is_empty() { "url" } else { "find" })); return }
     if !a.has_tab() { return }
     let k = a.sessions[a.here].tabs[a.sessions[a.here].tab].kind
+    if a.sessions[a.here].tabs[a.sessions[a.here].tab].on_map() { a.focus = .Some(map_id(k)); return }
     a.focus = .Some(if k is .Table { grid_id(.Table) } else { editor_id() })
 }
 
@@ -430,6 +431,7 @@ pub fn App.copy_cells(mut a: App, f: Option<Format>) {
     let form = f ?? Format.Tsv
     let rows = t.taken()
     let table = if t.kind is .Table { t.thing.name.clone() } else { "rows" }
+    if form is .GeoJson && not_geojson(rows, a.engine()) is .Some(bad) { a.tell("${bad.text}. ${bad.hint}", true); return }
     let all = file_head(form, rows)
     if f is .None { all = std.bytes.Bytes.new() }
     all.push_bytes(file_rows(form, rows, 0, rows.count(), true, a.engine(), table).view_of())
@@ -474,7 +476,12 @@ pub fn App.pasted(mut a: App, text: str) {
             a.sessions[s].tabs[i].draft.fresh.push(row)
         }
         for part in lines[k].split("\t") {
-            if c < a.sessions[s].tabs[i].width() { a.sessions[s].tabs[i].write(r0 + k, c, if part == "NULL" { .Null } else { .Text { text: "${part}" } }) }
+            if c < a.sessions[s].tabs[i].width() {
+                let text: str = "${part}"
+                // A pasted shape takes the form its column has. Anything else is left for the database to judge.
+                if a.shape_column(c) { try { let kept = a.shape_text(r0 + k, c, text)?; text = kept } catch { NotGeo { .. } => {} } }
+                a.sessions[s].tabs[i].write(r0 + k, c, if part == "NULL" { .Null } else { .Text { text } })
+            }
             c += 1
         }
         a.sessions[s].tabs[i].grid.to_col = std.num.min<u64>(std.num.max<u64>(c, 1) - 1, a.sessions[s].tabs[i].width() - 1)
@@ -719,6 +726,10 @@ pub fn App.test_with(mut a: App, password: str, asks: str) {
 
 pub fn App.save_value(mut a: App) {
     let (r, c, text, raw) = match a.sheet { .Value { row, col, tab, raw } => (row, col, tab.script.text.clone(), raw.clone()), _ => return }
+    // A shape is read before the sheet closes, so what was typed is not lost over a missing bracket.
+    if text != raw && a.locked().len() == 0 && a.shape_column(c) {
+        try { let kept = a.shape_text(r, c, text)?; text = kept } catch { NotGeo { why } => { a.tell(why, true); return } }
+    }
     a.sheet = .None
     a.refocus()
     if text == raw { return }
@@ -726,6 +737,45 @@ pub fn App.save_value(mut a: App) {
     let s = a.here
     let i = a.sessions[s].tab
     a.sessions[s].tabs[i].write(r, c, .Text { text })
+}
+
+/// Whether a column of the table in view keeps shapes in the database's own form, which is not for typing.
+pub fn App.shape_column(a: App, col: u64) -> bool {
+    let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+    let r: view Rows = t.results[t.at].rows
+    if col >= r.width() { return false }
+    if geo_type(a.engine(), r.cols[col].type_name) { return true }
+    // A blob is one when its shapes say so.
+    r.map_at(col) is .Some(_) && (r.cols[col].kind == BYTES || r.kind(t.grid.row, col) == BYTES)
+}
+
+/// A cell's shape, waiting changes included.
+pub fn App.shape_in(a: App, row: u64, col: u64) -> Option<Geo> {
+    let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+    let (kind, text, _) = t.cell(row, col)
+    geo_cell(a.engine(), t.results[t.at].rows.cols[col].type_name, if kind == BYTES && !text.starts_with("0x") { TEXT } else { kind }, text)
+}
+
+/// What to keep for a shape somebody typed: checked, in the SRID of its column, in the form the column has.
+pub fn App.shape_text(a: App, row: u64, col: u64, typed: str) -> str fails { NotGeo } {
+    let e = a.engine()
+    let g = typed_geo(typed)?
+    let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+    let r: view Rows = t.results[t.at].rows
+    let ty = r.cols[col].type_name.clone()
+    let peer = ""
+    let srid = type_srid(ty)
+    // The shape that was here, or else another one of the column.
+    let look: Vec<u64> = [row]
+    for i in 0..std.num.min<u64>(r.count(), 200) { look.push(i) }
+    for i in look {
+        if i >= r.count() || r.kind(i, col) == NULL { continue }
+        if geo_cell(e, ty, r.kind(i, col), r.bytes(i, col)) is .Some(old) { peer = r.cell(i, col); if srid == 0 { srid = old.srid }; break }
+    }
+    if g.srid == 0 { g.srid = srid } else if srid > 0 && g.srid != srid { fail NotGeo { why: if typed.trim().starts_with("{") { "GeoJSON is SRID 4326 and this column is in ${srid}. Type WKT in its own numbers." } else { "That says SRID ${g.srid}, and this column is in ${srid}" } } }
+    let packaged = a.sessions[a.here].things.any { x => x.name == "gpkg_contents" }
+    if packaged && g.srid == 0 { fail NotGeo { why: "Say its SRID too, like SRID=4326;POINT(122.56 10.72)" } }
+    g.stored(e, ty, peer, packaged)?
 }
 
 pub fn App.keep_query(mut a: App) {

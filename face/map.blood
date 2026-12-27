@@ -21,6 +21,8 @@ pub struct Chart {
     /// Which of several columns of shapes is shown.
     which: u64 = 0
     view: Option<MapView> = .None
+    /// The room it was fitted to. It is fitted again when that changes, until somebody moves the map.
+    fitted: Option<(f64, f64)> = .None
     /// Where the view is going, from where, and since when.
     goal: Option<(MapView, MapView, u64)> = .None
     hold: Option<(f32, f32, MapView, bool)> = .None
@@ -203,7 +205,8 @@ pub fn App.map_tick(mut a: App) {
             a.sessions[s].tabs[i].chart.view = .Some(between(g.0, g.1, 1.0 - x * x * x))
         }
     }
-    if a.sessions[s].tabs[i].chart.view is .None { a.sessions[s].tabs[i].chart.view = .Some(if f.drawn > 0 { view_of_box(f.box, w, h, f.plain) } else { MapView { scale: w } }.kept(w, h, f.plain)) }
+    if a.sessions[s].tabs[i].chart.fitted is .Some(r) { if r.0 != w || r.1 != h { a.sessions[s].tabs[i].chart.view = .None } }
+    if a.sessions[s].tabs[i].chart.view is .None { a.sessions[s].tabs[i].chart.fitted = .Some((w, h)); a.sessions[s].tabs[i].chart.view = .Some(if f.drawn > 0 { view_of_box(f.box, w, h, f.plain) } else { MapView { scale: w } }.kept(w, h, f.plain)) }
     a.sessions[s].tabs[i].chart.view = .Some((a.sessions[s].tabs[i].chart.view ?? MapView {}).kept(w, h, f.plain))
     if a.maps.busy > 0 { return }
     a.sessions[s].tabs[i].paint_by()
@@ -315,6 +318,7 @@ priv fn App.map_go(mut a: App, to: MapView) {
     let q = to.kept(w, h, plain)
     // The short way round the world.
     if !plain { while q.x - from.x > 0.5 { from.x += 1.0 }; while from.x - q.x > 0.5 { from.x -= 1.0 } }
+    a.sessions[s].tabs[i].chart.fitted = .None
     a.sessions[s].tabs[i].chart.goal = .Some((from, q, a.now))
 }
 
@@ -330,7 +334,7 @@ priv fn App.map_zoom(mut a: App, by: f64, x: f64, y: f64, slow: bool) {
     let to = MapView { x: v.x, y: v.y, scale: v.scale * by }.kept(w, h, plain)
     to.x = v.x + x / v.scale - x / to.scale
     to.y = v.y + y / v.scale - y / to.scale
-    if slow { a.map_go(to) } else { a.sessions[s].tabs[i].chart.goal = .None; a.sessions[s].tabs[i].chart.view = .Some(to.kept(w, h, plain)) }
+    if slow { a.map_go(to) } else { a.sessions[s].tabs[i].chart.goal = .None; a.sessions[s].tabs[i].chart.fitted = .None; a.sessions[s].tabs[i].chart.view = .Some(to.kept(w, h, plain)) }
 }
 
 priv fn App.map_slide(mut a: App, dx: f64, dy: f64) {
@@ -348,10 +352,12 @@ pub fn App.map_msg(mut a: App, m: MapMsg) {
     let i = a.sessions[s].tab
     if !a.sessions[s].tabs[i].has_map() { return }
     let kind = a.sessions[s].tabs[i].kind
+    // A press on a button in the foot leaves the keys with the map.
+    if a.sessions[s].tabs[i].on_map() { a.focus = .Some(map_id(kind)) }
     match m {
         .In => a.map_zoom(1.9, 0.0, 0.0, true)
         .Out => a.map_zoom(1.0 / 1.9, 0.0, 0.0, true)
-        .Fit => if a.sessions[s].tabs[i].map_facts() is .Some(f) { if f.drawn > 0 { let (w, h) = a.map_room(); a.map_go(view_of_box(f.box, w, h, f.plain)) } }
+        .Fit => if a.sessions[s].tabs[i].map_facts() is .Some(f) { if f.drawn > 0 { let (w, h) = a.map_room(); a.map_go(view_of_box(f.box, w, h, f.plain)); a.sessions[s].tabs[i].chart.fitted = .Some((w, h)) } }
         .Near => a.map_find(true)
         .Step(by) => {
             // To the next row that has a shape.
@@ -390,20 +396,31 @@ priv fn App.map_find(mut a: App, near: bool) {
     if t.map_facts() is .Some(f) && t.chart.pick { a.job(PAINT_LANE, .Paint { chore: .Find { key: f.key, row: t.grid.row, near } }) }
 }
 
-/// Copies the shape in the current cell in the form asked for.
+/// Whether the current cell holds a shape.
+pub fn Tab.shape_here(t: Tab) -> bool { t.width() > 0 && t.count() > 0 && t.shape_at(t.grid.row, t.grid.col) is .Some(_) }
+
+/// Copies the shapes in the current cells of their column in the form asked for.
 priv fn App.copy_shape(mut a: App, f: GeoForm) {
     let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
     let .Some(col) = t.look_col() else { return }
     let r: view Rows = t.results[t.at].rows
-    let .Some(g) = geo_cell(a.engine(), r.cols[col].type_name, r.kind(t.grid.row, col), r.bytes(t.grid.row, col)) else { return }
-    let (text, says) = match f {
-        // GeoJSON is longitude and latitude, whatever the table keeps.
-        .Json => match g.on_globe() { .Some(x) => (x.geojson(), "Copied as GeoJSON"), .None => { a.tell(if g.srid == 0 { "GeoJSON is in longitude and latitude, and this shape does not say what its numbers are" } else { "GeoJSON is in longitude and latitude, and SRID ${g.srid} cannot be turned into them here" }, true); return } }
-        .Wkt => (g.wkt(), "Copied as WKT")
-        .Wkb => { let b = std.bytes.Bytes.new(); push_hex(mut b, g.wkb(true).view_of()); (std.text.from_utf8_lossy(b.view_of()), "Copied as WKB") }
+    let (r0, r1, _, _) = t.grid.area()
+    if f is .Json && r1 > r0 { a.copy_cells(.Some(.GeoJson)); return }
+    let out = std.bytes.Bytes.new()
+    let n: u64 = 0
+    for row in r0..std.num.min<u64>(r1 + 1, r.count()) {
+        let .Some(g) = geo_cell(a.engine(), r.cols[col].type_name, r.kind(row, col), r.bytes(row, col)) else { continue }
+        if n > 0 { out.push_str("\n") }
+        n += 1
+        match f {
+            // GeoJSON is longitude and latitude, whatever the table keeps.
+            .Json => match g.on_globe() { .Some(x) => out.push_str(x.geojson()), .None => { a.tell(no_globe(g), true); return } }
+            .Wkt => out.push_str(g.wkt())
+            .Wkb => push_hex(mut out, g.wkb(true).view_of())
+        }
     }
-    a.need(.Copy { text })
-    a.tell(says, false)
+    a.need(.Copy { text: std.text.from_utf8_lossy(out.view_of()) })
+    a.tell("${if n > 1 { "${grouped(n)} shapes copied" } else { "Copied" }} as ${match f { .Json => "GeoJSON", .Wkt => "WKT", .Wkb => "WKB" }}", false)
 }
 
 pub fn App.map_in(mut a: App, e: ui.InputEvent) {
@@ -421,6 +438,13 @@ pub fn App.map_in(mut a: App, e: ui.InputEvent) {
         }
         .Down { button, clicks } => {
             a.sessions[s].tabs[i].chart.goal = .None
+            if button is .Right {
+                if !a.sessions[s].tabs[i].chart.pick { return }
+                if a.sessions[s].tabs[i].look_col() is .Some(c) { a.sessions[s].tabs[i].grid.col = c; a.sessions[s].tabs[i].grid.to_col = c; a.sessions[s].tabs[i].grid.to_row = a.sessions[s].tabs[i].grid.row }
+                let f2 = a.frame()
+                a.menu = .Cell { x: f2.x + e.x, y: a.h - FOOT - h.to_f32() + e.y }
+                return
+            }
             if !(button is .Left) { return }
             if clicks == 2 { a.map_zoom(2.2, x, y, true); a.sessions[s].tabs[i].chart.hold = .None; return }
             a.sessions[s].tabs[i].chart.hold = .Some((e.x, e.y, v, false))
@@ -430,6 +454,7 @@ pub fn App.map_in(mut a: App, e: ui.InputEvent) {
             // A press that wobbles is still a press.
             if !p.3 && dx.hypot(dy) < 4.0 { return }
             let from = p.2
+            a.sessions[s].tabs[i].chart.fitted = .None
             a.sessions[s].tabs[i].chart.view = .Some(MapView { x: from.x - dx / from.scale, y: from.y - dy / from.scale, scale: from.scale })
             a.sessions[s].tabs[i].chart.hold = .Some((p.0, p.1, from, true))
         }
@@ -527,7 +552,7 @@ priv fn draw_legend(mut v: ui.View<Msg>, a: App, t: Tab, w: f32) {
     let l: view Look = a.look
     let inks = a.canvas(Chart { tint: t.chart.tint, ramp: t.chart.ramp }, 1.0, 1.0).inks
     placed(mut v, "legend", w - 208.0, 24.0, 200.0, t.chart.legend.len().to_f32() * 24.0 + 6.0) { mut v =>
-        v.col("list", ui.Box { w: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.with_alpha(l.card, 0.88)), radius: l.r2, pad: ui.Insets.xy(3.0, 3.0) }) }) { mut v =>
+        v.col("list", ui.Box { w: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.with_alpha(l.card, 0.96)), radius: l.r2, pad: ui.Insets.xy(3.0, 3.0) }) }) { mut v =>
             for k in 0..t.chart.legend.len() {
                 let x: view Tone2 = t.chart.legend[k]
                 let off = t.chart.only is .Some(o) && o != x.ink

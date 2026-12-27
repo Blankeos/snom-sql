@@ -59,3 +59,14 @@ test "without a key nothing can be changed" {
     let refused = try { let _ = d.orders(t, rows)?; false } catch { Fault { .. } => true }
     assert refused
 }
+
+test "a shape is written with the database's own words" {
+    let args: Vec<Option<str>> = []
+    assert give(.Postgres, "geometry(Point,4326)", TEXT, "SRID=4326;POINT(1 2)", mut args) == "$$1::geometry(Point,4326)"
+    args = []
+    assert give(.MySql, "point", BYTES, "SRID=4326;POINT(122.5 10.7)", mut args) == "ST_GeomFromText(?, 4326, 'axis-order=long-lat')" && args == [.Some("POINT(122.5 10.7)")]
+    args = []
+    assert give(.MariaDb, "point", BYTES, "SRID=4326;POINT(122.5 10.7)", mut args) == "ST_GeomFromText(?, 4326)"
+    args = []
+    assert give(.SqlServer, "geography", BYTES, "SRID=4326;POINT Z (1 2 3)", mut args).starts_with("geography::STGeomFromText(") && args == [.Some("POINT (1 2 3)")]
+}
