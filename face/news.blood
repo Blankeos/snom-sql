@@ -112,6 +112,17 @@ pub fn App.hear_note(mut a: App, move n: Note) {
             if path.len() > 0 { a.toast_until = a.now + 8_000_000_000 }
             else if at == a.here && a.has_tab() { let i = a.sessions[at].tab; if a.sessions[at].tabs[i].kind is .Table && a.sessions[at].tabs[i].draft.is_empty() { a.reload_tab(at, i) } }
         }
+        .Exported { text, path, missing } => {
+            a.sessions[at].exporting = false
+            a.tell(text, false)
+            a.toast_path = path.clone()
+            a.toast_until = a.now + 8_000_000_000
+            // Rows that lost something must not look like rows that did not.
+            if missing.len() > 0 {
+                if a.sheet is .None { a.sheet = .Confirm { title: "Not everything fits in Excel", text: missing.clone(), code: "", yes: "", wait: .Run { parts: [], at: 0 } } }
+                else { a.toast = "${text}. ${missing.replace("\n", " ")}"; a.toast_bad = true; a.toast_until = a.now + 60_000_000_000 }
+            }
+        }
         .Progress { text } => { a.tell(text, false) }
         .Chart { to, chore } => if a.tab_of(at, to) is .Some(_) { a.job(PAINT_LANE, .Paint { chore }) }
         .Drawn { .. } => {}

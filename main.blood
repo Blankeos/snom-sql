@@ -48,7 +48,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
         // Every connection works on threads of its own. This one only ever draws.
         scope {
             let hands: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-            for i in 0..ALL_LANES { hands.push(fork { provide { MacTls, Embedded, SqliteLib, DuckLib, Ssh, Agent } { lane(i, lanes[i], out) } }) }
+            for i in 0..ALL_LANES { hands.push(fork { provide { MacTls, Embedded, SqliteLib, DuckLib, Ssh, Agent, Press } { lane(i, lanes[i], out) } }) }
             code = provide { ui.WindowHost, ui.MacUnsafeHost, Shell } { window_loop(start, lanes, out) }
             for i in 0..ALL_LANES { Embedded.raise(i, 1); lanes[i].close() }
             for t in move hands { t.join_ok() }

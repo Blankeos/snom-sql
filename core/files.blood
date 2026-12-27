@@ -1,13 +1,13 @@
-/// Rows in and out of files: CSV, JSON, JSON lines, SQL and Markdown.
+/// Rows in and out of files: CSV, JSON, JSON lines, SQL and Markdown. Excel has a file of its own.
 namespace snom
 
 @derive(Copy, Eq, Show)
-pub enum Format { Csv, Tsv, Json, JsonLines, Sql, Markdown, GeoJson }
+pub enum Format { Csv, Excel, Tsv, Json, JsonLines, Sql, Markdown, GeoJson }
 
-pub fn formats() -> Vec<Format> { [.Csv, .Tsv, .Json, .JsonLines, .Sql, .Markdown] }
+pub fn formats() -> Vec<Format> { [.Csv, .Excel, .Tsv, .Json, .JsonLines, .Sql, .Markdown] }
 
-pub fn Format.word(f: Format) -> str { match f { .Csv => "CSV", .Tsv => "TSV", .Json => "JSON", .JsonLines => "JSON lines", .Sql => "SQL inserts", .Markdown => "Markdown", .GeoJson => "GeoJSON" } }
-pub fn Format.ext(f: Format) -> str { match f { .Csv => "csv", .Tsv => "tsv", .Json => "json", .JsonLines => "jsonl", .Sql => "sql", .Markdown => "md", .GeoJson => "geojson" } }
+pub fn Format.word(f: Format) -> str { match f { .Csv => "CSV", .Excel => "Excel", .Tsv => "TSV", .Json => "JSON", .JsonLines => "JSON lines", .Sql => "SQL inserts", .Markdown => "Markdown", .GeoJson => "GeoJSON" } }
+pub fn Format.ext(f: Format) -> str { match f { .Csv => "csv", .Excel => "xlsx", .Tsv => "tsv", .Json => "json", .JsonLines => "jsonl", .Sql => "sql", .Markdown => "md", .GeoJson => "geojson" } }
 
 /// `text` as a JSON string, quotes included.
 pub fn json_text(text: str) -> str {
@@ -100,6 +100,8 @@ pub fn file_rows(f: Format, r: Rows, from: u64, end: u64, first: bool, e: Engine
     let i = from
     while i < end {
         match f {
+            // `write_excel` does it.
+            .Excel => {}
             .Csv | .Tsv => {
                 let mark = if f is .Csv { "," } else { "\t" }
                 for c in 0..r.width() { if c > 0 { out.push_str(mark) }; if !r.is_null(i, c) { csv_cell(mut out, r.cell(i, c), mark) } }
