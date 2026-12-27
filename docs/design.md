@@ -21,7 +21,16 @@
 
 Each connection has two lanes, so a slow query never blocks browsing.
 
+## How it looks
+
+- Data comes first. Two flat tones, no boxes, and no lines between rows. A line only where something scrolls under something else.
+- Tabs share the line with the window's buttons, so rows start 72 points from the top. What a table can do is in one line below it. The rest is behind `…`, in the palette and on a key.
+- `face/look.blood` is the only place with colours, corners, spacing and text sizes. A theme is a background, a text colour and an accent for each side. Everything else is mixed from those until it is readable, and `face/theme_tests.blood` measures the contrast of every theme.
+- [Themes from a file](themes.md) go the same way.
+
 ## Trying things
+
+- `scripts/demo 1280x800 [Light|Dark|System] [theme]` opens a window of that size on a made-up shop, with its own settings.
 
 - `--probe URL` runs one driver through everything it claims. An engine counts as done when that passes on a real server. What was not tried on one is marked in the connection form and in [databases.md](databases.md).
 - `scripts/play STEPS SHOTS [URL or file]` plays keys and clicks off screen and saves pictures. It uses a settings folder of its own and never touches the Keychain.

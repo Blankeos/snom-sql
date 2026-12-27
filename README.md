@@ -13,7 +13,9 @@ A small, quick database app for the Mac. One window for 23 databases, usable wit
 - **Structure.** Columns, indexes, keys both ways, and changes with the SQL in view.
 - **Files.** Import and export CSV, JSON and SQL.
 - **Careful.** Read-only connections, production marked and confirmed, a question before anything is dropped or emptied.
-- **Yours.** Eight themes, vim keys, a command palette (`⌘K`), and every shortcut under `⌘/`.
+- **Yours.** Six themes, each light and dark, following the Mac if you like, or [your own from a few colours](docs/themes.md). Vim keys, a command palette (`⌘K`), and every shortcut under `⌘/`.
+
+![Four of the themes](docs/pictures/themes.png)
 
 [Which databases, and how well each was tried](docs/databases.md)
 
@@ -31,9 +33,10 @@ DuckDB files also need its library: `brew install duckdb`.
 ## Work on it
 
 ```sh
+scripts/demo 1280x800 Dark fjord   # a made-up shop, away from your own settings
 just test     # unit tests
 just e2e      # drives the app with real keys and looks at the data afterwards
 build/dev --probe postgres://user:pass@localhost/db   # one driver against a real server
 ```
 
-[How it fits together](docs/design.md) · The [first snom-sql](https://github.com/Blankeos/snom-sql-old) was Tauri and SolidJS.
+[How it fits together](docs/design.md) · [Credits](docs/credits.md) · The [first snom-sql](https://github.com/Blankeos/snom-sql-old) was Tauri and SolidJS.
