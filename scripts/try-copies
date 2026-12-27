@@ -388,6 +388,59 @@ def libsql():
         tidy()
 
 
+def d1():
+    """Against the stand-in, or against the URL in SNOM_D1, whose databases shop and logs must be empty."""
+    import json, sqlite3, urllib.error, urllib.request
+    sys.path.insert(0, str(root / "scripts/fake")); sys.dont_write_bytecode = True
+    from d1 import d1 as stand_in, SHOP, LOGS, ACCOUNT, WHOLE
+    url = os.environ.get("SNOM_D1") or stand_in().url()
+    other, port = url.replace(SHOP, LOGS), re.search(r":(\d+)/", url)[1]
+
+    def ask(base, *sql):
+        body = json.dumps({"batch": [{"sql": x} for x in sql]}).encode()
+        q = urllib.request.Request(f"http://127.0.0.1:{port}/client/v4/accounts/{ACCOUNT}/d1/database/{base}/raw", body, {"Authorization": f"Bearer {WHOLE}"})
+        try: return [r["results"]["rows"] for r in json.load(urllib.request.urlopen(q, timeout=30))["result"]]
+        except urllib.error.HTTPError as e: raise SystemExit(e.read()[:600])
+
+    parts, part = [], ""
+    for line in data("lite.sql").replace("PRAGMA user_version = 7;\n", "").splitlines(keepends=True):
+        part += line
+        if sqlite3.complete_statement(part): parts.append(part); part = ""
+    # Longer than D1 takes in one statement, and what JSON and line breaks do harm to.
+    long = "'é' || substr(replace(hex(zeroblob(20000)), '0', 'it''s ' || char(10) || '\\n1 ' || char(13)), 1, 400000)"
+    ask(SHOP, *parts, "UPDATE people SET f = 9e999 WHERE id = 3", "CREATE TABLE long(rowid TEXT, t TEXT CHECK(length(t) <> 40000), b BLOB, j TEXT CHECK(json_valid(j)))",
+        f"INSERT INTO long VALUES ('z', {long}, CAST(zeroblob(150000) || x'00ff27' AS BLOB), '[' || substr(replace(hex(zeroblob(60000)), '00', '1,'), 1, 119999) || ']'), ('a', 'a' || char(0) || 'b', x'', '1'), ('a', CAST(x'e9ff41' AS TEXT), NULL, '2')",
+        "CREATE TABLE down(a INT, b TEXT, PRIMARY KEY(a DESC, b)) WITHOUT ROWID", "INSERT INTO down WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1200) SELECT i / 7, 'x''' || i FROM n", "INSERT INTO down VALUES (9223372036854775807, 'top')")
+    f = top / "a.sql"
+    ok("backup", snom("--backup", url, f), snom.said[-500:])
+    ok("no statement is too long", max(len(x.encode()) for x in f.read_text().split(";\n")) < 100_000)
+    sh("sqlite3", str(top / "twin.db"), text=f.read_text())
+    twin = lambda q: sh("sqlite3", str(top / "twin.db"), q).strip()
+    ok("sqlite3 reads the numbers whole", twin("SELECT group_concat(big, ' ') FROM (SELECT big FROM people WHERE id < 3); SELECT f FROM people WHERE id = 3; SELECT max(a) FROM down").split("\n") == ["9223372036854775807 -9223372036854775808", "Inf", "9223372036854775807"], twin("SELECT f FROM people WHERE id = 3; SELECT max(a) FROM down"))
+    count = "SELECT (SELECT count(*) FROM people), (SELECT count(*) FROM kids), (SELECT count(*) FROM down), (SELECT count(*) FROM long)"
+    ok("every row", twin(count) == "|".join(map(str, ask(SHOP, count)[0][0])), twin(count))
+    ok("restore", snom("--restore", other, f), snom.said[-500:])
+    g = top / "b.sql"
+    ok("the same", snom("--backup", other, g) and g.read_bytes() == f.read_bytes() and f.stat().st_size > 900_000, snom.said[-300:] + first_difference(f.read_text(), g.read_text() if g.exists() else ""))
+    whole = "SELECT rowid, hex(t), hex(b), j FROM long"
+    ok("long cells are whole", ask(SHOP, whole) == ask(LOGS, whole))
+    ok("nothing of the pieces is left", ask(LOGS, "SELECT count(*) FROM sqlite_master WHERE name LIKE 'snom%'") == [[[0]]])
+    ok("into one that is full: refused", not snom("--restore", other, f, "", "replace") and "needs an empty" in snom.said, snom.said[-300:])
+    ok("chosen tables", snom("--backup", url, top / "some.sql", "only=people") and "kids" not in (top / "some.sql").read_text(), snom.said[-300:])
+    ask(LOGS, "PRAGMA defer_foreign_keys=ON", *[f'DROP {k} IF EXISTS "{n}"' for k, n in (("VIEW", "v"), ("TABLE", "kids"), ("TABLE", "people"), ("TABLE", "long"), ("TABLE", "down"), ("TABLE", "empty_one"), ("TABLE", 'odd_%""ta'))])
+    bad_one = top / "bad.sql"; bad_one.write_bytes(f.read_bytes().replace(b"COMMIT;", b"INSERT INTO nowhere VALUES(1);\nCOMMIT;"))
+    ok("one bad statement: nothing is restored", not snom("--restore", other, bad_one) and "Nothing was changed" in snom.said and ask(LOGS, "SELECT count(*) FROM sqlite_master WHERE name = 'people'") == [[[0]]], snom.said[-400:])
+    ok("a file that is cut short: refused", not cut(other, f, "sql"), snom.said[-300:])
+    theirs = top / "theirs.sql"; theirs.write_text('PRAGMA defer_foreign_keys=TRUE;\nCREATE TABLE w(a);\nINSERT INTO "w" ("a") VALUES(1);\nCREATE TABLE _cf_KV(key TEXT PRIMARY KEY, value BLOB) WITHOUT ROWID;\n')
+    ok("what wrangler exports", snom("--restore", other, theirs) and ask(LOGS, "SELECT a FROM w") == [[[1]]], snom.said[-300:])
+    ask(LOGS, "DROP TABLE w")
+    wide = top / "wide.sql"; wide.write_text("PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\nCREATE TABLE w(a);\nINSERT INTO w VALUES('" + "x" * 120_000 + "');\nCOMMIT;\n")
+    ok("a statement that is too long: said", not snom("--restore", other, wide) and "at most 100 KB" in snom.said, snom.said[-300:])
+    ask(SHOP, "CREATE VIRTUAL TABLE words USING fts5(a)")
+    ok("a virtual table: said", not snom("--backup", url, top / "no.sql") and "virtual table" in snom.said and not (top / "no.sql").exists(), snom.said[-300:])
+    tidy()
+
+
 def surreal():
     enc = "p%3Aa%20s%27%22w"
     with Server("surrealdb/surrealdb:v3", 8000, "start", "--user", "root", "--pass", "p:a s'\"w", "memory", ready="true", mem="600m") as s:
