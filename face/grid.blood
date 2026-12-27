@@ -329,6 +329,12 @@ pub fn draw_grid(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, h: f32) {
     let lines = ((body_h + dy) / ROW).ceil().to_u64()
     let r1 = std.num.min<u64>(rows, r0 + lines)
     let tall = lines.to_f32() * ROW
+    // Cells that come into view take the names of those that leave it, so what stays keeps its own and nothing is made anew.
+    let ring: u64 = 16
+    while ring < c1 - c0 { ring *= 2 }
+    let turn = (body_h / ROW).ceil().to_u64() + 1
+    let names: Vec<str> = []
+    for i in 0..ring { names.push("${i}") }
     let (sa, sb, sc, sd) = g.area()
     let many = sa != sb || sc != sd
     let pad = (ROW - size * 1.24) * 0.5
@@ -341,7 +347,7 @@ pub fn draw_grid(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, h: f32) {
                     v.col("shift-x", ui.Box { h: .Fixed { pt: tall }, w: .Fixed { pt: across - dx }, align: .End }) { mut v =>
                         v.col("cells", ui.Box { h: .Fixed { pt: tall }, w: .Fixed { pt: across } }) { mut v =>
                             for r in r0..r1 {
-                                v.row_ix(r, ui.Box { h: .Fixed { pt: ROW } }) { mut v =>
+                                v.row_ix(r % turn, ui.Box { h: .Fixed { pt: ROW } }) { mut v =>
                                     for c in c0..c1 {
                                         let cw = g.widths[c]
                                         let shape = t.shape_at(r, c)
@@ -357,11 +363,13 @@ pub fn draw_grid(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, h: f32) {
                                         let right = kind == NUMBER
                                         let st = v.style(ui.Style { font: if right { mono_right(size) } else { mono(size) }, color: .Some(ink), pad: ui.Insets.xy(9.0, pad), skip_text_measure: true })
                                         let ground = v.style(ui.Style { bg: .Some(bg), radius: if here { l.r1 } else { 0.0 }, border_w: if here { 1.5 } else { 0.0 }, border: if here { .Some(l.accent) } else { .None } })
-                                        if shape is .Some(_) { shape_box(mut v, l, c, t, r, one_line(text, std.num.max<f32>((cw - 18.0 - SHAPE_ROOM) / letter, 1.0).to_u64()), cw, ground, size, pad); continue }
+                                        if shape is .Some(_) { shape_box(mut v, l, c % ring, t, r, c, one_line(text, std.num.max<f32>((cw - 18.0 - SHAPE_ROOM) / letter, 1.0).to_u64()), cw, ground, size, pad); continue }
                                         // Bytes that are a picture say so, and a colour is shown beside its name.
                                         if kind == BYTES { let word = bytes_word(text); if word.len() > 0 { text = "$word · ${size_words((long - 2) / 2)}" } }
-                                        if kind == TEXT && swatch_of(text) is .Some(s) { swatch_box(mut v, l, c, s, text, cw, ground, size, pad); continue }
-                                        cell_box(mut v, c, one_line(text, std.num.max<f32>((cw - 18.0) / letter, 1.0).to_u64()), cw, ROW, ground, st)
+                                        if kind == TEXT && swatch_of(text) is .Some(s) { swatch_box(mut v, l, c % ring, s, text, cw, ground, size, pad); continue }
+                                        let said = one_line(text, std.num.max<f32>((cw - 18.0) / letter, 1.0).to_u64())
+                                        // Most cells have nothing behind them that the grid does not have already.
+                                        if bg == l.card && !here { v.text_box(names[c % ring], said, .Fixed { pt: cw }, .Fixed { pt: ROW }, st) } else { cell_box(mut v, c % ring, said, cw, ROW, ground, st) }
                                     }
                                 }
                             }
@@ -391,12 +399,12 @@ pub fn draw_grid(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, h: f32) {
             v.stack("window", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
                 v.row("shift", ui.Box { h: .Fixed { pt: tall - dy }, w: .Fill, align: .End }) { mut v =>
                     v.col("numbers", ui.Box { h: .Fixed { pt: tall } }) { mut v =>
-                        for r in r0..r1 { item_box(mut v, r, "${r + 1}", GUTTER, ROW, if r >= sa && r <= sb { gut_on } else { gut }) }
+                        for r in r0..r1 { item_box(mut v, r % turn, "${r + 1}", GUTTER, ROW, if r >= sa && r <= sb { gut_on } else { gut }) }
                     }
                 }
             }
         }
-        grid_head(mut v, a, t, w, c0, c1, dx, across)
+        grid_head(mut v, a, t, w, c0, c1, ring, dx, across)
         grid_bars(mut v, l, g, rows, w, h)
     }
     v.on_input { move e =>
@@ -446,7 +454,7 @@ pub fn swatch_dot(mut v: ui.View<Msg>, l: Look, s: (u32, f32), side: f32) {
     v.rect("swatch", ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side }, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(s.0, s.1)), radius: side * 0.3, border_w: 0.5, border: .Some(l.line) }) })
 }
 
-priv fn grid_head(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, c0: u64, c1: u64, dx: f32, across: f32) {
+priv fn grid_head(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, c0: u64, c1: u64, ring: u64, dx: f32, across: f32) {
     let l: view Look = a.look
     v.row("head", ui.Box { h: .Fixed { pt: HEAD }, w: .Fixed { pt: w }, style: v.style(ui.Style { bg: .Some(l.card) }) }) { mut v =>
         v.spacer("corner", .Fixed { pt: GUTTER }, .Fill)
@@ -463,7 +471,7 @@ priv fn grid_head(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, c0: u64, c1: u64,
                         let number = t.count() == 0 && t.shape is .Some(s) && s.field(col.name) is .Some(f) && f.kind == NUMBER
                         for r in 0..std.num.min<u64>(t.count(), 8) { let (k, _, _) = t.cell(r, c); if k == NUMBER { number = true } }
                         let bond = if t.shape is .Some(s) { s.bond_at(col.name) is .Some(_) } else { false }
-                        v.row_ix(c, ui.Box { w: .Fixed { pt: cw }, h: .Fill, align: .Center, justify: if number { .End } else { .Start }, gap: 5.0, pad: ui.Insets { left: 9.0, top: 0.0, right: if number { 9.0 } else { 6.0 }, bottom: 0.0 }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                        v.row_ix(c % ring, ui.Box { w: .Fixed { pt: cw }, h: .Fill, align: .Center, justify: if number { .End } else { .Start }, gap: 5.0, pad: ui.Insets { left: 9.0, top: 0.0, right: if number { 9.0 } else { 6.0 }, bottom: 0.0 }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
                             let f = face(12.0, ui.FACE_MEDIUM)
                             let over = v.hover_within(v.scope_id())
                             let more: f32 = (if key || bond { 15.0 } else { 0.0 }) + (if way > 0 { 14.0 } else { 0.0 })
@@ -521,11 +529,11 @@ pub fn Tab.shape_at(t: Tab, row: u64, col: u64) -> Option<str> {
 }
 
 /// A cell that holds a shape: its outline, very small, and a few words.
-priv fn shape_box(mut v: ui.View<Msg>, l: Look, ix: u64, t: Tab, row: u64, text: str, w: f32, ground: ui.StyleId, size: f32, pad: f32) {
+priv fn shape_box(mut v: ui.View<Msg>, l: Look, ix: u64, t: Tab, row: u64, col: u64, text: str, w: f32, ground: ui.StyleId, size: f32, pad: f32) {
     let r: view Rows = t.results[t.at].rows
     v.stack_ix(ix, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: ROW }, style: ground }) { mut v =>
         v.row("in", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: ROW }, pad: ui.Insets { left: 9.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-            if r.map_at(ix) is .Some(k) {
+            if r.map_at(col) is .Some(k) {
                 let side: f32 = 14.0
                 let b = r.maps[k].thumb_of(row)
                 if b.len() == 0 { v.col("dot", ui.Box { w: .Fixed { pt: SHAPE_ROOM }, h: .Fixed { pt: ROW }, justify: .Center, pad: ui.Insets { left: 4.5, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => v.rect("at", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: v.style(ui.Style { bg: .Some(l.accent), radius: 2.5 }) }) } }
