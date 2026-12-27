@@ -1,0 +1,217 @@
+/// A diagram for elsewhere: as a picture in SVG or PNG, and as text for Mermaid.
+namespace snom
+
+/// The colours a picture is drawn in, as `0xRRGGBB`.
+@derive(Eq, Show)
+pub struct Inks { ground: u32 = 0xF7F7F8, card: u32 = 0xFFFFFF, rule: u32 = 0xECECEE, ink: u32 = 0x1A1A1C, dim: u32 = 0x6B6B70, faint: u32 = 0x9A9AA0, link: u32 = 0xB4B4BA, key: u32 = 0x2F6FEB }
+
+/// One thing in a picture. Both kinds of picture are made of these.
+pub enum Mark2 {
+    Box { x: f64, y: f64, w: f64, h: f64, round: f64, ink: u32 }
+    Line { pts: Vec<(f64, f64)>, ink: u32, wide: f64 }
+    /// `y` is the middle of the line of words. `side` is 0 when `x` is where they begin and 1 when it is where they end.
+    Words { x: f64, y: f64, size: f64, bold: bool, side: u8, ink: u32, most: f64, text: str }
+}
+
+/// How big the marks at the ends of links are.
+pub const MARK: f64 = 11.0
+
+/// The marks where a link ends: a bar for one, a foot of three toes for many. `x` and `y` are on the side of a card,
+/// and `out` is 1 when the link leaves to the right and -1 to the left.
+pub fn end_marks(x: f64, y: f64, out: f64, many: bool, mut lines: Vec<(f64, f64, f64, f64)>) {
+    if many {
+        lines.push((x + out * MARK, y, x, y - 5.0))
+        lines.push((x + out * MARK, y, x, y + 5.0))
+    } else { lines.push((x + out * 8.0, y - 5.0, x + out * 8.0, y + 5.0)) }
+}
+
+/// Which way a link leaves the first of its corners.
+pub fn way_out(way: [(f64, f64)]) -> f64 { if way[1].0 >= way[0].0 { 1.0 } else { 0.0 - 1.0 } }
+pub fn way_in(way: [(f64, f64)]) -> f64 { let n = way.len(); if way[n - 2].0 >= way[n - 1].0 { 1.0 } else { 0.0 - 1.0 } }
+
+/// The box around every card and every link, with some room.
+pub fn Graph.bounds(g: Graph, r: Routes) -> (f64, f64, f64, f64) {
+    if g.cards.is_empty() { return (0.0, 0.0, 1.0, 1.0) }
+    let c: view Card = g.cards[0]
+    let b = (c.x, c.y, c.x + c.w, c.y + c.h)
+    for c in g.cards { b = (b.0.min(c.x), b.1.min(c.y), b.2.max(c.x + c.w), b.3.max(c.y + c.h)) }
+    for p in r.pts { b = (b.0.min(p.0), b.1.min(p.1), b.2.max(p.0), b.3.max(p.1)) }
+    b
+}
+
+/// Everything that is drawn, from back to front.
+pub fn Graph.marks(g: Graph, r: Routes, k: Inks) -> Vec<Mark2> {
+    let out: Vec<Mark2> = []
+    for i in 0..g.ties.len() {
+        let way = r.of(i)
+        if way.len() < 2 { continue }
+        out.push(.Line { pts: way.to_vec(), ink: k.link, wide: 1.25 })
+        let t: view Tie = g.ties[i]
+        let lines: Vec<(f64, f64, f64, f64)> = []
+        end_marks(way[0].0, way[0].1, way_out(way), !t.one, mut lines)
+        end_marks(way[way.len() - 1].0, way[way.len() - 1].1, way_in(way), false, mut lines)
+        for s in g.brackets(i, way) { lines.push(s) }
+        for s in lines { out.push(.Line { pts: [(s.0, s.1), (s.2, s.3)], ink: k.link, wide: 1.25 }) }
+    }
+    for c in g.cards {
+        out.push(.Box { x: c.x, y: c.y, w: c.w, h: c.h, round: 9.0, ink: k.card })
+        let several = g.schemas > 1 && c.thing.schema.len() > 0
+        out.push(.Words { x: c.x + 12.0, y: c.y + CARD_HEAD / 2.0, size: 13.0, bold: true, side: 0, ink: k.ink, most: c.w - 24.0 - (if several { letters_in(c.thing.schema).to_f64() * 6.2 + 8.0 } else { 0.0 }), text: c.thing.name.clone() })
+        if several { out.push(.Words { x: c.x + c.w - 12.0, y: c.y + CARD_HEAD / 2.0, size: 11.0, bold: false, side: 1, ink: k.faint, most: c.w * 0.5, text: c.thing.schema.clone() }) }
+        for j in 0..c.shown.len() {
+            let l: view CardLine = c.lines[c.shown[j]]
+            let y = c.y + CARD_HEAD + CARD_LINE * (j.to_f64() + 0.5)
+            if l.key { out.push(.Box { x: c.x + 11.5, y: y - 3.0, w: 6.0, h: 6.0, round: 3.0, ink: k.key }) }
+            else if l.points { out.push(.Box { x: c.x + 11.5, y: y - 3.0, w: 6.0, h: 6.0, round: 1.0, ink: k.faint }) }
+            let kind = card_type(l.type_name)
+            let own = letters_in(kind).to_f64() * 6.0
+            out.push(.Words { x: c.x + 25.0, y, size: 12.0, bold: false, side: 0, ink: if l.key { k.ink } else { k.dim }, most: c.w - 45.0 - own, text: l.name.clone() })
+            out.push(.Words { x: c.x + c.w - 12.0, y, size: 11.0, bold: false, side: 1, ink: k.faint, most: own + 8.0, text: kind })
+        }
+        if c.hidden() > 0 { out.push(.Words { x: c.x + 25.0, y: c.y + c.h - CARD_FOOT - CARD_LINE / 2.0, size: 11.5, bold: false, side: 0, ink: k.faint, most: c.w - 40.0, text: "${c.hidden()} more" }) }
+    }
+    out
+}
+
+/// A link of several columns embraces them at both ends, since the line itself can only meet one.
+pub fn Graph.brackets(g: Graph, i: u64, way: [(f64, f64)]) -> Vec<(f64, f64, f64, f64)> {
+    let out: Vec<(f64, f64, f64, f64)> = []
+    let t: view Tie = g.ties[i]
+    let n = way.len()
+    for end in 0..2u64 {
+        let cols: view Vec<u64> = if end == 0 { t.cols } else { t.to_cols }
+        if cols.len() < 2 { continue }
+        let c: view Card = if end == 0 { g.cards[t.from] } else { g.cards[t.to] }
+        let (lo, hi) = c.port_span(cols)
+        let (x, way_x) = if end == 0 { (way[0].0, way_out(way)) } else { (way[n - 1].0, way_in(way)) }
+        out.push((x + way_x * 14.0, c.y + lo, x + way_x * 14.0, c.y + hi))
+        for k in cols { let y = c.y + c.line_at(k); out.push((x, y, x + way_x * 14.0, y)) }
+    }
+    out
+}
+
+priv fn web_ink(c: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    out.push_byte('#')
+    for i in 0..6u32 { out.push_byte(digits.byte(((c >> (20 - i * 4)) & 15).to_u64())) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// A number with one digit after the point at most.
+priv fn one_digit(x: f64) -> str {
+    let n = (x.abs() * 10.0 + 0.5).floor().to_u64()
+    let sign = if x < 0.0 && n > 0 { "-" } else { "" }
+    if n % 10 == 0 { "$sign${n / 10}" } else { "$sign${n / 10}.${n % 10}" }
+}
+
+/// Text inside a tag or an attribute. What XML has no room for at all is left out.
+priv fn xml_text(t: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = t
+    for c in b {
+        if c == '&' { out.push_str("&amp;") } else if c == '<' { out.push_str("&lt;") } else if c == '>' { out.push_str("&gt;") } else if c == '"' { out.push_str("&quot;") }
+        else if c >= 32 { out.push_byte(c) } else { out.push_byte(' ') }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// `text` cut to about `most` points. There is nobody to ask how wide it will be, so it goes by the number of letters.
+pub fn cut_words(text: str, size: f64, bold: bool, most: f64) -> str {
+    let each = size * (if bold { 0.6 } else { 0.56 })
+    let room = std.num.max<u64>((most / each).max(1.0).to_u64(), 1)
+    if letters_in(text) <= room { return text.clone() }
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() && room > 1 { let (_, n) = char_at(text, i); out.push(text[i..i + n]); i += n; room -= 1 }
+    "$out…"
+}
+
+pub fn Graph.svg(g: Graph, r: Routes, k: Inks) -> str {
+    let b = g.bounds(r)
+    let (x, y, w, h) = (b.0 - 40.0, b.1 - 40.0, b.2 - b.0 + 80.0, b.3 - b.1 + 80.0)
+    let out = std.bytes.Bytes.new()
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${one_digit(w)}\" height=\"${one_digit(h)}\" viewBox=\"${one_digit(x)} ${one_digit(y)} ${one_digit(w)} ${one_digit(h)}\" font-family=\"-apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif\">\n")
+    out.push_str("<rect x=\"${one_digit(x)}\" y=\"${one_digit(y)}\" width=\"${one_digit(w)}\" height=\"${one_digit(h)}\" fill=\"${web_ink(k.ground)}\"/>\n")
+    for m in g.marks(r, k) {
+        match m {
+            .Box { x, y, w, h, round, ink } => out.push_str("<rect x=\"${one_digit(x)}\" y=\"${one_digit(y)}\" width=\"${one_digit(w)}\" height=\"${one_digit(h)}\" rx=\"${one_digit(round)}\" fill=\"${web_ink(ink)}\"/>\n")
+            .Line { pts, ink, wide } => {
+                out.push_str("<path d=\"")
+                for i in 0..pts.len() { out.push_str("${if i == 0 { "M" } else { "L" }}${one_digit(pts[i].0)} ${one_digit(pts[i].1)}") }
+                out.push_str("\" fill=\"none\" stroke=\"${web_ink(ink)}\" stroke-width=\"$wide\" stroke-linejoin=\"round\"/>\n")
+            }
+            .Words { x, y, size, bold, side, ink, most, text } => out.push_str("<text x=\"${one_digit(x)}\" y=\"${one_digit(y + size * 0.35)}\" font-size=\"${one_digit(size)}\"${if bold { " font-weight=\"600\"" } else { "" }}${if side == 1 { " text-anchor=\"end\"" } else { "" }} fill=\"${web_ink(ink)}\">${xml_text(cut_words(text, size, bold, most))}</text>\n")
+        }
+    }
+    out.push_str("</svg>\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The same marks as bytes, for the part of the Mac that paints them: each begins with its kind, then its numbers as
+/// 32-bit floats, then its colour, and words end with their length and themselves.
+pub fn Graph.packed(g: Graph, r: Routes, k: Inks) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for m in g.marks(r, k) {
+        match m {
+            .Box { x, y, w, h, round, ink } => { out.push(1); for n in [x, y, w, h, round] { put_float(mut out, n) }; put_u32(mut out, ink) }
+            .Line { pts, ink, wide } => { out.push(2); put_float(mut out, wide); put_u32(mut out, ink); put_u32(mut out, pts.len().to_u32()); for p in pts { put_float(mut out, p.0); put_float(mut out, p.1) } }
+            .Words { x, y, size, bold, side, ink, most, text } => {
+                out.push(3)
+                for n in [x, y, size, most] { put_float(mut out, n) }
+                out.push(if bold { 1 } else { 0 })
+                out.push(side)
+                put_u32(mut out, ink)
+                put_u32(mut out, text.len().to_u32())
+                let b: [u8] = text
+                for c in b { out.push(c) }
+            }
+        }
+    }
+    out
+}
+
+priv fn put_u32(mut out: Vec<u8>, n: u32) { for i in 0..4u32 { out.push(((n >> (i * 8)) & 255).to_u8()) } }
+priv fn put_float(mut out: Vec<u8>, x: f64) { put_u32(mut out, x.to_f32().to_bits()) }
+
+// ---- Mermaid
+
+/// A word Mermaid takes as a type or the name of a column: it begins with a letter, and holds letters, digits, `_` and `-`.
+priv fn tame_word(text: str, first: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = text
+    for c in b {
+        let letter = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+        if out.len() == 0 && !letter { out.push_str(first) }
+        if letter || c >= '0' && c <= '9' || c == '_' || c == '-' { out.push_byte(c) } else if c & 0xC0 != 0x80 { out.push_byte('_') }
+    }
+    if out.len() == 0 { return first.clone() }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn quoted_name(c: Card, several: bool) -> str {
+    let name = if several && c.thing.schema.len() > 0 { "${c.thing.schema}.${c.thing.name}" } else { c.thing.name.clone() }
+    "\"${name.replace("\"", "'").replace("\n", " ").replace("%", " ").replace("\\", " ")}\""
+}
+
+/// The whole diagram as Mermaid's `erDiagram`. Every column is there, also those a card has folded away.
+pub fn Graph.mermaid(g: Graph) -> str {
+    let out = "erDiagram\n"
+    let several = g.schemas > 1
+    for c in g.cards {
+        out.push("    ${quoted_name(c, several)}")
+        if c.lines.is_empty() { out.push("\n"); continue }
+        out.push(" {\n")
+        for l in c.lines {
+            let keys = if l.key && l.points { " PK, FK" } else if l.key { " PK" } else if l.points { " FK" } else { "" }
+            out.push("        ${tame_word(card_type(l.type_name).replace("…", ""), "t_")} ${tame_word(l.name, "c_")}$keys\n")
+        }
+        out.push("    }\n")
+    }
+    for t in g.ties {
+        let cols: Vec<str> = []
+        for k in t.cols { cols.push(g.cards[t.from].lines[k].name.replace("\"", "'").clone()) }
+        out.push("    ${quoted_name(g.cards[t.to], several)} ${if t.maybe { "|o" } else { "||" }}--${if t.one { "o|" } else { "o{" }} ${quoted_name(g.cards[t.from], several)} : \"${std.text.join(cols, ", ")}\"\n")
+    }
+    out
+}
