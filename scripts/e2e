@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Drives the app off screen with real keys, then looks at the database and the saved files to see what truly happened."""
-import csv, json, os, pathlib, sqlite3, subprocess, sys, tempfile
+import csv, json, os, pathlib, sqlite3, struct, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 root = pathlib.Path(__file__).resolve().parent.parent
@@ -52,6 +52,19 @@ def run(sql):
 
 
 NEW_NAME = [*table("customers"), *keys("right", "enter", "cmd+a"), "type O'Brien; -- ?", "key enter"]
+
+
+def shapes_index():
+    """A map program's file keeps an index of its shapes with triggers, which call functions plain SQLite lacks."""
+    d = Desk("shapes")
+    point = lambda x, y: b"GP\0\1" + struct.pack("<iBI2d", 4326, 1, 1, x, y)
+    with sqlite3.connect(d.path) as db:
+        db.executescript("""CREATE TABLE stops (id INTEGER PRIMARY KEY, geom POINT); CREATE VIRTUAL TABLE near USING rtree(id, x0, x1, y0, y1);
+            CREATE TRIGGER t AFTER UPDATE OF geom ON stops WHEN NOT ST_IsEmpty(NEW.geom) BEGIN INSERT OR REPLACE INTO near VALUES (NEW.id, ST_MinX(NEW.geom), ST_MaxX(NEW.geom), ST_MinY(NEW.geom), ST_MaxY(NEW.geom)); END;""")
+        db.execute("INSERT INTO stops VALUES (1, ?)", [point(122.56, 10.72)])
+    d.play(*table("stops"), *keys("right", "enter", "cmd+a"), "type POINT(122.5 10.75)", *keys("cmd+enter", "cmd+s"), "wait 80", "key cmd+enter", "wait 120")
+    assert d.ask("SELECT geom FROM stops") == [(point(122.5, 10.75),)], d.said
+    assert d.ask("SELECT * FROM near") == [(1, 122.5, 122.5, 10.75, 10.75)]
 
 
 def edit_waits():
@@ -238,7 +251,7 @@ def try_one(case):
 
 
 cases = [edit_waits, edit_saves, edit_undone, delete_row, failed_batch, drop_asks, drop_agreed, wide_delete_asks, production_asks, read_only,
-         paging, mistakes, several, imports, exports, structure, comes_back, keeps_no_password, asks_an_agent, switches, long_list, closed_port, broken_file]
+         paging, mistakes, several, imports, exports, structure, comes_back, keeps_no_password, asks_an_agent, switches, long_list, closed_port, broken_file, shapes_index]
 if len(sys.argv) > 1:
     cases = [c for c in cases if c.__name__ in sys.argv[1:]]
 with ThreadPoolExecutor(4) as pool:
