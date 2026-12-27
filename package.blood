@@ -13,10 +13,10 @@ Package {
             frameworks: ["AppKit", "Security", "ImageIO"]
         }
         linux: Link {
-            c_sources: ["linux/shell.c", "linux/bus.c", "linux/secrets.c", "linux/tls.c", "unix/embed.c", "unix/sqlite.c", "unix/duck.c", "unix/agent.c", "unix/tool.c", "unix/press.c", "unix/ssh.c"]
+            c_sources: ["linux/shell.c", "linux/bus.c", "linux/secrets.c", "linux/tls.c", "linux/fonts.c", "unix/embed.c", "unix/sqlite.c", "unix/duck.c", "unix/agent.c", "unix/tool.c", "unix/press.c", "unix/ssh.c"]
             include_dirs: ["linux"]
             c_flags: ["-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror", "-I/usr/include/dbus-1.0"]
-            libs: ["sqlite3", "z", "ssl", "crypto", "dbus-1", "wayland-client"]
+            libs: ["sqlite3", "z", "ssl", "crypto", "dbus-1", "wayland-client", "fontconfig"]
         }
     }
     deps: [

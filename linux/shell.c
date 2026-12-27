@@ -15,6 +15,7 @@
 #include <wayland-client.h>
 
 extern char **environ;
+void snom_fonts(void);
 
 static char *text(const uint8_t *s, size_t n) { return strndup((const char *)s, n); }
 
@@ -37,6 +38,7 @@ static void gone(void *found, struct wl_registry *r, uint32_t name) { (void)foun
 // window could not be moved or resized there. Through X11 the desktop draws one.
 void snom_early(void) {
     signal(SIGPIPE, SIG_IGN);
+    snom_fonts();
     const char *x = getenv("DISPLAY");
     if (!getenv("WAYLAND_DISPLAY") || !x || !*x || getenv("SNOM_WAYLAND")) return;
     struct wl_display *d = wl_display_connect(NULL);
