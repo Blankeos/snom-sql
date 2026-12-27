@@ -282,7 +282,7 @@ def switches():
     """A click, a drag and a key each flip a switch once, and a drag taken back does not."""
     d = Desk("switches")
     vim = lambda: json.loads((d.home / "settings.json").read_text())["vim"]
-    x, y = 838, 499
+    x, y = 838, 476
     for steps, want in [([f"down {x},{y}", f"up {x},{y}"], True),
                         ([f"down {x},{y}", f"move {x - 8},{y}", f"move {x - 30},{y}", f"up {x - 30},{y}"], False),
                         ([f"down {x},{y}", f"move {x + 20},{y}", f"move {x},{y}", f"up {x},{y}"], False),
