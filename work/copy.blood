@@ -192,7 +192,7 @@ pub fn Seat.door(s: Seat) -> Door fails { Fault } {
 
 pub fn Seat.backup(mut s: Seat, ask: CopyAsk, tool: str, room: str, out: std.sync.Channel<Note>, mut t: Teller, mut end: CopyEnd) needs { Tools, Stop } fails { Fault } {
     let folder = folder_of(ask.path)
-    let part = ".snom-${std.enc.hex_str((try { std.sys.Random.bytes(6)? } catch { _ => fail Fault.of("No random numbers") }).view_of())}.part"
+    let part = ".snom-${std.enc.hex_str((try { std.sys.Random.bytes(6)? } catch { _ => fail Fault.of("No random numbers") }).view_of())}.part${if ask.kind is .Bacpac { ".bacpac" } else { "" }}"
     let file = std.path.join(folder, part)
     // Trying first gives a better reason than a program would.
     let fd = try { std.sys.Fs.open(file, .CreateNew)? } catch { e => fail write_fault(e, folder) }

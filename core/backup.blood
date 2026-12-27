@@ -298,14 +298,13 @@ priv fn mssql_run(d: Door, tool: str, action: str, side: str, base: str) -> Run 
         .Try | .On => { r.args.push("/${side}EncryptConnection:True"); r.args.push("/${side}TrustServerCertificate:True") }
         .Check => { r.args.push("/${side}EncryptConnection:True"); if d.hop > 0 { r.args.push("/${side}HostNameInCertificate:${p.host}") } }
     }
-    r.args.push("/@:{room}/more.rsp")
-    r.files.push(("more.rsp", "/${side}Password:${rsp_value(d.password)}\n"))
+    // The file it reads has no way to write a double quote.
+    if d.password.contains("\"") { fail Fault { text: "sqlpackage cannot take a password with a double quote", hint: "Not without showing it to every program on this Mac. Use a login with another password for this." } }
+    r.args.push("@{room}/more.rsp")
+    r.files.push(("more.rsp", "/${side}Password:\"${d.password}\"\n"))
     r.env = [("DOTNET_CLI_TELEMETRY_OPTOUT", "1"), ("DOTNET_NOLOGO", "1"), ("DACFX_TELEMETRY_OPTOUT", "true")]
     r
 }
-
-/// A value in a response file, whose words end at a space unless they are quoted.
-pub fn rsp_value(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
 
 priv fn fire_run(d: Door, tool: str) -> Run {
     let r = Run { tool: tool.clone() }

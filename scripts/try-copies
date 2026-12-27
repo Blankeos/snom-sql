@@ -509,6 +509,29 @@ def firebird():
         tidy()
 
 
+def sqlserver():
+    pw, enc = "p:A 1s'\\w/@", "p%3AA%201s%27%5Cw%2F%40"
+    sqlcmd = lambda s, pw, d, *a, text=None: s.run("/opt/mssql-tools18/bin/sqlcmd", "-C", "-b", "-I", "-S", "127.0.0.1", "-U", "sa", "-P", pw, "-d", d, *a, text=text)
+    with Server("mcr.microsoft.com/mssql/server:2022-latest", 1433, ready=["/opt/mssql-tools18/bin/sqlcmd", "-C", "-S", "127.0.0.1", "-U", "sa", "-P", "Start-123", "-Q", "SELECT 1"], env=["ACCEPT_EULA=Y", "MSSQL_SA_PASSWORD=Start-123", "MSSQL_PID=Developer"], mem="2500m", more=("--platform", "linux/amd64"), wait=110) as s:
+        s.run("/opt/mssql-tools18/bin/sqlcmd", "-C", "-b", "-S", "127.0.0.1", "-U", "sa", "-P", "Start-123", "-Q", "ALTER LOGIN sa WITH PASSWORD = N'" + pw.replace("'", "''") + "'")
+        sqlcmd(s, pw, "master", "-Q", "CREATE DATABASE [-sh o'p]")
+        sqlcmd(s, pw, "-sh o'p", text=data("mssql.sql"))
+        url = f"sqlserver://sa:{enc}@127.0.0.1:{PORT}/-sh%20o%27p"
+        def finger(d):
+            q = "SET NOCOUNT ON; SELECT * FROM (SELECT (SELECT s.name + '.' + o.name AS o, o.type AS ty, c.name AS c, TYPE_NAME(c.user_type_id) AS t, c.max_length AS l, c.precision AS p, c.is_nullable AS n, c.is_identity AS i FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id LEFT JOIN sys.columns c ON c.object_id = o.object_id WHERE o.is_ms_shipped = 0 AND o.name NOT LIKE '%[_][_]%' ORDER BY 1, c.column_id FOR JSON PATH) a) q;"
+            q += "SELECT (SELECT name, type_desc, has_filter, filter_definition FROM sys.indexes WHERE name = 'low' FOR JSON PATH); SELECT (SELECT OBJECT_NAME(parent_object_id) a, OBJECT_NAME(referenced_object_id) b, delete_referential_action c FROM sys.foreign_keys FOR JSON PATH); SELECT (SELECT definition FROM sys.sql_modules ORDER BY 1 FOR JSON PATH); SELECT (SELECT definition FROM sys.check_constraints FOR JSON PATH);"
+            for t in ("SELECT id, name, big, b, x, m, ts, u, f, d, long, twice, s FROM people ORDER BY id", "SELECT * FROM kids ORDER BY id", "SELECT * FROM [odd.ta]]ble] ORDER BY 1", "SELECT * FROM more.deep", "SELECT * FROM v ORDER BY 2"): q += f"SELECT CONVERT(varchar(64), HASHBYTES('SHA2_256', CAST((SELECT * FROM ({t} OFFSET 0 ROWS) q FOR XML RAW, BINARY BASE64) AS nvarchar(max))), 2) + CAST((SELECT COUNT(*) FROM ({t} OFFSET 0 ROWS) q) AS varchar);".replace("more.deep OFFSET", "more.deep ORDER BY 1 OFFSET")
+            return sqlcmd(s, pw, d, "-y", "0", "-Q", q).replace('\\n"}', '"}')
+        f = there_and_back("bacpac", url, "-sh o'p", finger, "bacpac")
+        ok("into one that is full: refused", not snom("--restore", url, f, "new_one", "replace") and "needs an empty" in snom.said, snom.said[-300:])
+        ok("wrong password: refused", not snom("--backup", url.replace(enc, "wrong"), top / "no.bacpac") and not (top / "no.bacpac").exists(), snom.said)
+        ok("a file that is cut short: refused", not cut(url, f, "bacpac"), snom.said[-300:])
+        ok("what a failed restore made is gone", "cut_one" not in sqlcmd(s, pw, "master", "-Q", "SELECT name FROM sys.databases"))
+        ok("a password the tool cannot take: said", not snom("--backup", url.replace(enc, "a%22b"), top / "no.bacpac"), snom.said)
+        ok("a full disk", full_disk(url, "bacpac"), snom.said[-600:])
+        tidy()
+
+
 if __name__ == "__main__":
     names = sys.argv[1:] or ["postgres"]
     try:
