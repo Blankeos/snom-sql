@@ -9,6 +9,9 @@ pub extern service Shell {
     fn system_dark() -> u64 = "snom_system_dark"
     fn folder(mut out: [u8]) -> u64 = "snom_folder"
     fn open_url(url: [u8]) = "snom_open_url"
+    /// Which stretches of the line at the top can be pressed.
+    fn hot(a: f64, b: f64, c: f64, d: f64) = "snom_hot"
+    fn try_click(x: f64, y: f64) = "snom_try_click"
     fn reveal(path: [u8]) = "snom_reveal"
     fn open_text(path: [u8]) = "snom_open_text"
     fn pick_file(mut out: [u8]) -> u64 = "snom_pick_file"

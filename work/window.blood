@@ -160,6 +160,16 @@ priv fn menu_msg(n: u64) -> Msg {
     }
 }
 
+/// Which stretches of the line at the top can be pressed: the button over the sidebar, and the tabs with what is beside them.
+priv fn App.top_spans(a: App, sh: ui.Window) -> ((f32, f32), (f32, f32)) needs { ui.WindowHost } {
+    if !a.working() || a.covered() { return ((0.0, 0.0), (0.0, 0.0)) }
+    let f = a.frame()
+    let (from, wide) = a.tab_room(f.w) { t => sh.measure_text(t, BODY, ui.FACE_MEDIUM, "") }
+    let end = f.x + from
+    for w in wide { end += w + 2.0 }
+    ((f.side - S2 - CONTROL, if f.side > 0.0 { f.side } else { 0.0 }), (f.x + (if a.side { from } else { from - CONTROL - S1 }), end + CONTROL))
+}
+
 /// Whether an answer is on its way, so the loop looks more often.
 priv fn App.awaits(a: App) -> bool {
     if a.sheet is .Form { form } { if form.testing { return true } }
@@ -268,6 +278,8 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
                     "wheel" => { let (x, y) = point_of(s.with); scene.input(mut a, .Wheel { x: a.w * 0.6, y: a.h * 0.7, dy: y, dx: x, precise: true }) }
                     "glide" => { let (n, dy) = point_of(s.with); glide = n.to_u64(); slide = dy; took = [] }
                     "menu" => { a.hear_msg(menu_msg(std.num.parse_u64(s.with) ?? 0)); a.settle() }
+                    // A press of the real window, which goes the way of a real one.
+                    "press" => if !watching { let (x, y) = point_of(s.with); Shell.try_click(x.to_f64(), y.to_f64()) }
                     "drop" => take_file(mut a, s.with)
                     "shot" => shot = "${start.watch}/${s.with}.png"
                     "idle" => {}
@@ -312,6 +324,7 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
         a.settle()
         a.calm = watching || Shell.reduce_motion() != 0
         scene.prefer(if a.calm { .Reduced } else { .Full })
+        if !watching && (touched || first) { let (p, q) = a.top_spans(sh); Shell.hot(p.0.to_f64(), p.1.to_f64(), q.0.to_f64(), q.1.to_f64()) }
         // The clock of a running statement ticks ten times a second.
         if a.awaits() && now > last_clock + SECOND / 10 { last_clock = now; touched = true }
         if !watching && !first && Shell.visible() == 0 { continue }

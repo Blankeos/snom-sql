@@ -81,20 +81,20 @@ priv fn draw_work(mut v: ui.View<Msg>, a: App) {
 }
 
 /// Where the tabs begin and how wide each is, in a line `w` wide.
-pub fn App.tab_room(a: App, mut v: ui.View<Msg>, w: f32) -> (f32, Vec<f32>) {
+pub fn App.tab_room(a: App, w: f32, long: |str| -> f32) -> (f32, Vec<f32>) {
     let s: view Session = a.sessions[a.here]
     let from = if a.side { S2 } else { OWN_BUTTONS + CONTROL + S1 }
     let right = 60.0 + (if s.profile.stage is .None { 0.0 } else { 96.0 }) + (if s.profile.read_only { 80.0 } else { 0.0 })
     let most = std.num.clamp<f32>((w - from - right) / std.num.max<u64>(s.tabs.len(), 1).to_f32() - 2.0, 40.0, 220.0)
     let out: Vec<f32> = []
-    for t in s.tabs { out.push(std.num.min<f32>(most, std.num.max<f32>(v.measure_text(t.title, face(BODY, ui.FACE_MEDIUM)) + 46.0, 76.0))) }
+    for t in s.tabs { out.push(std.num.min<f32>(most, std.num.max<f32>(long(t.title) + 46.0, 76.0))) }
     (from, out)
 }
 
 priv fn draw_tabs(mut v: ui.View<Msg>, a: App, w: f32) {
     let l: view Look = a.look
     let s: view Session = a.sessions[a.here]
-    let (from, wide) = a.tab_room(mut v, w)
+    let (from, wide) = a.tab_room(w) { t => v.measure_text(t, face(BODY, ui.FACE_MEDIUM)) }
     v.row("tabs", ui.Box { h: .Fixed { pt: TOP }, align: .Center, gap: 2.0, pad: ui.Insets { left: if a.side { from } else { OWN_BUTTONS }, top: 0.0, right: S3, bottom: 0.0 }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
         if !a.side { knob(mut v, l, "side", "Show the sidebar", "sidebar.left", CONTROL, false, .Do(.SideBar)) }
         for i in 0..s.tabs.len() {

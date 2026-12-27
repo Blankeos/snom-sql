@@ -24,6 +24,49 @@ static size_t put(NSString *s, uint8_t *out, size_t cap) {
     return d.length;
 }
 
+static NSWindow *window(void);
+
+// Where the line at the top can be pressed, from left to right in points: two stretches, each a start and an end.
+static double hot[4];
+static const double hot_tall = 40;
+
+void snom_hot(double a, double b, double c, double d) {
+    hot[0] = a; hot[1] = b; hot[2] = c; hot[3] = d;
+}
+
+// The Mac keeps clicks at the top of a window for moving it. The ones on a tab or a button go to the app instead.
+static NSEvent *title_click(NSEvent *e) {
+    static NSView *held;
+    NSWindow *w = window();
+    if (e.type == NSEventTypeLeftMouseDown) {
+        held = nil;
+        if (!w || e.window != w || !w.isKeyWindow) return e;
+        NSPoint p = e.locationInWindow;
+        if (NSHeight(w.contentView.frame) - p.y > hot_tall) return e;
+        if (!((p.x >= hot[0] && p.x < hot[1]) || (p.x >= hot[2] && p.x < hot[3]))) return e;
+        held = [w.contentView hitTest:[w.contentView.superview convertPoint:p fromView:nil]] ?: w.contentView;
+        [held mouseDown:e];
+        return nil;
+    }
+    if (!held) return e;
+    NSView *v = held;
+    if (e.type == NSEventTypeLeftMouseUp) { held = nil; [v mouseUp:e]; } else [v mouseDragged:e];
+    return nil;
+}
+
+// An empty toolbar makes the title bar as tall as the tabs, with its buttons in the middle. Full screen has no use for it.
+static void tall_title(NSWindow *w) {
+    NSToolbar *bar = [[NSToolbar alloc] initWithIdentifier:@"top"];
+    bar.allowsUserCustomization = NO;
+    w.toolbar = bar;
+    w.toolbarStyle = NSWindowToolbarStyleUnifiedCompact;
+    w.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
+    NSNotificationCenter *c = NSNotificationCenter.defaultCenter;
+    [c addObserverForName:NSWindowWillEnterFullScreenNotification object:w queue:nil usingBlock:^(NSNotification *n) { (void)n; bar.visible = NO; }];
+    [c addObserverForName:NSWindowWillExitFullScreenNotification object:w queue:nil usingBlock:^(NSNotification *n) { (void)n; bar.visible = YES; }];
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskLeftMouseDragged handler:^NSEvent *(NSEvent *e) { return title_click(e); }];
+}
+
 static NSWindow *window(void) {
     for (NSWindow *w in NSApp.windows)
         if ((w.styleMask & NSWindowStyleMaskTitled) && ![w isKindOfClass:NSPanel.class]) return w;
@@ -37,6 +80,14 @@ uint64_t snom_system_dark(void) {
     return [[NSUserDefaults.standardUserDefaults stringForKey:@"AppleInterfaceStyle"] isEqualToString:@"Dark"];
 }
 
+// Presses the window as a hand would, for scripts that try out what only a real window does.
+void snom_try_click(double x, double y) {
+    NSWindow *w = window();
+    NSPoint p = NSMakePoint(x, NSHeight(w.contentView.frame) - y);
+    NSEventType all[] = { NSEventTypeMouseMoved, NSEventTypeLeftMouseDown, NSEventTypeLeftMouseUp };
+    for (int i = 0; i < 3; i++) [NSApp postEvent:[NSEvent mouseEventWithType:all[i] location:p modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:w.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1] atStart:NO];
+}
+
 uint64_t snom_visible(void) {
     NSWindow *w = window();
     return w && w.isVisible && !w.isMiniaturized && (w.occlusionState & NSWindowOcclusionStateVisible);
@@ -48,6 +99,7 @@ void snom_window_setup(void) {
     w.titlebarAppearsTransparent = YES;
     w.titleVisibility = NSWindowTitleHidden;
     w.styleMask |= NSWindowStyleMaskFullSizeContentView;
+    tall_title(w);
     [w setFrameAutosaveName:@"snom-sql"];
 }
 
