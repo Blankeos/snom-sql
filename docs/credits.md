@@ -4,4 +4,6 @@
 
 The logos and names are trademarks of their owners. They are only used to say which database a connection is for, and none of the owners made or endorses this app. MySQL's owner asks for a licence, and there is no free logo for SQL Server, Oracle and a few others, so those have two letters instead.
 
+**How the controls move** follows [Fluid Functionalism](https://www.fluidfunctionalism.com) by Micka Touillaud ([source](https://github.com/mickadesign/fluid-functionalism), MIT): the thumb of a switch that stretches and can be drawn across, one highlight that glides through a list, springs instead of durations. The code here is our own.
+
 **Made with** [Blood](https://github.com/anomalyco/blood), its `ui` and its icons.

@@ -25,6 +25,7 @@ Each connection has two lanes, so a slow query never blocks browsing.
 
 - Data comes first. Two flat tones, no boxes, and no lines between rows. A line only where something scrolls under something else.
 - Tabs share the line with the window's buttons, so rows start 72 points from the top. What a table can do is in one line below it. The rest is behind `…`, in the palette and on a key.
+- What moves is on a spring that leaves from wherever it is, so nothing has to finish first. A list has one highlight and it travels. `face/moving.blood` has the speeds, and with less motion asked for, things arrive at once.
 - `face/look.blood` is the only place with colours, corners, spacing and text sizes. A theme is a background, a text colour and an accent for each side. Everything else is mixed from those until it is readable, and `face/theme_tests.blood` measures the contrast of every theme.
 - [Themes from a file](themes.md) go the same way.
 
@@ -33,7 +34,7 @@ Each connection has two lanes, so a slow query never blocks browsing.
 - `scripts/demo 1280x800 [Light|Dark|System] [theme]` opens a window of that size on a made-up shop, with its own settings.
 
 - `--probe URL` runs one driver through everything it claims. An engine counts as done when that passes on a real server. What was not tried on one is marked in the connection form and in [databases.md](databases.md).
-- `scripts/play STEPS SHOTS [URL or file]` plays keys and clicks off screen and saves pictures. It uses a settings folder of its own and never touches the Keychain.
+- `scripts/play STEPS SHOTS [URL or file]` plays keys and clicks off screen and saves pictures. It uses a settings folder of its own and never touches the Keychain. Between `film on` and `film off` it saves sixty pictures for every second, one for each step.
 - `scripts/e2e` does that for the things that must not go wrong, then looks at the data.
 
 ## Speed
