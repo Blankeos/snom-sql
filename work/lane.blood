@@ -52,6 +52,8 @@ pub enum News {
     Applied { to: Ticket, changed: u64 }
     Failed { to: Option<Ticket>, what: str, fault: Fault }
     Told { text: str, path: str }
+    /// A file is done. `missing` says what it has no room for.
+    Exported { text: str, path: str, missing: str }
     Progress { text: str }
     /// What an agent has said until now, and what it is doing.
     Said { to: Ticket, text: str, doing: str }
@@ -74,7 +76,7 @@ pub struct Note { lane: u64, news: News }
 /// What one lane keeps while its connection lives.
 pub struct Seat { profile: Option<Profile> = .None, password: str = "", asks: str = "", hop: Vec<Hop> = [], db: Vec<Db> = [] }
 
-pub bundle Tools = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, MacTls, Embedded, SqliteLib, DuckLib, Ssh, Agent, Programs }
+pub bundle Tools = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, MacTls, Embedded, SqliteLib, DuckLib, Ssh, Agent, Programs, Press }
 
 /// Serves jobs until told to close.
 pub fn lane(id: u64, jobs: std.sync.Channel<Job>, out: std.sync.Channel<Note>) needs { Tools } {
@@ -173,7 +175,7 @@ priv fn Db.only_read(mut d: Db) needs { Line } {
     try { let _ = d.run(sql, [], 0)? } catch { Fault { .. } => () }
 }
 
-priv fn Db.work(mut d: Db, id: u64, job: Job, out: std.sync.Channel<Note>) needs { Line, std.sys.Fs } fails { Fault } {
+priv fn Db.work(mut d: Db, id: u64, job: Job, out: std.sync.Channel<Note>) needs { Line, std.sys.Fs, Press } fails { Fault } {
     match job {
         .Things => { let things = d.things()?; send_news(out, id, .Things { things }) }
         .Shape { thing } => { let shape = d.shape(thing)?; send_news(out, id, .Shape { shape }) }
@@ -219,6 +221,12 @@ priv fn Db.work(mut d: Db, id: u64, job: Job, out: std.sync.Channel<Note>) needs
                 all.limit = 1_000_000_000
                 d.page(all, if shape is .Some(s) { s.clone() } else { d.shape(a.thing)? })?
             } else { d.run(sql, [], 0)? }
+            if format is .Excel {
+                let (sheets, missing) = write_excel(got.rows, path, d.engine, table)?
+                let on = if sheets > 1 { ", on $sheets sheets" } else { "" }
+                send_news(out, id, .Exported { text: "${got.rows.count()} rows exported$on", path: path.clone(), missing })
+                return
+            }
             write_rows(got.rows, format, path, d.engine, table)?
             send_news(out, id, .Told { text: "${got.rows.count()} rows exported", path: path.clone() })
         }

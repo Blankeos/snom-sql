@@ -1,0 +1,422 @@
+/// Rows as an Excel file: the words of its parts, and how a zip file is put together. `work/excel.blood` writes it.
+///
+/// Excel keeps fifteen digits of a number, and no zones or days before 1900. What does not survive that goes in as
+/// text, so a value in the file is always the value in the database.
+namespace snom
+
+/// The most rows of a sheet, the names of the columns included.
+pub const EXCEL_ROWS: u64 = 1_048_576
+pub const EXCEL_COLS: u64 = 16_384
+/// The most letters of a cell, counted as Excel does.
+pub const EXCEL_LETTERS: u64 = 32_767
+/// A part of a zip file has to stay under four gigabytes, so a sheet that comes near goes on in the next one.
+pub const EXCEL_PART: u64 = 3_500_000_000
+
+// The looks a cell can have, in the order `excel_styles` lists them.
+priv const X_PLAIN: u8 = 0
+priv const X_HEAD: u8 = 1
+/// Text that Excel would take for a number or a formula as soon as somebody opened the cell.
+priv const X_TEXT: u8 = 2
+priv const X_DAY: u8 = 3
+priv const X_MOMENT: u8 = 4
+priv const X_MOMENT_PART: u8 = 5
+priv const X_CLOCK: u8 = 6
+priv const X_CLOCK_PART: u8 = 7
+priv const X_WHOLE: u8 = 8
+/// One place after the point, and then up to six.
+priv const X_PLACES: u8 = 9
+
+/// What did not fit.
+@derive(Copy, Eq, Show)
+pub struct Unfit {
+    /// Cells longer than Excel allows, and the place of the first: its column, and its row from 1.
+    cut: u64 = 0
+    col: u64 = 0
+    row: u64 = 0
+    /// Cells that held characters no Excel file can.
+    odd: u64 = 0
+}
+
+/// How the cells of one column are written.
+priv struct Lane { mark: str, float: bool, places: u64, shape: bool, name: str }
+
+pub struct Excel { priv lanes: Vec<Lane>, engine: Engine, name: str, unfit: Unfit = Unfit {} }
+
+pub fn Excel.new(r: Rows, e: Engine, name: str) -> Excel {
+    let shapes = shape_columns(r, e)
+    let lanes: Vec<Lane> = []
+    for c in 0..std.num.min<u64>(r.width(), EXCEL_COLS) {
+        let t = std.text.ascii_lower_str(r.cols[c].type_name).clone()
+        // SQLite has no exact decimals: what is not whole is a binary number, whatever its column says.
+        let float = e.traits().speech is .Sqlite | .Hrana || binary_type(t)
+        lanes.push(Lane { mark: column_mark(c), float, places: type_places(t), shape: shapes.contains(c), name: r.cols[c].name.clone() })
+    }
+    Excel { lanes, engine: e, name: name.clone() }
+}
+
+/// Types that hold a binary number of up to 64 bits, which is what Excel keeps too.
+priv fn binary_type(type_name: str) -> bool {
+    let t = type_name.trim().clone()
+    for w in ["nullable(", "lowcardinality("] { if t.starts_with(w) { return binary_type(t[w.len()..t.len()].clone()) } }
+    let word = t.split("(")[0].replace(")", "").trim().clone()
+    match word {
+        "double" | "double precision" | "real" | "float4" | "float8" | "float32" | "float64" | "binary_float" | "binary_double" => true
+        // Oracle's `FLOAT(126)` is a decimal under another name.
+        "float" => (whole(words_between(t, "(", ")")) ?? 0) <= 53
+        _ => false
+    }
+}
+
+/// The places after the point that `numeric(10,2)` promises.
+priv fn type_places(type_name: str) -> u64 {
+    let known = type_name.starts_with("dec") || type_name.starts_with("num") || type_name.starts_with("fixed") || type_name.starts_with("nullable(dec")
+    let n = if known { whole(words_between(type_name, ",", ")")) ?? 0 } else { 0 }
+    if n > 6 { 0 } else { n }
+}
+
+priv fn words_between(text: str, from: str, to: str) -> str { if cut_at(text, from) is .Some((_, rest)) { rest.split(to)[0].trim().clone() } else { "" } }
+
+/// `A`, `Z`, `AA`: what Excel calls a column.
+pub fn column_mark(col: u64) -> str {
+    let out = ""
+    let n = col + 1
+    while n > 0 { let k = (n - 1) % 26; out = "${std.text.from_utf8_lossy([('A' + k.to_u8())])}$out"; n = (n - 1 - k) / 26 }
+    out
+}
+
+/// A name a sheet may have: 31 letters, some marks forbidden, and a number when there are several.
+pub fn sheet_name(name: str, at: u64) -> str {
+    let plain = std.bytes.Bytes.new()
+    let raw: [u8] = name
+    for c in raw {
+        let ch = if c < 32 || c == '[' || c == ']' || c == ':' || c == '*' || c == '?' || c == '/' || c == '\\' { ' ' } else { c }
+        if ch != ' ' || !plain.is_empty() && plain.byte(plain.len() - 1) != ' ' { plain.push_byte(ch) }
+    }
+    let base = plain.into_str_lossy().trim().clone()
+    while base.starts_with("'") { base = base[1..base.len()].clone() }
+    let tail = if at == 0 { "" } else { " (${at + 1})" }
+    let b: [u8] = base
+    let end: u64 = 0
+    let units: u64 = 0
+    while end < b.len() {
+        let size: u64 = if b[end] < 0x80 { 1 } else if b[end] < 0xE0 { 2 } else if b[end] < 0xF0 { 3 } else { 4 }
+        units += if size == 4 { 2 } else { 1 }
+        if units + tail.len() > 31 { break }
+        end += size
+    }
+    let out = base[0..end].clone()
+    while out.ends_with("'") || out.ends_with(" ") { out = out[0..out.len() - 1].clone() }
+    // Excel keeps this one for itself.
+    if std.text.ascii_lower_str(out) == "history" { out = "History rows" }
+    if out.len() == 0 { out = "Rows" }
+    "$out$tail"
+}
+
+/// How many letters a piece of text is to Excel.
+priv fn letters_of(b: [u8]) -> u64 { let n: u64 = 0; for c in b { if c & 0xC0 != 0x80 { n += if c >= 0xF0 { 2 } else { 1 } } }; n }
+
+/// Text inside a cell. Returns whether it was cut, and whether something could not be kept.
+pub fn push_cell_text(mut out: std.bytes.Bytes, text: str) -> (bool, bool) {
+    let b: [u8] = text
+    let from: u64 = 0
+    let i: u64 = 0
+    let units: u64 = 0
+    let odd = false
+    while i < b.len() {
+        let c = b[i]
+        let size: u64 = if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+        units += if size == 4 { 2 } else { 1 }
+        if units > EXCEL_LETTERS { out.push_bytes(b[from..i]); return (true, odd) }
+        let word = ""
+        let skip = false
+        if c == '&' { word = "&amp;" } else if c == '<' { word = "&lt;" } else if c == '>' { word = "&gt;" }
+        // XML would turn it into a new line.
+        else if c == '\r' { word = "&#13;" }
+        else if c < 32 && c != '\t' && c != '\n' { skip = true }
+        // The two marks that are no characters: U+FFFE and U+FFFF.
+        else if c == 0xEF && i + 2 < b.len() && b[i + 1] == 0xBF && b[i + 2] >= 0xBE { skip = true }
+        // `_x0041_` means `A` to Excel. When it is only text, its first mark is written that way itself.
+        else if c == '_' && coded(b, i) { word = "_x005F_" }
+        if word.len() > 0 || skip { out.push_bytes(b[from..i]); out.push_str(word); from = i + size }
+        if skip { odd = true }
+        i += size
+    }
+    out.push_bytes(b[from..b.len()])
+    (false, odd)
+}
+
+priv fn coded(b: [u8], at: u64) -> bool {
+    if at + 7 > b.len() || b[at + 1] != 'x' || b[at + 6] != '_' { return false }
+    for i in at + 2..at + 6 { let c = b[i]; if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') { return false } }
+    true
+}
+
+/// Whether Excel keeps every digit of a number, and how many places it has after the point.
+pub fn excel_number(text: str, float: bool) -> Option<u64> {
+    if !json_number(text) { return .None }
+    let b: [u8] = text
+    let digits: u64 = 0
+    let zeros: u64 = 0
+    let places: u64 = 0
+    let point = false
+    let i: u64 = 0
+    while i < b.len() && b[i] != 'e' && b[i] != 'E' {
+        let c = b[i]
+        if c == '.' { point = true } else if c != '-' {
+            if point { places += 1 }
+            if digits > 0 || c != '0' { digits += 1 }
+            zeros = if c == '0' && point { zeros + 1 } else { 0 }
+        }
+        i += 1
+    }
+    let after = "0"
+    if i < b.len() { after = text[i + 1..text.len()].clone().replace("+", "").clone() }
+    let power: i64 = try { std.num.parse_i64(after)? } catch { _ => return .None }
+    // Nothing but zeros after the point is no digit to lose.
+    let kept = if zeros < digits { digits - zeros } else { digits }
+    let most: u64 = if float && (point || i < b.len()) { 17 } else { 15 }
+    if kept > most || power > 290 || power < -290 || digits > 300 || places > 300 { return .None }
+    .Some(if i < b.len() { 99 } else { places })
+}
+
+/// A day, a moment or a time of day as Excel counts: days since 1900, and its look. Nothing for what Excel cannot
+/// say, like a zone, a day before 1900 or a part of a second finer than a millionth.
+pub fn excel_time(text: str) -> Option<(str, u8)> {
+    let b: [u8] = text
+    let at: u64 = 0
+    let day: i64 = 0
+    let dated = false
+    if b.len() >= 10 && b[4] == '-' && b[7] == '-' {
+        let y = digits_at(b, 0, 4)?
+        let m = digits_at(b, 5, 2)?
+        let d = digits_at(b, 8, 2)?
+        if y < 1900 || m < 1 || m > 12 || d < 1 || d > month_days(y, m) { return .None }
+        // Excel believes that 1900 had a 29 February, so the days before it are one off.
+        day = days_from(y.to_i64(), m.to_i64(), d.to_i64()) + 25569
+        if day < 61 { day -= 1 }
+        dated = true
+        if b.len() == 10 { return .Some(("$day", X_DAY)) }
+        if b[10] != ' ' && b[10] != 'T' { return .None }
+        at = 11
+    }
+    if b.len() < at + 5 || b[at + 2] != ':' { return .None }
+    let h = digits_at(b, at, 2)?
+    let min = digits_at(b, at + 3, 2)?
+    let s: u64 = 0
+    let part: u64 = 0
+    let fine = false
+    let i = at + 5
+    if i < b.len() {
+        if b[i] != ':' { return .None }
+        s = digits_at(b, i + 1, 2)?
+        i += 3
+        if i < b.len() {
+            if b[i] != '.' || i + 1 == b.len() { return .None }
+            let worth: u64 = 100_000
+            for k in i + 1..b.len() {
+                if b[k] < '0' || b[k] > '9' { return .None }
+                let n = (b[k] - '0').to_u64()
+                if n > 0 && worth == 0 { return .None }
+                part += n * worth
+                worth /= 10
+            }
+            fine = part > 0
+        }
+    }
+    if h > 23 || min > 59 || s > 59 { return .None }
+    let micros = ((h * 60 + min) * 60 + s) * 1_000_000 + part
+    // From 2079 on, a number of days no longer has room for millionths, and thousandths are the finest Excel reads.
+    if part % 1000 > 0 && day >= 65536 { return .None }
+    let out = ""
+    std.text.push_f64_shortest_compact(mut out, day.to_f64() + micros.to_f64() / 86_400_000_000.0)
+    .Some((out, if dated { if fine { X_MOMENT_PART } else { X_MOMENT } } else { if fine { X_CLOCK_PART } else { X_CLOCK } }))
+}
+
+priv fn digits_at(b: [u8], at: u64, n: u64) -> Option<u64> {
+    if at + n > b.len() { return .None }
+    let v: u64 = 0
+    for i in at..at + n { if b[i] < '0' || b[i] > '9' { return .None }; v = v * 10 + (b[i] - '0').to_u64() }
+    .Some(v)
+}
+
+priv fn month_days(y: u64, m: u64) -> u64 { if m == 2 { if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) { 29 } else { 28 } } else if m == 4 || m == 6 || m == 9 || m == 11 { 30 } else { 31 } }
+
+/// The start of a sheet, with the names of its columns.
+pub fn Excel.head(mut x: Excel, r: Rows) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetViews><sheetView workbookViewId=\"0\"><pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/><selection pane=\"bottomLeft\" activeCell=\"A2\" sqref=\"A2\"/></sheetView></sheetViews><cols>")
+    for c in 0..x.lanes.len() {
+        // Room for the button that filters.
+        let most = letters_of(x.lanes[c].name) + 3
+        for i in 0..std.num.min<u64>(r.count(), 200) { most = std.num.max<u64>(most, letters_of(r.bytes(i, c)) + 1) }
+        out.push_str("<col min=\"${c + 1}\" max=\"${c + 1}\" width=\"${std.num.clamp<u64>(most, 9, 60)}\" customWidth=\"1\"/>")
+    }
+    out.push_str("</cols><sheetData><row r=\"1\">")
+    for l in x.lanes {
+        out.push_str("<c r=\"${l.mark}1\" s=\"$X_HEAD\" t=\"inlineStr\"><is><t xml:space=\"preserve\">")
+        let _ = push_cell_text(mut out, l.name)
+        out.push_str("</t></is></c>")
+    }
+    out.push_str("</row>")
+    out
+}
+
+/// Adds rows until they are `enough` bytes, and says which row comes next. `line` is where the first one goes on its sheet.
+pub fn Excel.rows(mut x: Excel, r: Rows, from: u64, end: u64, line: u64, enough: u64, mut out: std.bytes.Bytes) -> u64 {
+    let i = from
+    while i < end && out.len() < enough {
+        let at = "${line + i - from}"
+        out.push_str("<row r=\"")
+        out.push_str(at)
+        out.push_str("\">")
+        for c in 0..x.lanes.len() { x.cell(r, i, c, at, mut out) }
+        out.push_str("</row>")
+        i += 1
+    }
+    i
+}
+
+priv fn Excel.cell(mut x: Excel, r: Rows, row: u64, col: u64, at: str, mut out: std.bytes.Bytes) {
+    let kind = r.kind(row, col)
+    if kind == NULL { return }
+    out.push_str("<c r=\"")
+    out.push_str(x.lanes[col].mark)
+    out.push_str(at)
+    let t = r.cell(row, col)
+    if kind == BOOL || kind == NUMBER && r.cols[col].kind == BOOL {
+        let on = t == "true" || t == "1"
+        if on || t == "false" || t == "0" { out.push_str(if on { "\" t=\"b\"><v>1</v></c>" } else { "\" t=\"b\"><v>0</v></c>" }); return }
+    }
+    if kind == NUMBER && excel_number(t, x.lanes[col].float) is .Some(places) {
+        let promised = x.lanes[col].places
+        let look = if promised > 0 && places <= promised { X_PLACES + promised.to_u8() - 1 } else if places == 0 && t.len() > 11 { X_WHOLE } else { X_PLAIN }
+        if look != X_PLAIN { out.push_str("\" s=\"$look") }
+        out.push_str("\"><v>")
+        out.push_str(t)
+        out.push_str("</v></c>")
+        return
+    }
+    if kind == TIME && excel_time(t) is .Some((days, look)) { out.push_str("\" s=\"$look\"><v>$days</v></c>"); return }
+    // A shape kept in bytes is said in words.
+    if x.lanes[col].shape && t.len() > 0 && t.byte(0) >= '0' && t.byte(0) <= '9' { if geo_cell(x.engine, r.cols[col].type_name, kind, r.bytes(row, col)) is .Some(g) { t = g.ewkt() } }
+    let first: u8 = if t.len() > 0 { t.byte(0) } else { 0 }
+    if first == '=' || first == '+' || first == '-' || first == '@' || first >= '0' && first <= '9' { out.push_str("\" s=\"$X_TEXT") }
+    out.push_str("\" t=\"inlineStr\"><is><t xml:space=\"preserve\">")
+    let (cut, odd) = push_cell_text(mut out, t)
+    out.push_str("</t></is></c>")
+    if cut { if x.unfit.cut == 0 { x.unfit.col = col; x.unfit.row = row + 1 }; x.unfit.cut += 1 }
+    if odd { x.unfit.odd += 1 }
+}
+
+/// The end of a sheet whose last row is `line`.
+pub fn Excel.foot(x: Excel, line: u64) -> str {
+    let last = "${x.lanes[x.lanes.len() - 1].mark}$line"
+    "</sheetData><autoFilter ref=\"A1:$last\"/><ignoredErrors><ignoredError sqref=\"A1:$last\" numberStoredAsText=\"1\"/></ignoredErrors></worksheet>"
+}
+
+/// The parts that are not sheets: their names and what is in them. `lines` has the last row of each sheet.
+pub fn Excel.rest(x: Excel, lines: Vec<u64>) -> Vec<(str, str)> {
+    let top = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+    let office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    let kind = "application/vnd.openxmlformats-officedocument.spreadsheetml"
+    let sheets = ""
+    let names = ""
+    let links = ""
+    let types = ""
+    for i in 0..lines.len() {
+        let name = xml_words(sheet_name(x.name, i))
+        let n = i + 1
+        sheets.push("<sheet name=\"$name\" sheetId=\"$n\" r:id=\"rId$n\"/>")
+        names.push("<definedName name=\"_xlnm._FilterDatabase\" localSheetId=\"$i\" hidden=\"1\">'${name.replace("'", "''")}'!$$A$$1:$$${x.lanes[x.lanes.len() - 1].mark}$$${lines[i]}</definedName>")
+        links.push("<Relationship Id=\"rId$n\" Type=\"$office/worksheet\" Target=\"worksheets/sheet$n.xml\"/>")
+        types.push("<Override PartName=\"/xl/worksheets/sheet$n.xml\" ContentType=\"$kind.worksheet+xml\"/>")
+    }
+    let styles = lines.len() + 1
+    [
+        ("xl/workbook.xml", "$top<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"$office\"><sheets>$sheets</sheets><definedNames>$names</definedNames></workbook>"),
+        ("xl/_rels/workbook.xml.rels", "$top<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">$links<Relationship Id=\"rId$styles\" Type=\"$office/styles\" Target=\"styles.xml\"/></Relationships>"),
+        ("xl/styles.xml", "$top${excel_styles()}"),
+        ("_rels/.rels", "$top<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"$office/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"),
+        ("[Content_Types].xml", "$top<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"$kind.sheet.main+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"$kind.styles+xml\"/>$types</Types>"),
+    ]
+}
+
+priv fn xml_words(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
+
+priv fn excel_styles() -> str {
+    let looks = ["yyyy\\-mm\\-dd", "yyyy\\-mm\\-dd\\ hh:mm:ss", "yyyy\\-mm\\-dd\\ hh:mm:ss.000", "hh:mm:ss", "hh:mm:ss.000", "0", "0.0", "0.00", "0.000", "0.0000", "0.00000", "0.000000"]
+    let formats = ""
+    let cells = ""
+    for i in 0..looks.len() {
+        // `0` and `0.00` have numbers of their own, which even simple readers know.
+        let id = if looks[i] == "0" { 1 } else if looks[i] == "0.00" { 2 } else { 164 + i }
+        if id > 163 { formats.push("<numFmt numFmtId=\"$id\" formatCode=\"${looks[i]}\"/>") }
+        cells.push("<xf numFmtId=\"$id\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>")
+    }
+    let font = "<sz val=\"11\"/><name val=\"Calibri\"/><family val=\"2\"/>"
+    "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><numFmts count=\"${looks.len() - 2}\">$formats</numFmts><fonts count=\"2\"><font>$font</font><font><b/>$font</font></fonts><fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills><borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"${looks.len() + 3}\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/><xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\"/><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" quotePrefix=\"1\"/>$cells</cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>"
+}
+
+/// What an export has to say about what did not fit, one thing on each line. Empty when everything did.
+pub fn Excel.missing(x: Excel, r: Rows) -> str {
+    let out: Vec<str> = []
+    if r.width() > EXCEL_COLS { out.push("An Excel sheet has room for 16,384 columns. The last ${r.width() - EXCEL_COLS} were left out.") }
+    let u = x.unfit
+    if u.cut > 0 { out.push("${if u.cut == 1 { "1 cell was" } else { "${u.cut} cells were" }} cut to 32,767 characters, the most Excel allows. ${if u.cut == 1 { "It" } else { "The first" }} is in ${x.lanes[u.col].name}, row ${u.row}.") }
+    if u.odd > 0 { out.push("${if u.odd == 1 { "1 cell" } else { "${u.odd} cells" }} lost control characters that Excel cannot hold.") }
+    if !out.is_empty() { out.push("CSV and JSON keep everything.") }
+    std.text.join(out, "\n")
+}
+
+// ---- Zip
+
+/// One finished part of a zip file.
+@derive(Eq, Show)
+pub struct ZipPart { name: str, crc: u32, small: u64, full: u64, at: u64 }
+
+priv fn zip_facts(mut out: std.bytes.Bytes, p: ZipPart) {
+    out.push_u16_le(20)
+    // Names are UTF-8.
+    out.push_u16_le(0x800)
+    out.push_u16_le(8)
+    // The first of January 1980, the earliest it can say.
+    out.push_u16_le(0)
+    out.push_u16_le(0x21)
+    out.push_u32_le(p.crc)
+    out.push_u32_le(p.small.to_u32())
+    out.push_u32_le(p.full.to_u32())
+    out.push_u16_le(p.name.len().to_u16())
+    out.push_u16_le(0)
+}
+
+/// What stands before a part. It is written twice: empty first, then again once its sizes are known.
+pub fn ZipPart.head(p: ZipPart) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(0x04034b50)
+    zip_facts(mut out, p)
+    out.push_str(p.name)
+    out
+}
+
+/// The list at the end of a zip file, which starts at `at`.
+pub fn zip_list(parts: Vec<ZipPart>, at: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for p in parts {
+        out.push_u32_le(0x02014b50)
+        out.push_u16_le(20)
+        zip_facts(mut out, p)
+        for _ in 0..3u64 { out.push_u16_le(0) }
+        out.push_u32_le(0)
+        out.push_u32_le(p.at.to_u32())
+        out.push_str(p.name)
+    }
+    let size = out.len()
+    out.push_u32_le(0x06054b50)
+    out.push_u32_le(0)
+    out.push_u16_le(parts.len().to_u16())
+    out.push_u16_le(parts.len().to_u16())
+    out.push_u32_le(size.to_u32())
+    out.push_u32_le(at.to_u32())
+    out.push_u16_le(0)
+    out
+}

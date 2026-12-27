@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Drives the app off screen with real keys, then looks at the database and the saved files to see what truly happened."""
-import csv, json, os, pathlib, sqlite3, struct, subprocess, sys, tempfile
+import csv, datetime, json, os, pathlib, re, sqlite3, struct, subprocess, sys, tempfile, zipfile
+import xml.etree.ElementTree as xml
 from concurrent.futures import ThreadPoolExecutor
 
 root = pathlib.Path(__file__).resolve().parent.parent
@@ -245,6 +246,57 @@ def exports():
     assert len(rows) == 5001 and rows[0][0] == "id", len(rows)  # every row, not one page
 
 
+EXCEL = ["key shift+cmd+e", "wait 80", "click 590,327", "wait 60", "key cmd+enter"]
+
+
+def sheets_of(path):
+    """What is in an Excel file, read without any help: a list of rows for each sheet, each cell with its type and text."""
+    pack, main = zipfile.ZipFile(path), "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    assert pack.testzip() is None
+    out = []
+    for i, sheet in enumerate(xml.fromstring(pack.read("xl/workbook.xml")).iter(main + "sheet")):
+        rows = []
+        for row in xml.fromstring(pack.read(f"xl/worksheets/sheet{i + 1}.xml")).iter(main + "row"):
+            rows.append({re.match("[A-Z]+", c.get("r"))[0]: (c.get("t", "n"), "".join(c.itertext())) for c in row})
+        out.append((sheet.get("name"), rows))
+    return out
+
+
+def exports_excel():
+    d = Desk("excel")
+    d.play(*table("orders"), *EXCEL, "idle", "wait 200", "say")
+    [(name, rows)] = sheets_of(d.home / "orders.xlsx")
+    assert name == "orders" and [c[1] for c in rows[0].values()] == ["id", "customer_id", "status", "total", "placed", "note"]
+    real = d.ask("select id, customer_id, status, total, placed, note from orders order by id")
+    assert len(rows) == len(real) + 1
+    for got, want in zip(rows[1:], real):
+        assert [got[k] for k in "ABC"] == [("n", str(want[0])), ("n", str(want[1])), ("inlineStr", want[2])], (got, want)
+        assert got["D"][0] == "n" and float(got["D"][1]) == want[3], (got, want)
+        moment = datetime.datetime(1899, 12, 30) + datetime.timedelta(seconds=round(float(got["E"][1]) * 86400))
+        assert got["E"][0] == "n" and str(moment) == want[4], (got, want)
+        assert got.get("F") == (("inlineStr", want[5]) if want[5] else None), (got, want)
+
+
+def excel_from_a_query():
+    """A query gives all of its rows, formulas stay words, and what was cut is said."""
+    d = Desk("excelquery")
+    d.play(*run("select '=1+1' as f, 9223372036854775807 as big, null as none, printf('%.*c', 40000, 'x') as long union all select id, 1, 2, 3 from orders"), *EXCEL, "idle", "wait 200", "say", "shot cut")
+    [(name, rows)] = sheets_of(d.home / "Query 2.xlsx")
+    assert len(rows) == 5002 and rows[1]["A"] == ("inlineStr", "=1+1") and rows[1]["B"] == ("inlineStr", "9223372036854775807"), rows[1]
+    assert "C" not in rows[1] and len(rows[1]["D"][1]) == 32767 and "sheet" in d.said[0], d.said
+
+
+def export_stops():
+    """Stopped halfway, or with no way to write, an export leaves nothing behind."""
+    d = Desk("stops")
+    many = "with recursive n(i) as (select 1 union all select i + 1 from n where i < 20000000) select i from n"
+    d.play(*run(many), *EXCEL[:-1], "rush", EXCEL[-1], "wait 700", "key cmd+.", "wait 600", "say")
+    assert "Export stopped" in d.said[0] and not [p for p in d.home.iterdir() if ".xlsx" in p.name], (d.said, list(d.home.iterdir()))
+    (d.home / "orders.xlsx").mkdir()
+    d.play(*table("orders"), *EXCEL, "idle", "wait 100", "say")
+    assert "Not exported" in d.said[0] and not list(d.home.glob(".*part")), (d.said, list(d.home.iterdir()))
+
+
 def structure():
     d = Desk("structure")
     d.play(*run("alter table products add column maker text default 'us'"), "key cmd+enter", "idle", "wait 60", *table("products"), "say")
@@ -376,7 +428,7 @@ def try_one(case):
 
 
 cases = [edit_waits, edit_saves, edit_undone, delete_row, failed_batch, drop_asks, drop_agreed, wide_delete_asks, production_asks, read_only,
-         paging, mistakes, several, imports, backs_up, restores, plain_sql_is_no_backup, exports, structure, comes_back, keeps_no_password, asks_an_agent, switches, long_list, list_opens, list_taken, list_stays_away, closed_port, broken_file, shapes_index, newer_told, newer_quiet, newer_off]
+         paging, mistakes, several, imports, backs_up, restores, plain_sql_is_no_backup, exports, exports_excel, excel_from_a_query, export_stops, structure, comes_back, keeps_no_password, asks_an_agent, switches, long_list, list_opens, list_taken, list_stays_away, closed_port, broken_file, shapes_index, newer_told, newer_quiet, newer_off]
 if len(sys.argv) > 1:
     cases = [c for c in cases if c.__name__ in sys.argv[1:]]
 with ThreadPoolExecutor(4) as pool:

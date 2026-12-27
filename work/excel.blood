@@ -1,0 +1,107 @@
+/// Writes an Excel file as it goes, beside the place it is meant for, and moves it there when it is whole.
+namespace snom
+
+pub shareable extern service Press {
+    fn open(level: u64) -> u64 = "snom_press_open"
+    fn part(h: u64, raw: [u8], last: u64, mut out: [u8]) -> u64 = "snom_press_part"
+    fn close(h: u64) = "snom_press_close"
+}
+
+/// How much is made smaller at a time.
+priv const PIECE: u64 = 1 << 20
+/// Offsets in a zip file have 32 bits, and the list at its end needs some of them.
+priv const ZIP_MOST: u64 = 4_200_000_000
+
+/// A zip file being written.
+priv struct Zip { at: u64 = 0, parts: Vec<ZipPart> = [], room: Vec<u8> }
+
+priv fn Zip.begin(mut z: Zip, fd: std.os.Fd, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = ZipPart { name: name.clone(), crc: 0, small: 0, full: 0, at: z.at }
+    let head = p.head()
+    std.sys.Fs.write_all(fd, head.view_of())?
+    z.at += head.len()
+    z.parts.push(p)
+}
+
+/// Adds to the part that was begun. `h` makes it smaller.
+priv fn Zip.add(mut z: Zip, fd: std.os.Fd, h: u64, raw: [u8], last: bool) needs { std.sys.Fs, Press } fails { std.sys.IoError, Fault } {
+    let k = z.parts.len() - 1
+    let at: u64 = 0
+    while true {
+        let end = std.num.min<u64>(at + PIECE, raw.len())
+        let n = { let into: [u8] = z.room.slice_mut(0, PIECE + 1024 * 1024); Press.part(h, raw[at..end], if last && end == raw.len() { 1 } else { 0 }, mut into) }
+        if n > z.room.len() { fail Fault.of("The rows could not be packed") }
+        std.sys.Fs.write_all(fd, z.room.view_of()[0..n])?
+        z.at += n
+        z.parts[k].small += n
+        at = end
+        if at == raw.len() { break }
+    }
+    z.parts[k].crc = std.hash.crc32_from(z.parts[k].crc, raw)
+    z.parts[k].full += raw.len()
+    if z.at > ZIP_MOST { fail Fault.of("That is too much for one Excel file. CSV has no limit.") }
+}
+
+/// Goes back to say how large the part became.
+priv fn Zip.finish(mut z: Zip, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = z.parts[z.parts.len() - 1].clone()
+    let head = p.head()
+    let done: u64 = 0
+    while done < head.len() { done += std.sys.Fs.write_at(fd, p.at + done, head.view_of()[done..head.len()])? }
+}
+
+/// Writes rows as an Excel file. Says on how many sheets, and what did not fit.
+pub fn write_excel(r: Rows, path: str, e: Engine, table: str) -> (u64, str) needs { std.sys.Fs, std.sys.Clock, Press, Stop } fails { Fault } {
+    let name = std.path.file_name(path) ?? path.clone()
+    let beside = "${path[0..path.len() - name.len()]}.${std.sys.Clock.now()}.xlsx.part"
+    try {
+        let got = write_beside(r, beside, e, table)?
+        std.sys.Fs.rename(beside, path)?
+        got
+    } catch {
+        std.sys.IoError { .. } => { drop_file(beside); fail Fault { text: "The file could not be written", hint: path.clone() } }
+        Fault { text, hint, gone } => { drop_file(beside); fail Fault { text, hint, gone } }
+    }
+}
+
+priv fn drop_file(path: str) needs { std.sys.Fs } { try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () } }
+
+priv fn write_beside(r: Rows, path: str, e: Engine, table: str) -> (u64, str) needs { std.sys.Fs, Press, Stop } fails { std.sys.IoError, Fault } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let x = Excel.new(r, e, table)
+    let z = Zip { room: Vec.filled(PIECE + 1024 * 1024, 0u8) }
+    let lines: Vec<u64> = []
+    let at: u64 = 0
+    let n = r.count()
+    while lines.is_empty() || at < n {
+        z.begin(fd, "xl/worksheets/sheet${lines.len() + 1}.xml")?
+        let h = Press.open(4)
+        if h == 0 { fail Fault.of("There is not enough memory to pack the rows") }
+        defer Press.close(h)
+        z.add(fd, h, x.head(r).view_of(), false)?
+        let line: u64 = 1
+        while at < n && line < EXCEL_ROWS && z.parts[z.parts.len() - 1].full < EXCEL_PART {
+            if Stop.asked() { fail Fault { text: "Stopped" } }
+            let out = std.bytes.Bytes.with_capacity(PIECE + 65536)
+            let next = x.rows(r, at, std.num.min<u64>(n, at + EXCEL_ROWS - line), line + 1, PIECE, mut out)
+            line += next - at
+            at = next
+            z.add(fd, h, out.view_of(), false)?
+        }
+        z.add(fd, h, x.foot(line), true)?
+        z.finish(fd)?
+        lines.push(line)
+    }
+    for (name, words) in x.rest(lines) {
+        z.begin(fd, name)?
+        let h = Press.open(6)
+        if h == 0 { fail Fault.of("There is not enough memory to pack the rows") }
+        defer Press.close(h)
+        z.add(fd, h, words, true)?
+        z.finish(fd)?
+    }
+    std.sys.Fs.write_all(fd, zip_list(z.parts, z.at).view_of())?
+    std.sys.Fs.sync(fd, .Ordered)?
+    (lines.len(), x.missing(r))
+}

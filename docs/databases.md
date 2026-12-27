@@ -100,6 +100,21 @@ Fields of a PostgreSQL row have numbers instead of names. Times with a zone are 
 
 Through SSH it was tried with Redis, and with TLS with PostgreSQL.
 
+## Excel
+
+A value in the file is always the value in the database, or its text.
+
+| | |
+| --- | --- |
+| Numbers | Numbers, up to the 15 digits Excel keeps. Longer ones are text |
+| Dates and times | Real ones, down to a millionth of a second. Text with a zone, before 1900, or past 24 hours |
+| NULL | An empty cell |
+| JSON, arrays, bytes | Text. Shapes are WKT |
+| Text that starts with `=` | Stays text, never a formula |
+| More than 1,048,575 rows | Go on in another sheet |
+
+What Excel has no room for is said when the export is done: letters after the 32,767th of a cell, columns after the 16,384th, and control characters. Checked with openpyxl, calamine, Quick Look and the published schema of the format, not yet in Microsoft Excel itself.
+
 ## URLs
 
 `postgres://`, `mysql://`, `mongodb://` and the like work as other tools write them. `?sslmode=` and its relatives set the encryption. A path opens a file.

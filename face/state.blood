@@ -112,6 +112,8 @@ pub struct Session {
     link: Link2 = .Opening
     /// The second lane has been told whom to call.
     second: bool = false
+    /// Rows are on their way to a file.
+    exporting: bool = false
     greeting: str = ""
     databases: Vec<str> = []
     fault: Option<Fault> = .None

@@ -956,7 +956,8 @@ pub fn App.save_to(mut a: App, path: str) {
     a.sheet = .None
     let j: Job = .Export { ask, sql, shape, format: f, path: path.clone(), table }
     a.job(a.sessions[a.here].lanes, move j)
-    a.tell("Exporting…", false)
+    a.sessions[a.here].exporting = true
+    a.tell("Exporting… ⌘. stops it", false)
     a.toast_until = a.now + 600_000_000_000
 }
 
