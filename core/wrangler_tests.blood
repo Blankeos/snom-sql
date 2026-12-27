@@ -1,0 +1,28 @@
+namespace snom
+
+test "a local database's file is found by its id" {
+    // Made by Wrangler 4.177 for these ids.
+    assert local_file("11111111-2222-3333-4444-555555555555") == "f023adf8de81e80d62670e09f086149af129cccda34c51f26517069258c53e8c.sqlite"
+    assert local_file("prev-logs") == "5388a992e602b28ff51352d53e5c165dba06b5e37b4f52b763f73f78bd4966c5.sqlite"
+}
+
+test "wrangler.jsonc, with its comments and commas" {
+    let all = wrangler_bases("{\n  // the shop, \"d1_databases\": []\n  \"name\": \"a//b\", /* x */\n  \"d1_databases\": [\n    { \"binding\": \"DB\", \"database_name\": \"shop\", \"database_id\": \"one\", },\n    { \"binding\": \"LOGS\", \"database_name\": \"logs\", \"database_id\": \"two\", \"preview_database_id\": \"three\" },\n    { \"binding\": \"BARE\" },\n  ],\n  \"env\": { \"staging\": { \"d1_databases\": [{ \"binding\": \"DB\", \"database_name\": \"shop-staging\", \"database_id\": \"four\" }, { \"binding\": \"X\", \"database_id\": \"one\" }] } },\n}", false)
+    assert all == [Bound { name: "shop", id: "one" }, Bound { name: "logs", id: "three" }, Bound { name: "BARE", id: "BARE" }, Bound { name: "shop-staging", id: "four", env: "staging" }]
+}
+
+test "wrangler.toml" {
+    let all = wrangler_bases("name = \"x\" # [[d1_databases]]\n\n[[d1_databases]]\nbinding = \"DB\" # main\ndatabase_name = 'sh#op'\ndatabase_id = \"one\"\n\n[vars]\ndatabase_id = \"no\"\n\n[[env.staging.d1_databases]]\nbinding = \"DB\"\ndatabase_name = \"shop-staging\"\ndatabase_id = \"two\"\npreview_database_id = \"three\"\n[[kv_namespaces]]\nbinding = \"KV\"\nid = \"k\"\n", true)
+    assert all == [Bound { name: "sh#op", id: "one" }, Bound { name: "shop-staging", id: "three", env: "staging" }]
+}
+
+test "wrangler.toml with its databases in a list" {
+    assert wrangler_bases("d1_databases = [{ binding = \"DB\", database_name = \"shop\", database_id = \"one\" }]\n", true) == [Bound { name: "shop", id: "one" }]
+    assert wrangler_bases("[env.dev]\nd1_databases = [\n  { binding = \"DB\", database_name = \"shop\", database_id = \"one\" }, # first\n  { binding = \"B\", database_id = \"two\" },\n]\n", true) == [Bound { name: "shop", id: "one", env: "dev" }, Bound { name: "B", id: "two", env: "dev" }]
+}
+
+test "a file that is no such thing names nothing" {
+    assert wrangler_bases("{ \"name\": ", false).is_empty()
+    assert wrangler_bases("", true).is_empty()
+    assert plain_json("{\"a\": \"/* , } */\", }") == "{\"a\": \"/* , } */\"  }"
+}
