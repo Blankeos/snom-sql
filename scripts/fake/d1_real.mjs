@@ -8,6 +8,8 @@ import http from "node:http";
 import path from "node:path";
 const { Miniflare, convertV4MiniflareOptions: v4 = (x) => x } = createRequire(path.resolve(process.env.MINIFLARE, "x.js"))("miniflare");
 
+// Miniflare leaves a folder where it runs.
+process.chdir(process.env.MINIFLARE);
 const ACCOUNT = "0123456789abcdef0123456789abcdef", TOKEN = "pretend-token";
 const bases = { "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee": "shop", "bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee": "logs" };
 // Runs statements the way Miniflare's own D1 does: a batch is one storage transaction.
