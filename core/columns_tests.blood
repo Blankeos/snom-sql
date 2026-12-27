@@ -1,0 +1,98 @@
+namespace snom
+
+priv fn some_columns(rows: Vec<(str, str, str)>) -> Columns {
+    let g = Gather {}
+    for r in rows { g.add("public", r.0, r.1, r.2) }
+    g.done()
+}
+
+/// `email in users`, `id in 40 tables`.
+priv fn told_as(list: Vec<Found>) -> Vec<str> {
+    list.map { f => match f { .One { name, home, .. } => "${name} in ${home.word()}", .Many { name, count } => "${name} in ${count} tables" } }
+}
+
+priv fn shop_columns() -> Columns {
+    some_columns([
+        ("users", "id", "bigint"), ("users", "email", "text"), ("users", "email_verified", "boolean"), ("users", "createdAt", "timestamp")
+        ("orders", "id", "bigint"), ("orders", "user_email", "text"), ("orders", "femaile", "text")
+        ("user_roles", "id", "bigint"), ("user_roles", "Email", "text"), ("user_roles", "role", "text")
+        ("news", "email", "varchar(80)"), ("news", "e_m_a_i_l", "text")
+    ])
+}
+
+test "a column by its name: the very name first, then those that begin with it, hold it, or only have its letters" {
+    let f = shop_columns().find("email")
+    assert told_as(f.exact) == ["email in users", "email in news", "Email in user_roles"]
+    assert told_as(f.good) == ["email_verified in users", "user_email in orders"]
+    assert told_as(f.loose) == ["femaile in orders", "e_m_a_i_l in news"]
+    assert told_as(shop_columns().find("Email").exact)[0] == "Email in user_roles"
+}
+
+test "a name knows its type and its table" {
+    let f = shop_columns().find("user_email")
+    assert f.exact == [Found.One { name: "user_email", type_name: "text", home: Home { schema: "public", name: "orders" } }]
+}
+
+test "a word inside a name counts from its capital letter" {
+    assert how_held("createdAt", "at") == 3 && how_held("created_at", "at") == 3 && how_held("date", "at") == 2
+    assert how_held("id", "id") == 5 && how_held("ID", "id") == 5 && how_held("idle", "id") == 4 && how_held("paid", "id") == 2
+    assert how_held("first_name", "fn") == 1 && how_held("fn", "first") == 0
+}
+
+test "a name that many tables have is one line with a count" {
+    let g = Gather {}
+    for t in 0..40u64 { g.add("", "t${t}", "id", "int"); g.add("", "t${t}", "paid", "int"); g.add("", "t${t}", "own${t}", "int") }
+    let c = g.done()
+    let f = c.find("id")
+    assert told_as(f.exact) == ["id in 40 tables"]
+    assert c.homes_of("id", "").len() == 40
+    assert told_as(c.homes_of("id", "t3"))[0] == "id in t3"
+    // t3, t30 to t39, then t13 and t23, which only have the letters.
+    assert c.homes_of("id", "t3").len() == 13
+    // The very name in a dozen tables is still worth a line for each.
+    let h = Gather {}
+    for t in 0..12u64 { h.add("", "t${t}", "id", "int") }
+    assert h.done().find("id").exact.len() == 12
+}
+
+test "one letter finds only the name that is that letter" {
+    let c = some_columns([("points", "x", "real"), ("points", "xy", "real"), ("boxes", "max", "real")])
+    let f = c.find("x")
+    assert told_as(f.exact) == ["x in points"] && f.good.is_empty() && f.loose.is_empty()
+}
+
+test "a table before a dot narrows to it" {
+    assert told_as(shop_columns().find("users.email").exact) == ["email in users", "email_verified in users"]
+    assert told_as(shop_columns().find("public.users.email").exact)[0] == "email in users"
+    assert told_as(shop_columns().find("user.em").exact) == ["email in users", "email_verified in users", "Email in user_roles"]
+    assert shop_columns().find("nothing.email").exact.is_empty()
+}
+
+test "a table and a dot list its columns in its own order" {
+    assert told_as(shop_columns().find("users.").exact) == ["id in users", "email in users", "email_verified in users", "createdAt in users"]
+}
+
+test "quotes around names are not part of them, and odd names are found" {
+    let c = some_columns([("Order Items", "Unit Price", "money"), ("Order Items", "a.b", "int"), ("Order Items", "naïve", "text"), ("Order Items", "say \"hi\"", "text"), ("t", "", "int")])
+    assert told_as(c.find("\"unit price\"").exact) == ["Unit Price in Order Items"]
+    assert told_as(c.find("[Order Items].[Unit Price]").exact) == ["Unit Price in Order Items"]
+    assert told_as(c.find("unit").good) == ["Unit Price in Order Items"]
+    assert told_as(c.find("a.b").exact) == ["a.b in Order Items"]
+    assert told_as(c.find("naïve").exact) == ["naïve in Order Items"]
+    assert told_as(c.find("say \"hi\"").exact) == ["say \"hi\" in Order Items"]
+}
+
+test "tables of the same name in two schemas are told apart" {
+    let g = Gather {}
+    g.add("public", "users", "email", "text")
+    g.add("audit", "users", "email", "text")
+    let c = g.done()
+    assert told_as(c.find("email").exact) == ["email in users", "email in audit.users"]
+    assert told_as(c.find("audit.users.email").exact) == ["email in audit.users"]
+}
+
+test "nothing typed and nothing known find nothing" {
+    assert shop_columns().find("  ") == Finds {}
+    assert (Gather {}).done().find("email") == Finds {}
+    assert shop_columns().find("zzz") == Finds {}
+}
