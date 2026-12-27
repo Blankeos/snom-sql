@@ -65,11 +65,17 @@ priv fn save_all(a: App, mut d: Dirty) needs { std.sys.Fs } {
     d = Dirty { asked }
 }
 
-/// Passwords for a scripted run live here and nowhere else, so trying things out never touches the Keychain.
+/// Passwords for a scripted run live here and nowhere else, so trying things out never touches the Keychain. So do
+/// those that the system would not keep, until the app quits.
 priv struct Vault { real: bool, items: Map<str, str> = Map.new(), board: str = "" }
 
-priv fn Vault.get(v: Vault, name: str) -> str needs { Shell } { if v.real { read_secret(name) } else if v.items.get_view(name) is .Some(s) { s.to_owned() } else { "" } }
-priv fn Vault.put(mut v: Vault, name: str, text: str) -> bool needs { Shell } { if v.real { return Shell.secret_set(name, text) != 0 }; v.items.insert(name.clone(), text.clone()); true }
+priv fn Vault.get(v: Vault, name: str) -> str needs { Shell } { let kept = if v.real { read_secret(name) } else { "" }; if kept.len() > 0 { kept } else if v.items.get_view(name) is .Some(s) { s.to_owned() } else { "" } }
+priv fn Vault.put(mut v: Vault, name: str, text: str) -> bool needs { Shell } {
+    if v.real && Shell.secret_set(name, text) != 0 { let _ = v.items.remove(name); return true }
+    v.items.insert(name.clone(), text.clone())
+    // Nothing was lost where there was nothing to keep.
+    !v.real || text.len() == 0
+}
 
 priv const READ_MOST: u64 = 256 * 1024 * 1024
 
@@ -151,7 +157,7 @@ priv fn serve(mut a: App, mut sh: ui.Window, mut d: Dirty, mut vault: Vault, lan
                 .Copying { sure } => { let secret = if a.copying is .Some(c) { if c.profile.id > 0 { vault.get(secret_name(c.profile.id)) } else { "" } } else { "" }; a.copy_send(sure, secret) }
                 .OpenText { path } => open_text(mut a, path)
                 .Peek { path, chosen } => { a.peeking = true; a.job(COPY_LANE, .Peek { path: path.clone(), chosen }) }
-                .Secret { name, text } => if !vault.put(name, text) { a.tell("The ${SAFE} did not take the password, so it is only known until you quit", true) }
+                .Secret { name, text } => if !vault.put(name, text) { a.tell(if name.starts_with("ssh-") { "An SSH password only works from the ${SAFE}, which did not take it. A key works without." } else { "The ${SAFE} did not take the password, so it is only known until you quit" }, true) }
                 .Connect { id } => { let secret = vault.get(secret_name(id)); if a.profile(id) is .Some(p) { a.connect(p, secret) } }
                 .Test => {
                     let f: Form = match a.sheet { .Form { form } => form.clone(), _ => continue }
