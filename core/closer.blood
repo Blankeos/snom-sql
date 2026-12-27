@@ -1,0 +1,451 @@
+/// A closer look at one value: what is in it, for a row's details. Reading never changes it.
+namespace snom
+
+/// One line of a tree. Lines are kept in order, each before what is inside it.
+@derive(Eq, Show)
+pub struct Twig {
+    depth: u64
+    name: str = ""
+    /// The value, or nothing for something that holds others.
+    text: str = ""
+    kind: u8 = TEXT
+    /// How many it holds, and the line after the last of them.
+    kids: u64 = 0
+    after: u64 = 0
+    holds: bool = false
+}
+
+@derive(Eq, Show)
+pub enum Closer {
+    Plain
+    /// `cut` when there was more than is worth listing.
+    Tree { twigs: Vec<Twig>, cut: bool }
+    /// A long list of numbers: how many, how long as a vector, and a line through them.
+    Numbers { n: u64, long: f64, least: f64, most: f64, line: Vec<f32> }
+    /// Bytes that are a picture, and of which kind.
+    Photo { word: str, n: u64 }
+    /// Other bytes, and what they look like.
+    Raw { word: str, n: u64 }
+    /// Text laid out for reading.
+    Laid { text: str }
+    /// A few words about it.
+    Said { text: str }
+}
+
+pub const TWIGS_MOST: u64 = 2000
+/// Longer texts are shown as they are.
+pub const CLOSER_MOST: u64 = 400_000
+priv const TWIG_DEEP: u64 = 40
+
+pub fn closer_of(e: Engine, type_name: str, kind: u8, raw: [u8]) -> Closer {
+    if raw.len() < 2 || kind == NULL || kind == NUMBER || kind == BOOL { return .Plain }
+    if kind == BYTES {
+        let word = bytes_word(raw)
+        let n = if raw.len() > 2 && raw[0] == '0' && raw[1] == 'x' { (raw.len() - 2) / 2 } else { raw.len() }
+        return if is_photo(word) { .Photo { word, n } } else { .Raw { word, n } }
+    }
+    if raw.len() > CLOSER_MOST { return .Plain }
+    let text = std.text.from_utf8_lossy(raw)
+    let ty = bare_type(type_name)
+    let pg = e.traits().speech is .Pg
+    let c = raw[0]
+    if pg && ty.contains("range") && !ty.ends_with("[]") && (c == '[' || c == '(' || c == '{' || c == 'e') { let says = range_words(text); return if says.len() > 0 { .Said { text: says } } else { .Plain } }
+    if c == '[' || c == '{' {
+        let vector = ty.starts_with("vector") || ty.starts_with("halfvec") || ty.starts_with("float_vector")
+        if read_numbers(raw) is .Some(list) { if list.len() >= 16 || vector && list.len() > 0 { return look_at_numbers(list) } }
+    }
+    if pg && ty.starts_with("sparsevec") { return sparse_words(text) }
+    if c == '{' && pg && (ty.ends_with("[]") || ty.starts_with("_")) || c == '[' && pg && ty.ends_with("[]") {
+        let p = Pieces { b: raw.to_vec() }
+        // Arrays that do not count from 1 say so first: `[0:2]={1,2,3}`.
+        if c == '[' { while p.at < raw.len() && raw[p.at] != '{' { p.at += 1 } }
+        let out: Vec<Twig> = []
+        if p.array(mut out, "", 0) && p.at == raw.len() { return .Tree { cut: out.len() >= TWIGS_MOST, twigs: out } }
+        return .Plain
+    }
+    if c == '{' || c == '[' {
+        let v = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return .Plain }
+        let out: Vec<Twig> = []
+        json_twigs(mut out, "", v, 0)
+        if out[0].kids == 0 { return .Plain }
+        return .Tree { cut: out.len() >= TWIGS_MOST, twigs: out }
+    }
+    if pg && ty == "hstore" && c == '"' { return hstore_twigs(raw) }
+    if pg && ty == "tsvector" { return word_twigs(raw) }
+    if pg && c == '(' && raw[raw.len() - 1] == ')' && !known_flat(ty) { return row_twigs(raw) }
+    if ty == "xml" || text.starts_with("<?xml") { let laid = lay_xml(text); return if laid.len() > 0 && laid != text { .Laid { text: laid } } else { .Plain } }
+    if raw.len() == 36 && raw[8] == '-' && raw[14] == '7' && raw[13] == '-' { if uuid_time(text) is .Some(when) { return .Said { text: "Made ${when}" } } }
+    .Plain
+}
+
+priv fn known_flat(ty: str) -> bool { match ty { "point" | "text" | "varchar" | "bpchar" | "char" | "name" | "character varying" | "character" | "box" | "circle" | "lseg" | "path" | "polygon" | "line" | "json" | "jsonb" | "unknown" => true, _ => ty.starts_with("character") } }
+
+// ---- JSON
+
+priv fn cut_text(t: str) -> str { if t.len() > 400 { "${t[0..t.floor_char_boundary(400)]}…" } else { "${t}" } }
+
+priv fn json_twigs(mut out: Vec<Twig>, name: str, v: std.json.Value, depth: u64) {
+    if out.len() >= TWIGS_MOST { return }
+    let at = out.len()
+    let one = Twig { depth, name: cut_text(name) }
+    match v {
+        .Null => { one.kind = NULL; one.text = "null" }
+        .Bool { value } => { one.kind = BOOL; one.text = if value { "true" } else { "false" } }
+        .Number { value } => { one.kind = NUMBER; one.text = value.text.clone() }
+        .Str { value } => one.text = cut_text(value)
+        .List { items } => { one.holds = true; one.kids = items.len(); one.text = "[${grouped(items.len())}]" }
+        .Object { keys, .. } => { one.holds = true; one.kids = keys.len(); one.text = "{${grouped(keys.len())}}" }
+    }
+    out.push(one)
+    if depth < TWIG_DEEP {
+        match v {
+            .List { items } => for i in 0..items.len() { if out.len() >= TWIGS_MOST { break }; json_twigs(mut out, "$i", items.get(i), depth + 1) }
+            .Object { keys, values } => for i in 0..keys.len() { if out.len() >= TWIGS_MOST { break }; json_twigs(mut out, keys.get(i), values.get(i), depth + 1) }
+            _ => {}
+        }
+    }
+    out[at].after = out.len()
+}
+
+/// Whether a line is open before anybody touched it: the first levels are, unless they are long.
+pub fn twig_open(t: Twig) -> bool { t.depth == 0 || t.depth <= 2 && t.kids <= 12 }
+
+/// The lines in view. `turned` names those that are the other way round from how they began.
+pub fn twigs_shown(twigs: Vec<Twig>, turned: Vec<u64>, most: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < twigs.len() && out.len() < most {
+        let t: view Twig = twigs[i]
+        // The whole of it is what the row already says, so it starts with what is inside.
+        if i > 0 { out.push(i) }
+        i = if t.holds && (twig_open(t) == turned.contains(i)) { std.num.max<u64>(t.after, i + 1) } else { i + 1 }
+    }
+    out
+}
+
+// ---- PostgreSQL's own ways of writing things
+
+priv struct Pieces { b: Vec<u8>, at: u64 = 0 }
+
+/// One element, quoted or not. `stop` and `also` are the marks that end one without quotes. The second is whether it had quotes.
+priv fn Pieces.piece(mut p: Pieces, stop: u8, also: u8) -> (str, bool) {
+    let out = std.bytes.Bytes.new()
+    let quoted = false
+    while p.at < p.b.len() {
+        let c = p.b[p.at]
+        if c == '"' {
+            quoted = true
+            p.at += 1
+            while p.at < p.b.len() {
+                let q = p.b[p.at]
+                if q == '\\' && p.at + 1 < p.b.len() { out.push_byte(p.b[p.at + 1]); p.at += 2; continue }
+                if q == '"' { if p.at + 1 < p.b.len() && p.b[p.at + 1] == '"' { out.push_byte('"'); p.at += 2; continue }; break }
+                out.push_byte(q)
+                p.at += 1
+            }
+            p.at += 1
+            continue
+        }
+        if c == stop || c == also { break }
+        if c == '\\' && p.at + 1 < p.b.len() { p.at += 1 }
+        out.push_byte(p.b[p.at])
+        p.at += 1
+    }
+    (std.text.from_utf8_lossy(out.view_of()), quoted)
+}
+
+priv fn leaf(depth: u64, name: str, text: str, quoted: bool) -> Twig {
+    let null = !quoted && text == "NULL"
+    Twig { depth, name: cut_text(name), text: cut_text(text), kind: if null { NULL } else if !quoted && json_number(text) { NUMBER } else { TEXT } }
+}
+
+priv fn Pieces.array(mut p: Pieces, mut out: Vec<Twig>, name: str, depth: u64) -> bool {
+    if p.at >= p.b.len() || p.b[p.at] != '{' || depth > TWIG_DEEP { return false }
+    p.at += 1
+    let me = out.len()
+    out.push(Twig { depth, name: "${name}", holds: true })
+    let n: u64 = 0
+    while true {
+        if p.at >= p.b.len() { return false }
+        if p.b[p.at] == '}' { p.at += 1; break }
+        if p.b[p.at] == '{' { if !p.array(mut out, "$n", depth + 1) { return false } } else {
+            let (text, quoted) = p.piece(',', '}')
+            if out.len() < TWIGS_MOST { out.push(leaf(depth + 1, "$n", text, quoted)) }
+        }
+        n += 1
+        if p.at < p.b.len() && p.b[p.at] == ',' { p.at += 1 }
+    }
+    out[me].kids = n
+    out[me].text = "[${grouped(n)}]"
+    out[me].after = out.len()
+    true
+}
+
+/// A row of its own type: `(a,"b, c",)`. An empty place is NULL. Its fields have no names here.
+priv fn row_twigs(raw: [u8]) -> Closer {
+    let p = Pieces { b: raw.to_vec(), at: 1 }
+    let out: Vec<Twig> = [Twig { depth: 0, holds: true }]
+    let n: u64 = 0
+    while p.at < raw.len() {
+        let from = p.at
+        let (text, quoted) = p.piece(',', ')')
+        n += 1
+        if out.len() < TWIGS_MOST { out.push(if p.at == from { Twig { depth: 1, name: "$n", text: "NULL", kind: NULL } } else { leaf(1, "$n", text, quoted) }) }
+        if p.at >= raw.len() { return .Plain }
+        p.at += 1
+        if raw[p.at - 1] == ')' { break }
+    }
+    if p.at != raw.len() { return .Plain }
+    out[0].kids = n
+    out[0].after = out.len()
+    .Tree { cut: out.len() >= TWIGS_MOST, twigs: out }
+}
+
+/// `"a"=>"1", "b"=>NULL`
+priv fn hstore_twigs(raw: [u8]) -> Closer {
+    let p = Pieces { b: raw.to_vec() }
+    let out: Vec<Twig> = [Twig { depth: 0, holds: true }]
+    while p.at < raw.len() {
+        let (name, _) = p.piece('=', '=')
+        if p.at + 1 >= raw.len() || raw[p.at + 1] != '>' { return .Plain }
+        p.at += 2
+        let (text, quoted) = p.piece(',', ',')
+        if out.len() < TWIGS_MOST { out.push(leaf(1, name, text, quoted)) }
+        while p.at < raw.len() && (raw[p.at] == ',' || raw[p.at] == ' ') { p.at += 1 }
+    }
+    out[0].kids = out.len() - 1
+    out[0].after = out.len()
+    .Tree { cut: out.len() >= TWIGS_MOST, twigs: out }
+}
+
+/// A search document: each word and where it stands. `'cat':3 'dog':5A,9`
+priv fn word_twigs(raw: [u8]) -> Closer {
+    let out: Vec<Twig> = [Twig { depth: 0, holds: true }]
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == ' ' { i += 1; continue }
+        if raw[i] != '\'' { return .Plain }
+        i += 1
+        let word = std.bytes.Bytes.new()
+        while i < raw.len() { if raw[i] == '\'' { if i + 1 < raw.len() && raw[i + 1] == '\'' { i += 1 } else { break } }; word.push_byte(raw[i]); i += 1 }
+        i = std.num.min<u64>(i + 1, raw.len())
+        let from = std.num.min<u64>(i + 1, raw.len())
+        while i < raw.len() && raw[i] != ' ' { i += 1 }
+        let places = if i > from { std.text.from_utf8_lossy(raw[from..i]).replace(",", ", ") } else { "" }
+        if out.len() < TWIGS_MOST { out.push(Twig { depth: 1, name: cut_text(std.text.from_utf8_lossy(word.view_of())), text: cut_text(places), kind: NUMBER }) }
+    }
+    if out.len() == 1 { return .Plain }
+    out[0].kids = out.len() - 1
+    out[0].after = out.len()
+    .Tree { cut: out.len() >= TWIGS_MOST, twigs: out }
+}
+
+/// A range in signs everybody knows: `[1,10)` is `1 ≤ x < 10`.
+pub fn range_words(text: str) -> str {
+    let t = text.trim()
+    if t == "empty" || t == "{}" { return "Empty" }
+    let p = Pieces { b: bytes_of(t) }
+    let out: Vec<str> = []
+    let many = p.b[0] == '{'
+    if many { p.at = 1 }
+    while p.at < p.b.len() && out.len() < 100 {
+        let open = p.b[p.at]
+        if open != '[' && open != '(' { return "" }
+        p.at += 1
+        let (from, _) = p.piece(',', ',')
+        p.at += 1
+        let (to, _) = p.piece(')', ']')
+        if p.at >= p.b.len() { return "" }
+        let shut = p.b[p.at]
+        p.at += 1
+        out.push(if from.len() == 0 && to.len() == 0 { "Everything" }
+            else if from.len() == 0 { "x ${if shut == ']' { "≤" } else { "<" }} ${to}" }
+            else if to.len() == 0 { "x ${if open == '[' { "≥" } else { ">" }} ${from}" }
+            else { "${from} ${if open == '[' { "≤" } else { "<" }} x ${if shut == ']' { "≤" } else { "<" }} ${to}" })
+        if !many { return if p.at == p.b.len() { out[0].clone() } else { "" } }
+        if p.at < p.b.len() && p.b[p.at] == ',' { p.at += 1 } else { break }
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn sparse_words(text: str) -> Closer {
+    let cut = text.rfind("/") ?? return .Plain
+    let all = text[cut + 1..text.len()]
+    let n = text.split(":").len() - 1
+    .Said { text: "$n of $all numbers are not zero" }
+}
+
+// ---- Lists of numbers
+
+/// A flat list with nothing in it but numbers, in JSON's brackets or PostgreSQL's braces.
+pub fn read_numbers(raw: [u8]) -> Option<Vec<f64>> {
+    let n = raw.len()
+    if n < 3 || !(raw[0] == '[' && raw[n - 1] == ']' || raw[0] == '{' && raw[n - 1] == '}') { return .None }
+    let out: Vec<f64> = []
+    let from: u64 = 1
+    for i in 1..n {
+        let c = raw[i]
+        if c == ',' || i == n - 1 {
+            let x = std.text.from_utf8_lossy(raw[from..i])
+            let t = x.trim()
+            if t.len() == 0 || t.len() > 40 { return .None }
+            let v = std.num.parse_f64(t) ?? return .None
+            if !v.is_finite() { return .None }
+            out.push(v)
+            from = i + 1
+        } else if !(c >= '0' && c <= '9' || c == '-' || c == '.' || c == 'e' || c == 'E' || c == '+' || c == ' ') { return .None }
+    }
+    .Some(out)
+}
+
+priv const SPARK: u64 = 100
+
+priv fn look_at_numbers(list: Vec<f64>) -> Closer {
+    let sum: f64 = 0.0
+    let (least, most) = (list[0], list[0])
+    for x in list { sum += x * x; least = least.min(x); most = most.max(x) }
+    // More numbers than there is room for are drawn by whichever of each stretch stands out most.
+    let line: Vec<f32> = []
+    let n = list.len()
+    let across = std.num.min<u64>(n, SPARK)
+    let wide = most - least
+    for k in 0..across {
+        let (a, b) = (k * n / across, std.num.max<u64>((k + 1) * n / across, k * n / across + 1))
+        let far = list[a]
+        for i in a..std.num.min<u64>(b, n) { if list[i].abs() > far.abs() { far = list[i] } }
+        line.push(if wide > 0.0 { ((far - least) / wide).to_f32() } else { 0.5 })
+    }
+    .Numbers { n, long: sum.sqrt(), least, most, line }
+}
+
+// ---- Bytes
+
+/// What bytes are, going by how they begin. `raw` is `0x` and hex, as cells keep them.
+pub fn bytes_word(raw: [u8]) -> str {
+    let head = std.text.from_utf8_lossy(raw[0..std.num.min<u64>(raw.len(), 26)])
+    if head.starts_with("0x89504e470d0a1a0a") { return "PNG" }
+    if head.starts_with("0xffd8ff") { return "JPEG" }
+    if head.starts_with("0x474946383") { return "GIF" }
+    if head.starts_with("0x52494646") && head.len() >= 26 && head[18..26] == "57454250" { return "WebP" }
+    if head.starts_with("0x25504446") { return "PDF" }
+    if head.starts_with("0x504b0304") { return "ZIP" }
+    if head.starts_with("0x1f8b") { return "gzip" }
+    if head.starts_with("0x53514c69746520") { return "SQLite file" }
+    ""
+}
+
+pub fn is_photo(word: str) -> bool { word == "PNG" || word == "JPEG" || word == "GIF" || word == "WebP" }
+
+/// The usual ending of a file that holds such bytes.
+pub fn bytes_ext(word: str) -> str { match word { "PNG" => "png", "JPEG" => "jpg", "GIF" => "gif", "WebP" => "webp", "PDF" => "pdf", "ZIP" => "zip", "gzip" => "gz", "SQLite file" => "sqlite", _ => "bin" } }
+
+pub fn size_words(n: u64) -> str {
+    if n < 1000 { return "$n ${if n == 1 { "byte" } else { "bytes" }}" }
+    let (x, unit) = if n < 1_000_000 { (n.to_f64() / 1000.0, "KB") } else if n < 1_000_000_000 { (n.to_f64() / 1000000.0, "MB") } else { (n.to_f64() / 1000000000.0, "GB") }
+    "${short_number(x, if x < 10.0 { 1 } else { 0 })} $unit"
+}
+
+/// The first bytes, eight to a line, with the letters they may be.
+pub fn hex_lines(raw: [u8], lines: u64) -> str {
+    let from: u64 = if raw.len() >= 2 && raw[0] == '0' && raw[1] == 'x' { 2 } else { 0 }
+    let b = from_hex(raw[0..std.num.min<u64>(raw.len(), from + lines * 16)]) ?? return ""
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < b.len() {
+        if i > 0 { out.push_str("\n") }
+        push_hex(mut out, [(i >> 8 & 255).to_u8(), (i & 255).to_u8()])
+        out.push_str("  ")
+        for k in 0..8u64 { if i + k < b.len() { push_hex(mut out, [b[i + k]]); out.push_str(if k == 3 { "  " } else { " " }) } else { out.push_str(if k == 3 { "    " } else { "   " }) } }
+        out.push_str(" ")
+        for k in 0..8u64 { if i + k < b.len() { let c = b[i + k]; out.push_byte(if c >= 32 && c < 127 { c } else { 46 }) } }
+        i += 8
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ---- Small ones
+
+/// A colour written as `#1B6E8C`, `#abc` or with how solid it is at the end.
+pub fn swatch_of(raw: [u8]) -> Option<(u32, f32)> {
+    let n = raw.len()
+    if n != 4 && n != 7 && n != 9 || raw[0] != '#' { return .None }
+    let x: u32 = 0
+    for i in 1..n {
+        let c = raw[i]
+        let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        x = x << 4 | d.to_u32()
+        if n == 4 { x = x << 4 | d.to_u32() }
+    }
+    if n == 9 { .Some((x >> 8, (x & 255).to_f32() / 255.0)) } else { .Some((x, 1.0)) }
+}
+
+/// The time inside a version 7 UUID.
+priv fn uuid_time(text: str) -> Option<str> {
+    let ms: u64 = 0
+    let b: [u8] = text
+    for i in 0..13 {
+        let c = b[i]
+        if i == 8 { if c != '-' { return .None }; continue }
+        let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        ms = ms << 4 | d.to_u64()
+    }
+    let s = ms / 1000
+    // From 2000 to 2100: anything else is no time.
+    if s < 946684800 || s > 4102444800 { return .None }
+    let days = s / 86400
+    // Howard Hinnant's way from days to a date.
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z % 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    .Some("$year-${two(month)}-${two(day)} ${two(s / 3600 % 24)}:${two(s / 60 % 60)}:${two(s % 60)} UTC")
+}
+
+/// XML with a line for each element. Nothing when it is not well formed enough to be sure.
+pub fn lay_xml(text: str) -> str {
+    let b: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let depth: u64 = 0
+    let i: u64 = 0
+    // Whether the last thing written was an opening tag, so a short text can stay on its line.
+    let fresh = false
+    let first = true
+    while i < b.len() {
+        if b[i] != '<' {
+            let from = i
+            while i < b.len() && b[i] != '<' { i += 1 }
+            let t = text[from..i].trim()
+            if t.len() > 0 {
+                if !fresh { out.push_str("\n"); for _ in 0..depth { out.push_str("  ") } }
+                out.push_str(t)
+            }
+            if t.len() > 0 && !fresh { fresh = false }
+            continue
+        }
+        let from = i
+        let whole_end = if text[i..b.len()].starts_with("<!--") { "-->" } else if text[i..b.len()].starts_with("<![CDATA[") { "]]>" } else { "" }
+        if whole_end.len() > 0 { i = from + (text[from..b.len()].find(whole_end) ?? return "") + 3 } else {
+            let quote: u8 = 0
+            while i < b.len() { let c = b[i]; if quote > 0 { if c == quote { quote = 0 } } else if c == '"' || c == '\'' { quote = c } else if c == '>' { break }; i += 1 }
+            if i >= b.len() { return "" }
+            i += 1
+        }
+        let tag = text[from..i]
+        let close = tag.starts_with("</")
+        let alone = tag.ends_with("/>") || tag.starts_with("<?") || tag.starts_with("<!")
+        if close { if depth == 0 { return "" }; depth -= 1 }
+        // `</b>` stays beside a text that was short.
+        if !(close && fresh) { if !first { out.push_str("\n") }; for _ in 0..depth { out.push_str("  ") } }
+        out.push_str(tag)
+        first = false
+        fresh = !close && !alone
+        if fresh { depth += 1; if depth > 200 { return "" } }
+    }
+    if depth != 0 { return "" }
+    std.text.from_utf8_lossy(out.view_of())
+}
