@@ -7,7 +7,7 @@ Package {
     ffi: Ffi {
         symbols: ["snom_*"]
         macos: Link {
-            c_sources: ["mac/shell.m", "mac/tls.m", "unix/embed.c", "unix/sqlite.c", "unix/duck.c", "unix/agent.c", "mac/picture.c", "unix/tool.c", "unix/press.c"]
+            c_sources: ["mac/shell.m", "mac/tls.m", "unix/embed.c", "unix/sqlite.c", "unix/duck.c", "unix/agent.c", "mac/picture.c", "unix/tool.c", "unix/press.c", "unix/ssh.c"]
             c_flags: ["-fobjc-arc", "-Wall", "-Wextra", "-Werror"]
             libs: ["sqlite3", "z"]
             frameworks: ["AppKit", "Security", "ImageIO"]
