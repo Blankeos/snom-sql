@@ -122,6 +122,20 @@ priv fn hrana_row(v: std.json.Value, mut rows: Rows) {
     }
 }
 
+/// Runs many statements in one go. The first that fails ends it.
+pub fn HranaDb.many(mut d: HranaDb, sql: str) needs { Line } fails { Fault } {
+    let fields: Vec<(str, str)> = [("Content-Type", "application/json")]
+    if d.token.len() > 0 { fields.push(("Authorization", "Bearer ${d.token}")) }
+    let body = "{\"baton\":null,\"requests\":[{\"type\":\"sequence\",\"sql\":"
+    push_json_text(mut body, sql)
+    body.push("},{\"type\":\"close\"}]}")
+    let h = d.web.ask("POST", "/v3/pipeline", fields, body)?
+    let b = d.web.all()?
+    if h.status != 200 { fail web_fault(h.status, std.text.from_utf8_lossy(b.view_of()), "") }
+    let v = try { std.json.Value.parse_bytes(b.view_of())? } catch { _ => fail Fault.odd("an answer that is not JSON") }
+    if v.get_view("results") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(x) && x.get_view("error") is .Some(e) { fail hrana_fault(json_word(e, "message"), json_word(e, "code")) } } }
+}
+
 /// `SQL input error: no such column: nope (at offset 7)`
 pub fn hrana_fault(text: str, code: str) -> Fault {
     let f = Fault { text: text.clone(), code: if code.starts_with("SQL_") || code == "SQLITE_UNKNOWN" { "" } else { code.clone() } }

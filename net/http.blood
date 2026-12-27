@@ -108,6 +108,29 @@ pub fn Web.abandon(mut web: Web) { web.spent = true; web.body = .None }
 
 /// Sends a request and reads the head of its answer. What is left of the answer before it is dropped.
 pub fn Web.ask(mut web: Web, method: str, target: str, fields: Vec<(str, str)>, body: [u8]) -> Head needs { Line } fails { Fault } {
+    let out = web.front(method, target, fields, body.len())?
+    out.push_bytes(body)
+    let h = try { web.send_and_read(out.view_of())? } catch { f => { web.spent = true; fail f } }
+    web.settle(method, h)
+    h
+}
+
+/// Begins a request whose body of `size` bytes follows in pieces, with `push`, and ends with `answer`.
+pub fn Web.begin(mut web: Web, method: str, target: str, fields: Vec<(str, str)>, size: u64) needs { Line } fails { Fault } {
+    let out = web.front(method, target, fields, size)?
+    web.push(out.view_of())?
+}
+
+pub fn Web.push(mut web: Web, piece: [u8]) needs { Line } fails { Fault } { try { web.w.send(piece)? } catch { f => { web.spent = true; fail f } } }
+
+pub fn Web.answer(mut web: Web) -> Head needs { Line } fails { Fault } {
+    let h = try { web.send_and_read("")? } catch { f => { web.spent = true; fail f } }
+    web.settle("POST", h)
+    h
+}
+
+/// The first part of a request, over a connection that is open.
+priv fn Web.front(mut web: Web, method: str, target: str, fields: Vec<(str, str)>, size: u64) -> std.bytes.Bytes needs { Line } fails { Fault } {
     if !(web.body is .None) { web.spent = true }
     if web.spent || !web.w.is_open() || std.sys.Clock.now() - web.used_at > web.idle_ns {
         let old = std.mem.replace(mut web.w, dial_direct(web.host, web.port, web.secure)?)
@@ -121,10 +144,13 @@ pub fn Web.ask(mut web: Web, method: str, target: str, fields: Vec<(str, str)>, 
         // A line break in a value would start a header of its own.
         out.push_str("${f.0}: ${f.1.replace("\r", "").replace("\n", "")}\r\n")
     }
-    if body.len() > 0 || method == "POST" || method == "PUT" { out.push_str("Content-Length: ${body.len()}\r\n") }
+    if size > 0 || method == "POST" || method == "PUT" { out.push_str("Content-Length: ${size}\r\n") }
     out.push_str("\r\n")
-    out.push_bytes(body)
-    let h = try { web.send_and_read(out.view_of())? } catch { f => { web.spent = true; fail f } }
+    out
+}
+
+/// Notes how the body of an answer will arrive, and whether the connection lives on.
+priv fn Web.settle(mut web: Web, method: str, h: Head) needs { std.sys.Clock } {
     web.used_at = std.sys.Clock.now()
     let alive = h.field("Keep-Alive")
     if after_mark(alive, "timeout=") is .Some(t) { web.idle_ns = std.num.max<u64>((whole(t) ?? 5), 1) * 800_000_000 }
@@ -133,11 +159,10 @@ pub fn Web.ask(mut web: Web, method: str, target: str, fields: Vec<(str, str)>, 
     else if std.text.ascii_lower_str(h.field("Transfer-Encoding")).contains("chunked") { web.body = .Chunks { left: 0, first: true } }
     else if whole(h.field("Content-Length")) is .Some(n) { web.body = if n == 0 { .None } else { .Sized { left: n } } }
     else { web.body = .Rest; web.spent = true }
-    h
 }
 
 priv fn Web.send_and_read(mut web: Web, bytes: [u8]) -> Head needs { Line } fails { Fault } {
-    web.w.send(bytes)?
+    if bytes.len() > 0 { web.w.send(bytes)? }
     while true {
         let end = head_end(web.w.peek(web.w.held()))
         if end == 0 {

@@ -123,6 +123,27 @@ pub fn ClickDb.run(mut d: ClickDb, sql: str, args: Vec<Option<str>>, limit: u64)
     got
 }
 
+/// Asks for rows as raw bytes in ClickHouse's own format. They come with `more`.
+pub fn ClickDb.export(mut d: ClickDb, sql: str) needs { Line } fails { Fault } {
+    let head = d.web.ask("POST", "/?database=${percent_encode(d.database)}&http_write_exception_in_output_format=0", d.fields(), "${sql} FORMAT Native")?
+    if head.status != 200 { fail click_fault(std.text.from_utf8_lossy(d.web.all()?.view_of()), sql, head.status) }
+}
+
+/// A mistake halfway makes the server break off, so what arrives to its end is whole.
+pub fn ClickDb.more(mut d: ClickDb, mut out: std.bytes.Bytes) -> bool needs { Line } fails { Fault } { d.web.more(mut out)? }
+
+pub fn ClickDb.import_begin(mut d: ClickDb, table: str, size: u64) needs { Line } fails { Fault } {
+    d.web.begin("POST", "/?database=${percent_encode(d.database)}&query=${percent_encode("INSERT INTO ${table} FORMAT Native")}", d.fields(), size)?
+}
+
+pub fn ClickDb.import_push(mut d: ClickDb, piece: [u8]) needs { Line } fails { Fault } { d.web.push(piece)? }
+
+pub fn ClickDb.import_end(mut d: ClickDb) needs { Line } fails { Fault } {
+    let h = d.web.answer()?
+    let b = d.web.all()?
+    if h.status != 200 { fail click_fault(std.text.from_utf8_lossy(b.view_of()), "", h.status) }
+}
+
 /// Tells the server, over a new connection, to give up on a query.
 priv fn ClickDb.kill(d: ClickDb, id: str) needs { Line } fails { Fault } {
     provide { Stop.Never } {

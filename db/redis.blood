@@ -92,8 +92,11 @@ priv fn Rows.put_resp(mut r: Rows, v: Resp) {
     }
 }
 
+/// Sends bytes that are commands already.
+pub fn RedisDb.push(mut d: RedisDb, bytes: [u8]) needs { Line } fails { Fault } { d.w.send(bytes)? }
+
 /// Sends a command, in the form that can hold any bytes.
-priv fn RedisDb.send(mut d: RedisDb, args: Vec<Vec<u8>>) needs { Line } fails { Fault } {
+pub fn RedisDb.send(mut d: RedisDb, args: Vec<Vec<u8>>) needs { Line } fails { Fault } {
     let out = std.bytes.Bytes.new()
     out.push_str("*${args.len()}\r\n")
     for a in args { out.push_str("$$${a.len()}\r\n"); out.push_bytes(a.view_of()); out.push_str("\r\n") }
@@ -115,7 +118,7 @@ priv fn RedisDb.line(mut d: RedisDb) -> str needs { Line } fails { Fault } {
     ""
 }
 
-priv fn RedisDb.read(mut d: RedisDb, deep: u64) -> Resp needs { Line } fails { Fault } {
+pub fn RedisDb.read(mut d: RedisDb, deep: u64) -> Resp needs { Line } fails { Fault } {
     if deep > 64 { fail Fault.odd("a reply nested too deeply") }
     let head = d.line()?
     if head.len() == 0 { fail Fault.odd("an empty reply") }
@@ -165,7 +168,7 @@ pub fn RedisDb.ask(mut d: RedisDb, args: Vec<str>) -> Resp needs { Line } fails 
     d.trade(raw)?
 }
 
-priv fn RedisDb.trade(mut d: RedisDb, args: Vec<Vec<u8>>) -> Resp needs { Line } fails { Fault } {
+pub fn RedisDb.trade(mut d: RedisDb, args: Vec<Vec<u8>>) -> Resp needs { Line } fails { Fault } {
     d.send(args)?
     let r = try { d.read(0)? } catch {
         f => {

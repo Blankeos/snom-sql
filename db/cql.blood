@@ -209,6 +209,26 @@ priv fn CqlDb.go(mut d: CqlDb, sql: str, args: Vec<Option<str>>, limit: u64) -> 
 }
 
 /// The next answer, where stopping leaves the connection usable.
+/// One part of a long answer. `place` says where the next begins, and is empty after the last.
+pub fn CqlDb.part(mut d: CqlDb, sql: str, mut place: Vec<u8>) -> Rows needs { Line } fails { Fault } {
+    let b: Vec<u8> = []
+    put_be(mut b, sql.len(), 4)
+    put_all(mut b, sql)
+    // What a majority has, so a copy that is behind does not lose rows.
+    put_be(mut b, 0x06, 2)
+    b.push(4 | (if place.is_empty() { 0u8 } else { 8u8 }))
+    put_be(mut b, 1000, 4)
+    if !place.is_empty() { put_be(mut b, place.len(), 4); put_all(mut b, place.view_of()) }
+    d.send(7, b.view_of())?
+    let (code, m) = d.answer()?
+    let v = m.view_of()
+    if code == 0 { fail cql_fault(v, sql)? }
+    let rows = Rows {}
+    let at: u64 = 0
+    place = if read_be(v, mut at, 4)? == 2 { cql_rows(v, mut at, mut rows)? } else { [] }
+    rows
+}
+
 priv fn CqlDb.answer(mut d: CqlDb) -> (u64, Vec<u8>) needs { Line } fails { Fault } {
     try { d.next()? } catch { f => { if f.text == "Stopped" { f.gone = false }; fail f } }
 }

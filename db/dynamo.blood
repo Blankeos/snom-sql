@@ -28,7 +28,7 @@ pub fn DynamoDb.open(p: Profile, password: str) -> DynamoDb needs { Line } fails
 pub fn DynamoDb.close(move d: DynamoDb) needs { Line } { d.web.close() }
 
 /// One call. Being asked to slow down is answered by slowing down, a few times.
-priv fn DynamoDb.ask(mut d: DynamoDb, what: str, body: str, sql: str) -> std.bytes.Bytes needs { Line } fails { Fault } {
+pub fn DynamoDb.ask(mut d: DynamoDb, what: str, body: str, sql: str) -> std.bytes.Bytes needs { Line } fails { Fault } {
     let wait: i64 = 50
     while true {
         let when = date_text(std.sys.Clock.wall().ns / 1_000_000)
