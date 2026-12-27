@@ -413,6 +413,72 @@ def list_stays_away():
     assert "hints" not in said[0] and "hints" not in said[1], said
 
 
+def lines_of(line):
+    """What the palette lists, as `name (note)`."""
+    return line.split(" lines=")[1].split(": ", 1)[1].split(" toast=")[0].split("; ") if " lines=" in line else []
+
+
+def look_for(text):
+    return ["key cmd+k", "idle", f"type {text}", "idle"]
+
+
+def finds_columns():
+    """⌘K finds a column by its name, and Return stands on it, however far to the right it is."""
+    d = Desk("columns")
+    with sqlite3.connect(d.path) as db:
+        db.executescript(f"""CREATE TABLE wide ({", ".join(f"c{i} TEXT" for i in range(60))}, "Work Email" TEXT); INSERT INTO wide ("Work Email") VALUES ('far@example.com');
+            CREATE TABLE empty (a TEXT, {", ".join(f"d{i} TEXT" for i in range(60))}, zip TEXT); CREATE TABLE email_log (id INTEGER); CREATE VIEW stale AS SELECT gone FROM nowhere;""")
+        for i in range(20):
+            db.execute(f"CREATE TABLE part_{i} (id INTEGER, sku TEXT)")
+    said = d.play(*look_for("email"), "say", *keys("down", "enter"), "idle", "say", *look_for("work em"), *keys("enter"), "idle", "say",
+                  *look_for("zip"), *keys("enter"), "idle", "say", *look_for("customers.email"), "say", "key esc", "key cmd+p", "type email", "idle", "say", "key esc")
+    # A view that no longer works does not hide the others.
+    assert [x.strip(" ;") for x in lines_of(said[0])][:3] == ["email_log (table)", "email (customers)", "Work Email (wide)"], said[0]
+    assert "tab=customers" in said[1] and "at=0,2" in said[1] and "cell=person1@example.com" in said[1], said[1]
+    assert "tab=wide" in said[2] and "at=0,60" in said[2] and "cell=far@example.com" in said[2], said[2]
+    assert "tab=empty rows=0" in said[3] and "at=0,61" in said[3], said[3]
+    assert "lines=1:" in said[4] and "email (customers)" in said[4], said[4]
+    assert "lines=1:" in said[5] and "email_log" in said[5], said[5]
+
+
+def groups_columns():
+    """A name that many tables have is one line, which opens the list of them."""
+    d = Desk("groups")
+    with sqlite3.connect(d.path) as db:
+        for i in range(20):
+            db.execute(f"CREATE TABLE part_{i} (id INTEGER, sku TEXT)")
+    said = d.play(*look_for("sku"), "say", "key enter", "idle", "say", "type part_7", "say", "key enter", "idle", "say")
+    assert lines_of(said[0])[0].startswith("sku (20 tables)") and "part_" not in said[0].split("lines=")[1], said[0]
+    assert "lines=20:" in said[1] and "part_0 (TEXT)" in said[1], said[1]
+    assert "lines=2: part_7 (TEXT); part_17 (TEXT)" in said[2], said[2]
+    assert "tab=part_7" in said[3] and "at=0,1" in said[3], said[3]
+
+
+def types_columns():
+    """⌥Return puts a column's name into the query, in quotes when it needs them, and is Return anywhere else."""
+    d = Desk("typed")
+    with sqlite3.connect(d.path) as db:
+        db.execute('CREATE TABLE odd ("Unit Price" REAL, "order" TEXT)')
+    said = d.play(*spell("select "), *look_for("unit"), "key opt+enter", "idle", "say", "type ,", *look_for("odd.order"), "key opt+enter", "say", "type ,", *look_for("placed"), "key opt+enter", "say",
+                  *look_for("New query"), "key opt+enter", "idle", "say")
+    assert sql_of(said[0]) == 'select "Unit Price"' and "palette" not in said[0], said[0]
+    assert sql_of(said[1]) == 'select "Unit Price","order"', said[1]
+    assert sql_of(said[2]) == 'select "Unit Price","order",placed', said[2]
+    assert "tabs=2" in said[3], said[3]
+
+
+def columns_stay_fresh():
+    """Columns made or changed since are found."""
+    d = Desk("fresh")
+    said = d.play(*look_for("barcode"), "say", "key esc", *run("alter table products add column barcode text"), *look_for("barcode"), "say", "key esc", "wait 50", "say")
+    assert "Nothing found" in said[0], said[0]
+    assert "barcode (products)" in said[1], said[1]
+    with sqlite3.connect(d.path) as db:
+        db.execute("ALTER TABLE products ADD COLUMN colour TEXT")
+    said = d.play(*look_for("zzz"), "key esc", "key cmd+r", "idle", *look_for("colour"), "say")
+    assert "colour (products)" in said[0], said[0]
+
+
 def closed_port():
     said = Desk("closed").play("say", open=["postgres://me@127.0.0.1:9/shop"])
     assert "up=false" in said[0] and "Nothing is listening" in said[0], said
@@ -436,7 +502,7 @@ def try_one(case):
 
 
 cases = [edit_waits, edit_saves, edit_undone, delete_row, failed_batch, drop_asks, drop_agreed, wide_delete_asks, production_asks, read_only,
-         paging, mistakes, several, imports, backs_up, restores, plain_sql_is_no_backup, exports, exports_excel, excel_from_a_query, export_stops, structure, comes_back, keeps_no_password, asks_an_agent, switches, long_list, list_opens, list_taken, list_stays_away, closed_port, broken_file, shapes_index, map_file_opens, newer_told, newer_quiet, newer_off]
+         paging, mistakes, several, imports, backs_up, restores, plain_sql_is_no_backup, exports, exports_excel, excel_from_a_query, export_stops, structure, comes_back, keeps_no_password, asks_an_agent, switches, long_list, list_opens, list_taken, list_stays_away, finds_columns, groups_columns, types_columns, columns_stay_fresh, closed_port, broken_file, shapes_index, map_file_opens, newer_told, newer_quiet, newer_off]
 if len(sys.argv) > 1:
     cases = [c for c in cases if c.__name__ in sys.argv[1:]]
 with ThreadPoolExecutor(4) as pool:
