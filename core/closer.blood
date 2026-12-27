@@ -40,8 +40,9 @@ priv const TWIG_DEEP: u64 = 40
 pub fn closer_of(e: Engine, type_name: str, kind: u8, raw: [u8]) -> Closer {
     if raw.len() < 2 || kind == NULL || kind == NUMBER || kind == BOOL { return .Plain }
     if kind == BYTES {
+        if raw[0] != '0' || raw[1] != 'x' { return .Plain }
         let word = bytes_word(raw)
-        let n = if raw.len() > 2 && raw[0] == '0' && raw[1] == 'x' { (raw.len() - 2) / 2 } else { raw.len() }
+        let n = (raw.len() - 2) / 2
         return if is_photo(word) { .Photo { word, n } } else { .Raw { word, n } }
     }
     if raw.len() > CLOSER_MOST { return .Plain }

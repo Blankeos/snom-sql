@@ -126,7 +126,7 @@ pub fn sheet_foot(mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
 pub fn code_box(mut v: ui.View<Msg>, a: App, key: str, text: str, w: f32, most: f32) {
     let l: view Look = a.look
     let size = a.store.settings.size.to_f32()
-    let wide = std.num.max<u64>(((w - 26.0) / (size * a.cell)).to_u64(), 10)
+    let wide = std.num.max<u64>(((w - S4 * 2.0) / (size * a.cell)).to_u64(), 10)
     let s = Script.of(wrap_code(text, wide))
     let tall = std.num.min<f32>(s.lines.len().to_f32() * (size * 1.6).round() + 28.0, most)
     v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: tall }, style: v.style(ui.Style { bg: .Some(l.hush), radius: l.r2, clip_children: true }) }) { mut v => draw_code(mut v, a, "text", s.text, w, tall) }
@@ -140,14 +140,17 @@ pub fn wrap_code(text: str, wide: u64) -> str {
         if !first { out.push_byte('\n') }
         first = false
         let rest: str = "${whole_line}"
-        while rest.len() > wide {
-            let cut = rest.floor_char_boundary(wide)
+        // What is carried over starts two spaces in, which leaves it less room.
+        let room = wide
+        while rest.len() > room {
+            let cut = rest.floor_char_boundary(room)
             let k = cut
             while k > cut / 2 && rest.byte(k) != ' ' { k -= 1 }
             if k <= cut / 2 { k = std.num.max<u64>(cut, 1) }
             out.push_str(rest[0..k])
             out.push_str("\n  ")
             rest = rest[k..rest.len()].trim_start().clone()
+            room = std.num.max<u64>(wide, 8) - 2
         }
         out.push_str(rest)
     }
@@ -368,7 +371,7 @@ pub fn draw_menus(mut v: ui.View<Msg>, a: App) {
             let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
             let table = t.kind is .Table
             let free = a.locked().len() == 0
-            popup(mut v, l, "menu", std.num.min<f32>(x, a.w - 240.0), std.num.max<f32>(std.num.min<f32>(y, a.h - (if free { 350.0 } else { 230.0 }) - (if t.shape_here() { 95.0 } else { 0.0 })), 40.0), 220.0, 400.0, move close) { mut v =>
+            popup(mut v, l, "menu", std.num.min<f32>(x, a.w - 240.0), std.num.max<f32>(std.num.min<f32>(y, a.h - (if free { 350.0 } else { 230.0 }) - (if t.shape_here() { 95.0 } else { 0.0 })), 40.0), 220.0, 460.0, move close) { mut v =>
                 menu_item(mut v, l, 0, "Whole value", "Space", false, .OpenValue)
                 if table && t.width() > t.grid.col && t.shape is .Some(s) && s.bond_at(t.results[t.at].rows.cols[t.grid.col].name) is .Some(b) { menu_item(mut v, l, 1, fit(mut v, "Go to ${b.table}", face(BODY, ui.FACE_REGULAR), 140.0), "⌘↩", false, .Follow) }
                 if table { menu_item(mut v, l, 2, "Only rows like this", "", false, .FilterByCell) }

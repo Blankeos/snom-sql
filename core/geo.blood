@@ -1054,7 +1054,9 @@ priv fn read_cell(e: Engine, type_name: str, kind: u8, raw: [u8]) -> Option<Geo>
     let known = geo_type(e, type_name)
     let globe = known && bare_type(type_name).starts_with("geography")
     let c = raw[0]
-    if kind == BYTES || c == '0' {
+    // An edit not yet saved is in words, even where the database keeps bytes.
+    let words = (c == '{' || c >= 'A' && c <= 'Z') && !(raw[1] >= '0' && raw[1] <= '9')
+    if c == '0' || kind == BYTES && !words {
         // The smallest shape is a point, five bytes and two numbers, or one with nothing in it where shapes are all there is.
         if raw.len() < (if known { 18 } else { 28 }) { return .None }
         // A picture or a document is not unpacked only to learn that it is no shape.
