@@ -1,0 +1,55 @@
+namespace snom
+
+priv fn places(cells: Vec<str>) -> Rows {
+    let r = Rows.new([Column { name: "id", kind: NUMBER }, Column { name: "where" }])
+    for i in 0..cells.len() { r.put_str(NUMBER, "$i"); if cells[i] == "" { r.put_null() } else { r.put_str(TEXT, cells[i]) } }
+    r
+}
+
+test "a column of shapes is found by what is in it" {
+    let r = places(["", "POINT(1 2)", "LINESTRING(0 0,4 4)"])
+    let a = r.survey(.Postgres, 0)
+    assert a.len() == 1 && a[0].col == 1 && a[0].rows.len() == 2 && a[0].plain
+    assert r.maps[0].says_of(0) == "" && r.maps[0].says_of(1) == "Point 1, 2" && r.maps[0].says_of(2) == "Line, 2 points"
+    assert r.maps[0].thumb_of(1).len() == 0 && r.maps[0].thumb_of(2).len() == 6
+    let not = places(["POINT(1 2)", "Point of sale"])
+    assert not.survey(.Postgres, 0).is_empty() && not.maps.is_empty()
+}
+
+test "pages join up, whichever had shapes" {
+    let one = places(["", ""])
+    let two = places(["SRID=4326;POINT(122.56 10.72)"])
+    let atlas = Atlas { col: 1 }
+    for a in one.survey(.Postgres, 0) { atlas.join(a) }
+    for a in two.survey(.Postgres, 2) { atlas.join(a) }
+    one.append(two)
+    assert one.maps.len() == 1 && one.maps[0].says_of(1) == "" && one.maps[0].says_of(2) == "Point 122.56, 10.72"
+    assert atlas.rows.len() == 1 && atlas.rows[0].row == 2 && !atlas.plain
+}
+
+test "edges go one way and holes the other, however they were drawn" {
+    for t in ["POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))", "POLYGON((0 0,0 4,4 4,4 0,0 0),(1 1,1 2,2 2,2 1,1 1))"] {
+        let a = Atlas { col: 0 }
+        a.add(0, read_wkt(t)?)
+        let turns: Vec<bool> = []
+        let from: u64 = 0
+        for p in a.parts {
+            let s: f64 = 0.0
+            for i in from..p.end - 1 { s = s + a.xy[i * 2] * a.xy[i * 2 + 3] - a.xy[i * 2 + 2] * a.xy[i * 2 + 1] }
+            turns.push(s > 0.0)
+            from = p.end
+        }
+        assert turns == [true, false]
+        assert a.parts[0].kind == PART_EDGE && a.parts[1].kind == PART_HOLE
+    }
+}
+
+test "a shape that is nowhere is counted and not drawn" {
+    let a = Atlas { col: 0 }
+    a.add(0, read_wkt("SRID=4326;POINT(1 2)")?)
+    a.add(1, read_wkt("SRID=4326;POINT(1000 2)")?)
+    a.add(2, read_wkt("SRID=2154;POINT(1 2)")?)
+    a.add(3, read_wkt("SRID=3857;POINT(13643316.79 1200368.9)")?)
+    a.add(4, read_wkt("SRID=4326;POINT EMPTY")?)
+    assert a.rows.len() == 2 && a.lost == 2 && a.found == 5
+}

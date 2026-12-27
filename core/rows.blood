@@ -32,6 +32,8 @@ pub struct Rows {
     kinds: Vec<u8> = []
     /// There was more, and it was left behind because of the row limit.
     more: bool = false
+    /// The columns that hold shapes, found once when the rows arrive. Most results have none.
+    maps: Vec<GeoCol> = []
 }
 
 pub fn Rows.new(move cols: Vec<Column>) -> Rows { Rows { cols } }
@@ -102,6 +104,7 @@ pub fn Rows.column(r: Rows, name: str) -> Option<u64> {
 /// Adds the rows of `more` under these. Both must have the same columns.
 pub fn Rows.append(mut r: Rows, more: Rows) {
     if more.cols.len() != r.cols.len() { return }
+    r.join_maps(more)
     let base = r.text.len()
     r.text.push_bytes(more.text.view_of())
     for e in more.ends { r.ends.push(base + e) }
