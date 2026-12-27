@@ -146,7 +146,7 @@ pub fn file_rows(f: Format, r: Rows, from: u64, end: u64, first: bool, e: Engine
                     if kind == NULL { out.push_str("NULL") } else if kind == NUMBER && json_number(t) { out.push_str(t) }
                     else if kind == BYTES && t.starts_with("0x") && e.traits().speech is .MySql | .Tds { out.push_str(t) }
                     else if kind == BYTES && t.starts_with("0x") && e.traits().speech is .Pg { out.push_str("'\\x${t[2..t.len()]}'") }
-                    else if kind == BYTES && t.starts_with("0x") && e.traits().speech is .Sqlite | .Hrana | .Duck { out.push_str("X'${t[2..t.len()]}'") }
+                    else if kind == BYTES && t.starts_with("0x") && e.traits().speech is .Sqlite | .Hrana | .D1 | .Duck { out.push_str("X'${t[2..t.len()]}'") }
                     else { out.push_str(e.literal(t)) }
                 }
                 out.push_str(if k % 100 == 99 || i + 1 == end { ");\n" } else { "),\n" })

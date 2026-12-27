@@ -36,3 +36,11 @@ test "a unique index stands in for a missing primary key only when it has no NUL
     s.indexes.push(Index { name: "y", cols: ["b"], unique: true })
     assert s.keys() == ["b"]
 }
+
+test "D1 looks for parts of a text without a pattern" {
+    let fields: Vec<Field> = [Field { name: "t", type_name: "TEXT" }]
+    let ask = Ask { thing: Thing { name: "x" }, filters: [Filter { col: "t", op: .Has, text: "50%" }, Filter { col: "t", op: .Ends, text: "z" }], limit: 10 }
+    let o = ask.order(.D1, fields, [])
+    assert o.sql.contains("instr(lower(CAST(\"t\" AS TEXT)), lower(?)) > 0 AND substr(lower(CAST(\"t\" AS TEXT)), -length(?)) = lower(?)")
+    assert o.args == [.Some("50%"), .Some("z"), .Some("z")]
+}

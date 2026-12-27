@@ -1,0 +1,366 @@
+/// Cloudflare D1, over its HTTP API: SQLite's language, one request for each question.
+///
+/// Every request is a transaction of its own, and none stays open between two. The API writes numbers the way
+/// JavaScript keeps them, so whole ones past 2^53 arrive rounded and infinite ones as null. What this app asks for
+/// itself comes back as text where that could happen, and a typed question is asked again when it did.
+namespace snom
+
+pub struct D1Db {
+    priv web: Web
+    priv token: str
+    priv account: str
+    priv base: str
+    /// What the database is called in its account.
+    name: str = ""
+}
+
+/// Where a token for the API is made.
+pub const D1_TOKENS: str = "https://dash.cloudflare.com/?to=/:account/api-tokens"
+priv const D1_NEEDS: str = "The token needs the account permission D1: Read, or D1: Edit to change things."
+
+/// How a number that JSON would spoil is told from a text: a letter no font has, then the number.
+priv const D1_MARK: str = "\u{E000}"
+/// The most values D1 takes beside a statement.
+priv const D1_SLOTS: u64 = 100
+
+/// One database of an account.
+@derive(Eq, Show)
+pub struct D1Base { name: str, id: str }
+
+/// Connects to an account, whatever database is chosen.
+priv fn d1_account(p: Profile, token: str) -> D1Db needs { Line } fails { Fault } {
+    let account = std.text.ascii_lower_str(p.user.trim())
+    if account.len() == 0 { fail Fault { text: "The account ID is missing", hint: "It is in the address of the dashboard: dash.cloudflare.com/ACCOUNT", gone: true } }
+    if !is_account(account) { fail Fault { text: "That is not an account ID", hint: "It has 32 letters and digits, and is in the address of the dashboard: dash.cloudflare.com/ACCOUNT", gone: true } }
+    if token.trim().len() == 0 { fail Fault { text: "The API token is missing", hint: D1_NEEDS, gone: true } }
+    let web = Web.open(if p.host.len() > 0 { p.host.clone() } else { "api.cloudflare.com" }, if p.port == 0 { 443 } else { p.port }, p.secure)?
+    D1Db { web, token: token.trim().clone(), account, base: "" }
+}
+
+/// The databases of an account, for choosing one.
+pub fn d1_bases(p: Profile, token: str) -> Vec<D1Base> needs { Line } fails { Fault } {
+    let d = d1_account(p, token)?
+    let got: Result<Vec<D1Base>, Fault> = try { .Ok(d.bases("")?) } catch { f => .Err(f) }
+    d.close()
+    match move got { .Ok(all) => all, .Err(f) => fail f }
+}
+
+pub fn D1Db.open(p: Profile, token: str) -> D1Db needs { Line } fails { Fault } {
+    let d = d1_account(p, token)?
+    errdefer d.close()
+    let want = p.database.trim().clone()
+    if is_uuid(want) {
+        let raw = d.call("GET", "/${want}", "")?
+        let b: [u8] = raw.view_of()
+        d.base = want
+        if skim_field(b, skim(b)?, "result")? is .Some(r) { d.name = skim_word(b, r, "name")? }
+        return d
+    }
+    let all = d.bases(want)?
+    let same = all.filter { x => x.name == want }
+    if same.len() == 1 || want.len() == 0 && all.len() == 1 {
+        let one = if want.len() == 0 { all[0].clone() } else { same[0].clone() }
+        d.base = one.id
+        d.name = one.name
+        return d
+    }
+    if want.len() > 0 { fail Fault { text: "There is no database called ${want} in this account", gone: true } }
+    if all.is_empty() { fail Fault { text: "This account has no D1 databases yet", gone: true } }
+    fail Fault { text: "Which database?", hint: "This account has ${all.len()} of them.", gone: true }
+}
+
+pub fn D1Db.close(move d: D1Db) needs { Line } { d.web.close() }
+
+/// Every database whose name has `like` in it, sorted.
+priv fn D1Db.bases(mut d: D1Db, like: str) -> Vec<D1Base> needs { Line } fails { Fault } {
+    let out: Vec<D1Base> = []
+    let page: u64 = 1
+    while true {
+        let raw = d.call("GET", "?page=${page}&per_page=1000${if like.len() > 0 { "&name=${percent_encode(like)}" } else { "" }}", "")?
+        let b: [u8] = raw.view_of()
+        let all = skim(b)?
+        let n: u64 = 0
+        if skim_field(b, all, "result")? is .Some(list) { for x in skim_list(b, list)? { n += 1; out.push(D1Base { name: skim_word(b, x, "name")?, id: skim_word(b, x, "uuid")? }) } }
+        let total = if skim_field(b, all, "result_info")? is .Some(i) { whole(skim_word(b, i, "total_count")?) ?? 0 } else { 0 }
+        if n == 0 || out.len() >= total { break }
+        page += 1
+    }
+    out.sort_by { a, b => std.text.ascii_lower_str(a.name).cmp(std.text.ascii_lower_str(b.name)) }
+    out
+}
+
+pub fn D1Db.names(mut d: D1Db) -> Vec<str> needs { Line } fails { Fault } {
+    let out: Vec<str> = []
+    for x in d.bases("")? { out.push(x.name.clone()) }
+    out
+}
+
+/// One request. `path` comes after the account's databases.
+priv fn D1Db.call(mut d: D1Db, method: str, path: str, body: str) -> std.bytes.Bytes needs { Line } fails { Fault } {
+    let fields: Vec<(str, str)> = [("Authorization", "Bearer ${d.token}"), ("Content-Type", "application/json")]
+    let h = d.web.ask(method, "/client/v4/accounts/${d.account}/d1/database${path}", fields, body)?
+    let raw = d.web.all()?
+    let b: [u8] = raw.view_of()
+    let fine = h.status >= 200 && h.status < 300 && (try { skim_word(b, skim(b)?, "success")? == "true" } catch { Fault { .. } => false })
+    if fine { return raw }
+    fail d1_fault(h.status, std.text.from_utf8_lossy(b), h.field("Retry-After"))
+}
+
+/// Sends statements as one transaction and gives back the whole answer.
+priv fn D1Db.send(mut d: D1Db, orders: Vec<Order>, reads: bool) -> std.bytes.Bytes needs { Line } fails { Fault } {
+    try { d.call("POST", "/${d.base}/raw", d1_body(orders))? } catch {
+        f => {
+            // Nothing can call a request back once Cloudflare has it.
+            if f.text == "Stopped" { fail Fault { text: "Stopped", hint: if reads { "" } else { "Cloudflare may finish it all the same." } } }
+            if f.gone && !reads && f.code.len() == 0 { f.hint = "The answer never came, so it may have been done all the same. Look before trying again." }
+            fail f
+        }
+    }
+}
+
+pub fn d1_body(orders: Vec<Order>) -> str {
+    let s = "{\"batch\":["
+    for i in 0..orders.len() {
+        if i > 0 { s.push(",") }
+        let o: view Order = orders[i]
+        let many = o.args.len() > D1_SLOTS
+        s.push("{\"sql\":")
+        push_json_text(mut s, if many { o.preview(.D1) } else { o.sql.clone() })
+        s.push(",\"params\":[")
+        // As text, so that no digit is lost on the way there either.
+        if !many { for k in 0..o.args.len() { if k > 0 { s.push(",") }; match o.args[k] { .None => s.push("null"), .Some(t) => push_json_text(mut s, t) } } }
+        s.push("]}")
+    }
+    s.push("]}")
+    s
+}
+
+/// The answers to a batch, in order.
+priv fn d1_answers(b: [u8]) -> Vec<Bit> fails { Fault } { if skim_field(b, skim(b)?, "result")? is .Some(list) { skim_list(b, list)? } else { [] } }
+
+/// A number out of what D1 says about a statement.
+priv fn d1_meta(b: [u8], answer: Bit, name: str) -> u64 fails { Fault } { if skim_field(b, answer, "meta")? is .Some(m) { whole(skim_word(b, m, name)?) ?? 0 } else { 0 } }
+
+/// Whether digits stand for a whole number that JavaScript cannot tell from its neighbours.
+pub fn d1_rough(digits: [u8]) -> bool {
+    let from: u64 = if digits.len() > 0 && digits[0] == '-' { 1 } else { 0 }
+    let n = digits.len() - from
+    for i in from..digits.len() { if digits[i] < '0' || digits[i] > '9' { return false } }
+    n > 16 || n == 16 && std.text.from_utf8_lossy(digits[from..]) > "9007199254740991"
+}
+
+/// Puts an answer into the grid. True when a number in it arrived rounded; `mark` says so in the cell.
+pub fn d1_rows(b: [u8], answer: Bit, fields: Vec<Field>, limit: u64, mark: bool, mut got: Outcome) -> bool fails { Fault } {
+    let .Some(r) = skim_field(b, answer, "results")? else { return false }
+    let cols: Vec<Column> = []
+    if skim_field(b, r, "columns")? is .Some(list) {
+        for x in skim_list(b, list)? {
+            let c = Column { name: skim_text(b, x) }
+            for f in fields { if f.name == c.name { c.kind = f.kind; c.type_name = f.type_name.clone(); break } }
+            cols.push(c)
+        }
+    }
+    let width = cols.len()
+    got.rows = Rows.new(cols)
+    let rough = false
+    if width == 0 { return false }
+    let seen: Vec<u8> = Vec.filled(width, NULL)
+    if skim_field(b, r, "rows")? is .Some(list) {
+        for row in skim_list(b, list)? {
+            if limit > 0 && got.rows.count() >= limit { got.rows.more = true; break }
+            let cells = skim_list(b, row)?
+            for i in 0..width {
+                if i >= cells.len() { got.rows.put_null(); continue }
+                let x = cells[i]
+                let own = got.rows.cols[i].kind
+                match b[x.from] {
+                    'n' => got.rows.put_null()
+                    '"' => {
+                        let t = skim_text(b, x)
+                        if t.starts_with(D1_MARK) { got.rows.put_str(NUMBER, t[D1_MARK.len()..].clone()) }
+                        else { got.rows.put_str(if own == NUMBER || own == BYTES { TEXT } else { own }, t) }
+                    }
+                    '[' => got.rows.put_bytes(d1_blob(b[x.from..x.to]).view_of())
+                    _ => {
+                        let digits = b[x.from..x.to]
+                        let bad = d1_rough(digits)
+                        if bad { rough = true }
+                        if bad && mark { got.rows.put_str(NUMBER, "≈ ${std.text.from_utf8_lossy(digits)}") } else { got.rows.put(NUMBER, digits) }
+                    }
+                }
+                let k = got.rows.kinds[got.rows.kinds.len() - 1]
+                if k != NULL { seen[i] = if seen[i] == NULL || seen[i] == k { k } else { TEXT } }
+            }
+        }
+    }
+    // The API names no types, so a column is what is in it.
+    if fields.is_empty() { for i in 0..width { if seen[i] != NULL { got.rows.cols[i].kind = seen[i] } } }
+    rough
+}
+
+/// `[0,255]` as its bytes.
+priv fn d1_blob(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n: u64 = 0
+    let any = false
+    for c in b {
+        if c >= '0' && c <= '9' { n = n * 10 + (c - '0').to_u64(); any = true } else if any { out.push((n & 255).to_u8()); n = 0; any = false }
+    }
+    out
+}
+
+/// The same rows, with every number that JSON would spoil as marked text.
+pub fn d1_exactly(sql: str, names: Vec<str>) -> str {
+    let heads: Vec<str> = []
+    let reads: Vec<str> = []
+    for i in 0..names.len() {
+        let c = "c${i}"
+        heads.push(c.clone())
+        reads.push("CASE typeof(${c}) WHEN 'integer' THEN iif(${c} BETWEEN -9007199254740991 AND 9007199254740991, ${c}, '${D1_MARK}' || ${c}) WHEN 'real' THEN iif(abs(${c}) = 9e999 OR abs(${c}) < 1e15 AND ${c} = CAST(${c} AS INTEGER), '${D1_MARK}' || ${c}, ${c}) ELSE ${c} END AS ${Engine.D1.ident(names[i])}")
+    }
+    // A comment at the end must not take the bracket with it.
+    "WITH snom_x(${std.text.join(heads, ", ")}) AS (\n${sql}\n) SELECT ${std.text.join(reads, ", ")} FROM snom_x"
+}
+
+/// One page of a table, whose columns are known, so its numbers are asked for exactly at once.
+pub fn D1Db.exact(mut d: D1Db, o: Order, fields: Vec<Field>) -> Outcome needs { Line } fails { Fault } {
+    if fields.is_empty() { return d.run(o.sql, o.args, 0)? }
+    let names: Vec<str> = []
+    for f in fields { names.push(f.name.clone()) }
+    let got = Outcome { sql: o.sql.clone() }
+    let raw = d.send([Order { sql: d1_exactly(o.sql, names), args: o.args.clone() }], true)?
+    let b: [u8] = raw.view_of()
+    let all = d1_answers(b)?
+    if all.is_empty() { fail Fault.odd("an answer without a result") }
+    let _ = d1_rows(b, all[0], fields, 0, false, mut got)?
+    got.note = d1_read(d1_meta(b, all[0], "rows_read")?)
+    got
+}
+
+/// D1 bills the rows a statement looks at, which can be many more than it gives.
+priv fn d1_read(n: u64) -> str { if n == 0 { "" } else { "${n} ${if n == 1 { "row" } else { "rows" }} read" } }
+
+pub fn D1Db.several(mut d: D1Db, all: Vec<str>) -> Vec<Outcome> needs { Line } fails { Fault } {
+    let orders: Vec<Order> = []
+    for sql in all { orders.push(Order { sql: sql.clone() }) }
+    let raw = d.send(orders, true)?
+    let b: [u8] = raw.view_of()
+    let out: Vec<Outcome> = []
+    for x in d1_answers(b)? { let got = Outcome {}; let _ = d1_rows(b, x, [], 0, true, mut got)?; out.push(got) }
+    if out.len() != all.len() { fail Fault.odd("${out.len()} answers to ${all.len()} questions") }
+    out
+}
+
+pub fn D1Db.run(mut d: D1Db, sql: str, args: Vec<Option<str>>, limit: u64) -> Outcome needs { Line } fails { Fault } {
+    let got = Outcome { sql: sql.clone() }
+    let first = first_word(sql)
+    if first.len() == 0 { return got }
+    if first == "begin" || first == "commit" || first == "end" || first == "rollback" || first == "savepoint" || first == "release" {
+        fail Fault { text: "D1 keeps no transaction open between statements", hint: "Each one is saved as it runs. Changes made in a table are sent together: all of them are saved, or none." }
+    }
+    let reads = first == "select" || first == "values" || first == "with" || first == "explain" || first == "pragma"
+    let one = Order { sql: sql.clone(), args: args.clone() }
+    let raw = d.send([one], reads)?
+    let b: [u8] = raw.view_of()
+    let all = d1_answers(b)?
+    if all.is_empty() { fail Fault.odd("an answer without a result") }
+    let cost = d1_meta(b, all[0], "rows_read")?
+    // Only questions can be asked twice. What a change gives back cannot, so there the cell says it is rounded.
+    let asks = first == "select" || first == "values" || first == "with"
+    let rough = d1_rows(b, all[0], [], limit, !asks, mut got)?
+    if rough && asks {
+        let names: Vec<str> = []
+        for c in got.rows.cols { names.push(c.name.clone()) }
+        let again: Option<std.bytes.Bytes> = try { .Some(d.send([Order { sql: d1_exactly(sql, names), args: args.clone() }], true)?) } catch { f => { if f.gone || f.text == "Stopped" { fail f }; .None } }
+        if again is .Some(more) {
+            let m: [u8] = more.view_of()
+            let two = d1_answers(m)?
+            if two.is_empty() { fail Fault.odd("an answer without a result") }
+            cost += d1_meta(m, two[0], "rows_read")?
+            let _ = d1_rows(m, two[0], [], limit, false, mut got)?
+        } else { let _ = d1_rows(b, all[0], [], limit, true, mut got)? }
+    }
+    if got.rows.cols.is_empty() {
+        if first == "insert" || first == "update" || first == "delete" || first == "replace" || first == "with" { got.changed = .Some(d1_meta(b, all[0], "changes")?) }
+        got.note = "Done"
+    } else { got.note = d1_read(cost) }
+    got
+}
+
+/// Fails, and with it the batch it is in, unless the statement before it changed exactly one row.
+priv const D1_ONE: str = "SELECT CASE WHEN changes() = 1 THEN 1 ELSE json_extract('{}', 'snom_changed_' || changes()) END"
+
+/// Everything in one batch, which D1 saves whole or not at all.
+pub fn D1Db.apply(mut d: D1Db, orders: Vec<Order>) -> u64 needs { Line } fails { Fault } {
+    if orders.is_empty() { return 0 }
+    let all: Vec<Order> = []
+    // Which of the answers belong to a change.
+    let ours: Vec<bool> = []
+    for o in orders {
+        all.push(Order { sql: o.sql.clone(), args: o.args.clone() })
+        ours.push(!o.single)
+        if o.single { all.push(Order { sql: D1_ONE }); ours.push(false) }
+    }
+    let raw = try { d.send(all, false)? } catch { f => { if after_word(f.text, "snom_changed_") is .Some(n) { fail not_one(n) }; f.at = 0; fail f } }
+    let b: [u8] = raw.view_of()
+    let total: u64 = 0
+    let got = d1_answers(b)?
+    for i in 0..std.num.min<u64>(got.len(), ours.len()) { total += if ours[i] { d1_meta(b, got[i], "changes")? } else if i > 0 && all[i].sql == D1_ONE { 1 } else { 0 } }
+    total
+}
+
+/// The number that follows `word`.
+priv fn after_word(text: str, word: str) -> Option<u64> {
+    let .Some((_, rest)) = cut_at(text, word) else { return .None }
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) >= '0' && rest.byte(end) <= '9' { end += 1 }
+    whole(rest[0..end].clone())
+}
+
+/// `near "selec": syntax error at offset 0: SQLITE_ERROR (extended: …)`
+priv fn d1_sql_fault(said: str) -> Fault {
+    let f = Fault { text: said.clone() }
+    if f.text.starts_with("D1_ERROR: ") { f.text = f.text[10..].clone() }
+    if cut_last(f.text, " (extended: ") is .Some((a, more)) && more.ends_with(")") { f.text = a.clone(); f.code = more[0..more.len() - 1].clone() }
+    if cut_last(f.text, ": SQLITE_") is .Some((a, word)) { f.text = a.clone(); if f.code.len() == 0 && word != "ERROR" { f.code = "SQLITE_${word}" } }
+    if cut_last(f.text, " at offset ") is .Some((a, n)) && whole(n) is .Some(k) { f.text = a.clone(); f.at = k + 1 }
+    let low = std.text.ascii_lower_str(f.text)
+    f.hint = if low.contains("pattern too complex") { "D1 takes patterns of at most 50 bytes. instr() finds longer texts." }
+        else if low.starts_with("not authorized") { "D1 does not allow this one." }
+        else if low.contains("too long") || low.contains("too big") || f.code == "SQLITE_TOOBIG" { "D1 takes statements of at most 100 KB, and texts, blobs and rows of at most 2 MB." }
+        else if low.contains("too many columns") { "D1 takes at most 100 columns." }
+        else if low.contains("overloaded") || low.contains("queued") { "A D1 database does one thing at a time. Try again in a moment." }
+        else if low.contains("maximum db size") || f.code == "SQLITE_FULL" { "A D1 database holds 10 GB, or 500 MB on the free plan." }
+        else if low.contains("timeout") || low.contains("timed out") || low.contains("time limit") { "D1 gives a statement 30 seconds." }
+        else { "" }
+    f
+}
+
+/// What a refusal by the API means. Messages never repeat the token.
+pub fn d1_fault(status: u64, body: str, wait: str) -> Fault {
+    let code = ""
+    let said = ""
+    try { let b: [u8] = body; if skim_field(b, skim(b)?, "errors")? is .Some(list) { for x in skim_list(b, list)? { code = skim_word(b, x, "code")?; said = skim_word(b, x, "message")?; break } } } catch { Fault { .. } => () }
+    let f = Fault { text: said.clone(), code: if code.len() > 0 { code.clone() } else { "${status}" } }
+    // The database itself speaks only through this one.
+    if code == "7500" || said.contains("SQLITE_") {
+        let x = d1_sql_fault(said)
+        if x.text.len() > 0 { return x }
+    }
+    if status == 429 {
+        f.text = "Cloudflare has had too many requests from this account"
+        f.hint = if whole(wait.trim()) is .Some(n) { "It takes them again in ${n} seconds." } else { "It takes 1,200 in five minutes, the dashboard's included. Try again a little later." }
+    } else if status == 401 || status == 403 || code == "10000" || code == "9109" {
+        f.text = if status == 403 && code != "9109" { "This token may not do that" } else { "Cloudflare did not accept the token" }
+        f.hint = "${D1_NEEDS} It must be for this account, and not have run out."
+        f.gone = true
+    } else if status == 413 || std.text.ascii_lower_str(said).contains("too large") {
+        f.text = "That is too much for one answer from D1"
+        f.hint = "Ask for fewer rows or columns, with a LIMIT."
+    } else if status == 404 && code != "7003" {
+        f.text = "There is no such database in this account"
+        f.gone = true
+    } else if status >= 500 && said.len() == 0 { f.text = "Cloudflare could not answer (${status})"; f.hint = "Try again in a moment." }
+    else if said.len() == 0 { f.text = "Cloudflare answered with status ${status}" }
+    f
+}

@@ -61,6 +61,14 @@ pub fn condition(e: Engine, filters: Vec<Filter>, fields: Vec<Field>, extra: str
             parts.push(match f.op { .Starts => "STARTS_WITH(${all}, ${one})", .Ends => "ENDS_WITH(${all}, ${one})", .Has => "STRPOS(${all}, ${one}) > 0", _ => "STRPOS(${all}, ${one}) = 0" })
             continue
         }
+        // D1 refuses patterns of more than 50 bytes. SQLite's LIKE and lower() overlook the same letters.
+        if e is .D1 && f.op is .Has | .HasNot | .Starts | .Ends {
+            let all = "lower(${as_text(e, name)})"
+            args.push(.Some(f.text.clone()))
+            if f.op is .Ends { args.push(.Some(f.text.clone())) }
+            parts.push(match f.op { .Starts => "instr(${all}, lower(?)) = 1", .Ends => "substr(${all}, -length(?)) = lower(?)", .Has => "instr(${all}, lower(?)) > 0", _ => "instr(${all}, lower(?)) = 0" })
+            continue
+        }
         match f.op {
             .Null => parts.push("${name} IS NULL")
             .NotNull => parts.push("${name} IS NOT NULL")

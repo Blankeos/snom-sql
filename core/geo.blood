@@ -1145,7 +1145,7 @@ pub fn Geo.stored(g: Geo, e: Engine, type_name: str, peer: str, packaged: bool) 
     }
     match e.traits().speech {
         .Click => g.tuples(type_name)?
-        .Sqlite | .Hrana => {
+        .Sqlite | .Hrana | .D1 => {
             let raw = from_hex(peer) ?? []
             let gp = raw.len() > 2 && raw[0] == 'G' && raw[1] == 'P'
             if peer.len() > 0 && !peer.starts_with("0x") { return g.ewkt() }

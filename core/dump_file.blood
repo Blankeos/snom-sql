@@ -147,7 +147,7 @@ priv fn oracle_owner(b: [u8]) -> Option<str> {
 
 /// The kind to take a text for when it does not say what it is: whatever text this database takes.
 pub fn plain_text_kind(e: Engine) -> Kind {
-    match e { .Postgres => .PgText, .MySql | .MariaDb | .TiDb => .MyText, .Sqlite | .LibSql => .LiteText, .Surreal => .Surql, _ => .None }
+    match e { .Postgres => .PgText, .MySql | .MariaDb | .TiDb => .MyText, .Sqlite | .LibSql | .D1 => .LiteText, .Surreal => .Surql, _ => .None }
 }
 
 /// A name for the file of a backup: the database and the day.

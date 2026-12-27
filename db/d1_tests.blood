@@ -1,0 +1,84 @@
+namespace snom
+
+priv fn answer(columns: str, rows: str) -> str { "{\"errors\":[],\"messages\":[],\"success\":true,\"result\":[{\"results\":{\"columns\":${columns},\"rows\":${rows}},\"success\":true,\"meta\":{\"changes\":0,\"rows_read\":2}}]}" }
+
+priv fn d1_told(columns: str, rows: str, mark: bool) -> (Outcome, bool) fails { Fault } {
+    let text = answer(columns, rows)
+    let b: [u8] = text
+    let got = Outcome {}
+    let rough = d1_rows(b, d1_answers(b)?[0], [], 0, mark, mut got)?
+    (got, rough)
+}
+
+test "a batch carries its values as text" {
+    assert d1_body([Order { sql: "SELECT ?", args: [.Some("9007199254740993"), .None] }, Order { sql: "SELECT \"é\"" }]) == "{\"batch\":[{\"sql\":\"SELECT ?\",\"params\":[\"9007199254740993\",null]},{\"sql\":\"SELECT \\\"é\\\"\",\"params\":[]}]}"
+}
+
+test "more values than D1 takes are written into the statement" {
+    let args: Vec<Option<str>> = []
+    let slots: Vec<str> = []
+    for i in 0..101u64 { args.push(.Some("v${i}")); slots.push("?") }
+    let body = d1_body([Order { sql: "SELECT ${std.text.join(slots, ", ")}", args }])
+    assert body.contains("'v100'") && body.contains("\"params\":[]")
+}
+
+test "cells of every kind" {
+    let (got, rough) = d1_told("[\"n\",\"x\",\"t\",\"b\",\"z\"]", "[[1,0.5,\"a\\nb\",[0,255],null],[-7,1e+300,\"\",[],null]]", false)?
+    assert !rough && got.rows.count() == 2
+    assert got.rows.cell(0, 0) == "1" && got.rows.cell(0, 2) == "a\nb" && got.rows.cell(0, 3) == "0x00ff" && got.rows.is_null(0, 4)
+    assert got.rows.cell(1, 1) == "1e+300" && got.rows.cell(1, 2) == "" && !got.rows.is_null(1, 2) && got.rows.cell(1, 3) == "0x"
+    assert got.rows.cols[0].kind == NUMBER && got.rows.cols[2].kind == TEXT && got.rows.cols[3].kind == BYTES
+}
+
+test "columns with one name stay apart" {
+    let (got, _) = d1_told("[\"id\",\"id\"]", "[[1,2]]", false)?
+    assert got.rows.width() == 2 && got.rows.cell(0, 1) == "2"
+}
+
+test "digits JavaScript cannot keep are noticed" {
+    assert !d1_rough("9007199254740991") && !d1_rough("-9007199254740991") && !d1_rough("12345678.901234567") && !d1_rough("1e+21")
+    assert d1_rough("9007199254740992") && d1_rough("-9007199254740992") && d1_rough("9223372036854776000")
+    let (plain, rough) = d1_told("[\"n\"]", "[[9223372036854776000]]", false)?
+    assert rough && plain.rows.cell(0, 0) == "9223372036854776000"
+    let (marked, _) = d1_told("[\"n\"]", "[[9223372036854776000]]", true)?
+    assert marked.rows.cell(0, 0) == "≈ 9223372036854776000"
+}
+
+test "what came back as marked text is a number" {
+    let (got, _) = d1_told("[\"n\",\"t\"]", "[[\"\u{E000}9223372036854775807\",\"9223372036854775807\"],[\"\u{E000}-Inf\",\"x\"]]", false)?
+    assert got.rows.cell(0, 0) == "9223372036854775807" && got.rows.kind(0, 0) == NUMBER && got.rows.kind(0, 1) == TEXT
+    assert got.rows.cell(1, 0) == "-Inf"
+}
+
+test "asking exactly keeps names and a comment at the end" {
+    let sql = d1_exactly("SELECT 1 -- one", ["a \"b\"", "c"])
+    assert sql.starts_with("WITH snom_x(c0, c1) AS (\nSELECT 1 -- one\n) SELECT ")
+    assert sql.contains("AS \"a \"\"b\"\"\"") && sql.ends_with("AS \"c\" FROM snom_x")
+}
+
+priv fn d1_refused(status: u64, code: str, said: str) -> Fault { d1_fault(status, "{\"errors\":[{\"code\":${code},\"message\":${json_text(said)}}],\"result\":null,\"success\":false}", "") }
+
+test "what the database says, without its jargon" {
+    let f = d1_refused(400, "7500", "near \"selec\": syntax error at offset 0: SQLITE_ERROR")
+    assert f.text == "near \"selec\": syntax error" && f.at == 1 && f.code == "" && !f.gone
+    let u = d1_refused(400, "7500", "UNIQUE constraint failed: t.id: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_PRIMARYKEY)")
+    assert u.text == "UNIQUE constraint failed: t.id" && u.code == "SQLITE_CONSTRAINT_PRIMARYKEY"
+    assert d1_refused(400, "7500", "LIKE or GLOB pattern too complex: SQLITE_ERROR").hint.contains("50 bytes")
+    assert d1_refused(400, "7500", "D1 DB is overloaded. Requests queued for too long.").hint.contains("one thing at a time")
+}
+
+test "what the API refuses, and why" {
+    let token = d1_refused(401, "10000", "Authentication error")
+    assert token.gone && token.text == "Cloudflare did not accept the token" && token.hint.contains("D1: Read")
+    assert d1_refused(403, "10000", "Authentication error").text == "This token may not do that"
+    assert d1_refused(404, "7404", "The database x could not be found").text == "There is no such database in this account"
+    assert d1_fault(429, "", "42").hint == "It takes them again in 42 seconds."
+    assert d1_fault(429, "", "").hint.contains("1,200")
+    assert d1_fault(413, "", "").hint.contains("LIMIT")
+    assert d1_fault(502, "<html>", "").text == "Cloudflare could not answer (502)"
+}
+
+test "the count in a refused batch" {
+    assert after_word("bad JSON path: 'snom_changed_12': SQLITE_ERROR", "snom_changed_") == .Some(12)
+    assert after_word("no such table: x", "snom_changed_") is .None
+}
