@@ -38,19 +38,56 @@ Each connection has two lanes, so a slow query never blocks browsing.
 - `--probe URL` runs one driver through everything it claims. An engine counts as done when that passes on a real server. What was not tried on one is marked in the connection form and in [databases.md](databases.md).
 - `scripts/play STEPS SHOTS [URL or file]` plays keys and clicks off screen and saves pictures. It uses a settings folder of its own and never touches the Keychain. Between `film on` and `film off` it saves sixty pictures for every second, one for each step.
 - `scripts/e2e` does that for the things that must not go wrong, then looks at the data.
+- `scripts/speed` makes up large tables and times the grid on them. See [Speed](#speed).
 
 ## Speed
 
-A release build on an Apple M6, December 2026:
+A release build on a Mac mini with an Apple M6 and 16 GB, December 2026:
 
 | | |
 | --- | --- |
 | Launch to a window with a database open | about 0.1 s |
-| Memory with a table open | about 110 MB |
+| Memory with a table open | about 90 MB |
 | Idle | about 0.1 % of one core |
-| Scrolling a result of 1,000,000 rows | 1.6 ms a picture, 3.7 ms at the 99th percentile |
-| Memory with those rows held | 320 MB |
 | The app on disk | 8.2 MB, 0.5 MB of it coast |
+
+A whole result in the grid, from SQLite. A cell is a number, a few words, an amount, a time or a flag, and some are NULL. Pictures are in milliseconds: the middle one, and the slowest of a hundred. A display of 120 Hz leaves 8.3 for each.
+
+| Rows x columns | Down | Across | At the last column | Query to rows in view | Memory | Select all and copy |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1,000 x 10 | 1.2, 2.7 | 1.0, 2.3 | 1.2, 2.7 | 11 ms | 89 MB | 4 ms |
+| 1,000 x 1,000 | 1.3, 2.8 | 1.3, 2.9 | 1.3, 2.9 | 74 ms | 118 MB | 11 ms |
+| 1,000 x 2,000 | 1.3, 2.8 | 1.3, 2.9 | 1.2, 2.8 | 0.7 s | 133 MB | 20 ms |
+| 1,000 x 10,000 (DuckDB) | 1.2, 2.7 | 1.3, 3.0 | 1.2, 2.8 | 1.0 s | 658 MB | 76 ms |
+| 1,000 x 50,000 (DuckDB) | 2.6, 3.0 | 2.7, 3.0 | 1.4, 2.9 | 9.3 s | 4.4 GB | 0.5 s |
+| 100,000 x 10 | 1.2, 2.8 | 1.0, 2.4 | 1.2, 2.7 | 30 ms | 113 MB | 12 ms |
+| 100,000 x 100 | 1.3, 2.7 | 1.3, 2.9 | 1.3, 2.9 | 0.2 s | 248 MB | 74 ms |
+| 100,000 x 500 | 1.3, 2.8 | 1.3, 2.9 | 1.2, 2.8 | 1.8 s | 856 MB | 0.4 s |
+| 100,000 x 1,000 | 1.3, 2.8 | 1.3, 2.9 | 1.2, 3.0 | 4.1 s | 1.6 GB | 1.2 s |
+| 1,000,000 x 10 | 1.2, 2.7 | 1.0, 2.3 | 1.2, 2.7 | 0.3 s | 247 MB | 71 ms |
+| 1,000,000 x 100 | 1.8, 3.8 | 1.3, 2.3 | 1.2, 2.8 | 3.2 s | 1.6 GB | 0.7 s |
+| 10,000,000 x 10 | 1.2, 2.8 | 1.0, 2.6 | 1.2, 2.6 | 2.8 s | 1.6 GB | 1.1 s |
+| 20,000,000 x 10 | 3.5, 31 | 3.0, 19 | 2.9, 319 | 6.8 s | 3.0 GB | not tried |
+| 30,000,000 x 10 | 1.7, 5.7 | 1.9, 2.4 | 1.3, 2.8 | 10.4 s | 4.6 GB | not tried |
+| 100,000 x 20, five scripts in a cell | 5.0, 6.6 | 1.9, 4.6 | 3.3, 5.0 | 93 ms | 255 MB | 82 ms |
+| 1,000 x 10, 100 KB in every other cell | 1.1, 2.7 | 1.1, 2.6 | 1.1, 2.6 | 0.1 s | 744 MB | not tried |
+| 20 x 5, 10 MB in every other cell | 1.0, 1.3 | 1.4, 1.7 | 0.9, 1.6 | 0.1 s | 709 MB | not tried |
+
+**What gives out first is memory, not drawing.** Only cells in view are drawn, so rows and columns cost nothing by themselves. A result is held whole, at about 16 bytes for each of these cells. That passes 4 GB between 200 and 300 million cells. DuckDB keeps memory of its own for very wide tables, which is why 50,000 columns pass it much sooner. From about 3 GB a Mac with 16 GB starts to move memory to its disk, and scrolling can stutter when it does, as it did at 20,000,000 rows and not at 30,000,000. Copying holds up the window for as long as the last column says. 1,000,000 rows by 500 or 1,000 columns would need about 8 or 16 GB and were not tried. The most the settings offer is 1,000,000 rows, and tables open a page at a time.
+
+What slows drawing is the size of the window, as its pixels have to be filled. For 100,000 x 100, scrolling down:
+
+| Window, in points at twice the pixels | Middle | Slowest of a hundred |
+| --- | --- | --- |
+| 1440 x 900 | 1.3 | 2.7 |
+| 2560 x 1440, all of a 5K display | 2.9 | 4.9 |
+| 3008 x 1692, all of a 6K display | 4.2 | 7.7 |
+| 3840 x 2160 | 6.6 | 11 |
+| 5120 x 2880 | 12 | 15 |
+
+Sorting a table of 1,000,000 rows takes 51 ms, 45 of them in the database. While a column is resized a picture takes 1.8 ms.
+
+`scripts/speed` makes the tables up and measures all this. Pictures are drawn off screen by the same code and the same graphics chip, one after the other as fast as they come, with rows or columns in each that were not in the one before. In a window on a 60 Hz display, 1,000,000 x 100 scrolls at 60 pictures a second, the most that display shows. Other displays were not tried. Times change with what else the Mac is doing, so the calmer of two runs counts, and the largest tables were run once.
 
 ## Safety
 
