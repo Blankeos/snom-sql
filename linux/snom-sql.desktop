@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=snom-sql
+Comment=A small, keyboard-first database app
+Exec=snom-sql %f
+Icon=snom-sql
+Terminal=false
+Categories=Development;Database;
+Keywords=sql;database;postgres;mysql;sqlite;
+MimeType=application/vnd.sqlite3;application/x-sqlite3;
+StartupWMClass=snom-sql
