@@ -112,6 +112,8 @@ pub fn App.offers(a: App) -> Vec<Offer> {
                 all.push(Offer { name: "Run everything", keys: "⇧⌘↩", act: .RunAll })
                 if a.engine().traits().sql { all.push(Offer { name: "Tidy up the SQL", keys: "⇧⌘F", act: .Format }) }
                 all.push(Offer { name: "Save query", keys: "⌘S", act: .Save })
+                let u: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+                if u.on_map() { all.push(Offer { name: "Show rows", act: .Show { side: .Data } }) } else if u.has_map() { all.push(Offer { name: "Show the map", act: .Show { side: .Map } }) }
             }
             all.push(Offer { name: "History", keys: "⌘Y", act: .History })
             if a.can_export() { all.push(Offer { name: "Export rows", keys: "⇧⌘E", act: .Export }) }

@@ -62,7 +62,7 @@ def shapes_index():
         db.executescript("""CREATE TABLE stops (id INTEGER PRIMARY KEY, geom POINT); CREATE VIRTUAL TABLE near USING rtree(id, x0, x1, y0, y1);
             CREATE TRIGGER t AFTER UPDATE OF geom ON stops WHEN NOT ST_IsEmpty(NEW.geom) BEGIN INSERT OR REPLACE INTO near VALUES (NEW.id, ST_MinX(NEW.geom), ST_MaxX(NEW.geom), ST_MinY(NEW.geom), ST_MaxY(NEW.geom)); END;""")
         db.execute("INSERT INTO stops VALUES (1, ?)", [point(122.56, 10.72)])
-    d.play(*table("stops"), *keys("right", "enter", "cmd+a"), "type POINT(122.5 10.75)", *keys("cmd+enter", "cmd+s"), "wait 80", "key cmd+enter", "wait 120")
+    d.play(*table("stops"), *keys("right", "enter"), "wait 60", "key cmd+a", "type POINT(122.5 10.75)", "key cmd+enter", "wait 60", "say", "key cmd+s", "wait 80", "key cmd+enter", "wait 120", "say")
     assert d.ask("SELECT geom FROM stops") == [(point(122.5, 10.75),)], d.said
     assert d.ask("SELECT * FROM near") == [(1, 122.5, 122.5, 10.75, 10.75)]
 

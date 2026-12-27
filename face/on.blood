@@ -223,7 +223,7 @@ pub fn App.hear_msg(mut a: App, msg: Msg) {
         .KeepName(t) => if a.sheet is .SaveQuery { .. } { a.sheet = .SaveQuery { name: t.clone() } }
         .KeepDone => a.keep_query()
         .DropKept(id) => { a.store.kept.retain { k => k.id != id }; a.need(.SaveKept) }
-        .Show2(x) => if has { if x is .Map { a.map_msg(.Show); return }; a.sessions[s].tabs[i].side = x; if x is .Data { a.focus = .Some(grid_id(.Table)) } }
+        .Show2(x) => if has { if x is .Map { a.map_msg(.Show); return }; if a.sessions[s].tabs[i].on_map() && x is .Data { a.map_msg(.Rows); return }; a.sessions[s].tabs[i].side = x; if x is .Data { a.focus = .Some(grid_id(.Table)) } }
         .Filters => if has && a.sessions[s].tabs[i].kind is .Table {
             let on = !a.sessions[s].tabs[i].filtering
             a.sessions[s].tabs[i].filtering = on

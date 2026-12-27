@@ -377,7 +377,7 @@ pub fn App.map_msg(mut a: App, m: MapMsg) {
         }
         .Tint(c) => { a.sessions[s].tabs[i].chart.tint = c; a.sessions[s].tabs[i].chart.tint_for = ""; a.sessions[s].tabs[i].chart.tints = []; a.sessions[s].tabs[i].chart.legend = []; a.sessions[s].tabs[i].chart.only = .None }
         .Only(k) => a.sessions[s].tabs[i].chart.only = if a.sessions[s].tabs[i].chart.only == Option.Some(k) { .None } else { .Some(k) }
-        .Column(k) => { a.sessions[s].tabs[i].chart.which = k; a.sessions[s].tabs[i].chart.view = .None; a.sessions[s].tabs[i].chart.goal = .None }
+        .Column(k) => { a.menu = .None; a.sessions[s].tabs[i].chart.which = k; a.sessions[s].tabs[i].chart.view = .None; a.sessions[s].tabs[i].chart.goal = .None }
         .Show => {
             if kind is .Table { a.sessions[s].tabs[i].side = .Map } else { a.sessions[s].tabs[i].chart.open = true }
             if a.sessions[s].tabs[i].grid.row > 0 { a.sessions[s].tabs[i].chart.pick = true }
@@ -466,7 +466,10 @@ pub fn App.map_in(mut a: App, e: ui.InputEvent) {
             a.sessions[s].tabs[i].chart.hold = .None
         }
         .Cancel => a.sessions[s].tabs[i].chart.hold = .None
-        .Text { text } => match text { "+" | "=" => a.map_msg(.In), "-" | "_" => a.map_msg(.Out), "0" => a.map_msg(.Fit), "n" | "j" => a.map_msg(.Step(1)), "p" | "k" => a.map_msg(.Step(-1)), "z" => a.map_msg(.Near), "l" => a.map_msg(.More), _ => {} }
+        .Text { text } => match text { "+" | "=" => a.map_msg(.In), "-" | "_" => a.map_msg(.Out), "0" => a.map_msg(.Fit), "n" | "j" => a.map_msg(.Step(1)), "p" | "k" => a.map_msg(.Step(-1)), "z" => a.map_msg(.Near), "l" => a.map_msg(.More)
+            "c" => { let n = a.sessions[s].tabs[i].results[a.sessions[s].tabs[i].at].rows.maps.len(); if n > 1 { let next = (a.sessions[s].tabs[i].chart.which + 1) % n; a.map_msg(.Column(next)) } }
+            _ => {}
+        }
         .Key { key, .. } => match key {
             .Left => a.map_slide(-90.0, 0.0), .Right => a.map_slide(90.0, 0.0), .Up => a.map_slide(0.0, -90.0), .Down => a.map_slide(0.0, 90.0)
             .PageDown => a.map_msg(.Step(1)), .PageUp => a.map_msg(.Step(-1)), .Home => a.map_msg(.Fit), .Enter => a.map_msg(.Near)
@@ -615,15 +618,27 @@ priv fn row_name(t: Tab) -> str {
     std.text.join(out, " · ")
 }
 
-/// The list of columns that can colour the map.
+priv fn menu_word(mut v: ui.View<Msg>, l: Look, key: str, text: str) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, align: .End, pad: ui.Insets { left: 9.0, top: 0.0, right: 9.0, bottom: 4.0 } }) { mut v => words(mut v, "t", text, 11.5, ui.FACE_REGULAR, l.dim) }
+}
+
+/// The list of columns that can colour the map, after those that have shapes when there are several.
 pub fn draw_tint_menu(mut v: ui.View<Msg>, a: App, x: f32, y: f32, move close: Msg) {
     let l: view Look = a.look
     if !a.has_tab() { return }
     let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
     if !t.has_map() { return }
     let r: view Rows = t.results[t.at].rows
-    let tall = std.num.min<f32>((r.width() - r.maps.len() + 1).to_f32() * (LINE + 1.0) + 9.0, 380.0)
+    let several = r.maps.len() > 1
+    let tall = std.num.min<f32>((r.width() - r.maps.len() + 1).to_f32() * (LINE + 1.0) + 9.0 + (if several { r.maps.len().to_f32() * (LINE + 1.0) + 48.0 } else { 0.0 }), 380.0)
     popup(mut v, l, "menu", std.num.max<f32>(std.num.min<f32>(x, a.w - 240.0), S2), std.num.max<f32>(y - tall, 40.0), 230.0, tall, move close) { mut v =>
+        if several {
+            menu_word(mut v, l, "from", "Shapes in")
+            v.col("columns", ui.Box { w: .Fill }) { mut v =>
+                for k in 0..r.maps.len() { let c = r.maps[k].col; if c < r.width() { menu_item(mut v, l, k, fit(mut v, r.cols[c].name, face(BODY, ui.FACE_REGULAR), 130.0), short_type(r.cols[c].type_name), k == std.num.min<u64>(t.chart.which, r.maps.len() - 1), .OnMap(.Column(k))) } }
+            }
+            menu_word(mut v, l, "by", "Coloured by")
+        }
         menu_item(mut v, l, 0, "One colour", "", t.chart.tint is .None, .OnMap(.Tint(.None)))
         for c in 0..std.num.min<u64>(r.width(), 300) { if r.map_at(c) is .None { menu_item(mut v, l, c + 1, fit(mut v, r.cols[c].name, face(BODY, ui.FACE_REGULAR), 130.0), short_type(r.cols[c].type_name), t.chart.tint == Option.Some(c), .OnMap(.Tint(.Some(c)))) } }
     }
