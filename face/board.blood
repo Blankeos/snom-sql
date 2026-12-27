@@ -142,6 +142,13 @@ pub fn App.open_board(mut a: App, schema: Option<str>, want: str) {
 
 pub fn App.board_room(a: App) -> (f64, f64) { let f = a.frame(); (f.w.to_f64(), f.grid.to_f64()) }
 
+/// Whether a diagram is in view and laid out, for scripts that time it.
+pub fn App.board_shown(a: App) -> bool {
+    if !a.has_tab() { return false }
+    let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+    t.board.ready
+}
+
 /// Keeps the diagram in step with the database and the window. Runs before every picture.
 pub fn App.board_tick(mut a: App) {
     if !a.has_tab() { return }

@@ -29,7 +29,7 @@ priv fn zoom_step(scale: f64, per: f64) -> f64 { (2.0f64).pow((scale.log2() * pe
 priv fn patch_of(b: Board, v: MapView, w: f64, h: f64) -> Patch {
     // Tiles about as large as the window, so that a new patch is needed only every so often.
     let octave = zoom_step(v.scale, 1.0)
-    let tile = 640.0 / octave
+    let tile = 256.0 / octave
     let (x0, y0) = (((v.x - w / 2.0 / v.scale) / tile).floor() * tile, ((v.y - h / 2.0 / v.scale) / tile).floor() * tile)
     let (x1, y1) = (((v.x + w / 2.0 / v.scale) / tile).ceil() * tile, ((v.y + h / 2.0 / v.scale) / tile).ceil() * tile)
     // Nothing is outside the diagram.
@@ -129,7 +129,7 @@ priv fn ink_blocks(mut v: ui.View<Msg>, key: str, p: Patch, blocks: Vec<(f64, Se
 }
 
 /// One card at its place. `ring` is for the one that is picked.
-priv fn draw_card(mut v: ui.View<Msg>, l: Look, g: Graph, i: u64, p: Patch, scale: f64, ring: bool) {
+priv fn draw_card(mut v: ui.View<Msg>, l: Look, b_rev: u64, g: Graph, i: u64, p: Patch, scale: f64, ring: bool) {
     let c: view Card = g.cards[i]
     let (x, y, w, h) = ((c.x - p.x).to_f32(), (c.y - p.y).to_f32(), c.w.to_f32(), c.h.to_f32())
     let full = scale >= BOARD_FULL
@@ -138,11 +138,12 @@ priv fn draw_card(mut v: ui.View<Msg>, l: Look, g: Graph, i: u64, p: Patch, scal
         shadow_blur: if full && !l.dark { 10.0 } else { 0.0 }, shadow_dy: if full && !l.dark { 2.0 } else { 0.0 }, shadow_alpha: if full && !l.dark { 0.07 } else { 0.0 }
     }
     // Cards partly before the patch begin outside it, so the room before each may be less than none.
-    placed(mut v, c.key, x, y, w, h) { mut v =>
+    let mark = b_rev ^ l.mark() ^ (i + 1).wrapping_mul(0x9E3779B97F4A7C15) ^ p.step.to_bits() ^ (if ring { 7u64 } else { 0u64 })
+    placed(mut v, c.key, x, y, w, h) { mut v => v.col_rev("card", mark, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v => v.stack("it", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
         v.rect("back", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(st) })
         if !full {
             // Only the name, as large as it has to be to be read from here, if there is room for that.
-            let size = (12.0 / p.step).min(h.to_f64() * 0.62).min((w.to_f64() - 16.0) / (letters_in(c.thing.name).to_f64() * 0.58)).to_f32()
+            let size = (11.5 / p.step).min(h.to_f64() * 0.62).min((w.to_f64() - 16.0) / (letters_in(c.thing.name).to_f64() * 0.58)).to_f32()
             if size.to_f64() * scale < 5.5 { return }
             v.col("name-at", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center }) { mut v => words(mut v, "name", c.thing.name, size, ui.FACE_MEDIUM, l.ink) }
             return
@@ -167,14 +168,14 @@ priv fn draw_card(mut v: ui.View<Msg>, l: Look, g: Graph, i: u64, p: Patch, scal
             }
             if c.hidden() > 0 { v.row("more", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: CARD_LINE.to_f32() }, align: .Center, pad: ui.Insets { left: 25.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => words(mut v, "text", "${c.hidden()} more", 12.0, ui.FACE_REGULAR, l.faint) } }
         }
-    }
+    } } }
 }
 
 /// The colours, as one number that changes with them.
 priv fn Look.mark(l: Look) -> u64 { (plain_rgb(l.card).to_u64() << 32) ^ (plain_rgb(l.ink).to_u64() << 8) ^ plain_rgb(l.accent).to_u64() ^ (l.r3.to_bits().to_u64() << 20) }
 
 /// How wide a link is, so that it is never thinner than a point.
-priv fn link_width(step: f64, scale: f64) -> f64 { if scale >= BOARD_FULL { 1.3 } else { 1.0 / step } }
+priv fn link_width(step: f64, scale: f64) -> f64 { if scale >= BOARD_FULL { 1.3 } else if scale >= BOARD_NAMES { 1.0 / step } else { 0.7 / step } }
 
 /// Everything in the patch that is not in the hand.
 priv fn draw_patch(mut v: ui.View<Msg>, l: Look, b: Board, p: Patch, scale: f64) {
@@ -187,7 +188,7 @@ priv fn draw_patch(mut v: ui.View<Msg>, l: Look, b: Board, p: Patch, scale: f64)
             ink_segs(mut v, "links", p, segs, board_link(l), link_width(p.step, scale))
             if scale < BOARD_NAMES { ink_blocks(mut v, "blocks", p, block_segs(b.g, p) { i => i != up }, if l.dark { ui.Color.over_srgb(l.card, l.ink, 0.17) } else { ui.Color.over_srgb(l.card, l.ink, 0.13) }); return }
             v.stack("cards", ui.Box { w: .Fixed { pt: p.w.to_f32() }, h: .Fixed { pt: p.h.to_f32() } }) { mut v =>
-                for i in 0..b.g.cards.len() { let c: view Card = b.g.cards[i]; if i != up && p.has(c.x, c.y, c.x + c.w, c.y + c.h) { draw_card(mut v, l, b.g, i, p, scale, false) } }
+                for i in 0..b.g.cards.len() { let c: view Card = b.g.cards[i]; if i != up && p.has(c.x, c.y, c.x + c.w, c.y + c.h) { draw_card(mut v, l, b.rev, b.g, i, p, scale, false) } }
             }
         }
     }
@@ -200,7 +201,7 @@ priv fn draw_lit(mut v: ui.View<Msg>, l: Look, b: Board, p: Patch, scale: f64) {
         let segs: Vec<Seg> = []
         for x in b.loose { b.trace(x.0, x.1.view_of(), p, scale, mut segs) }
         ink_segs(mut v, "links", p, segs, l.accent, link_width(p.step, scale) * 1.2)
-        if scale < BOARD_NAMES { ink_blocks(mut v, "blocks", p, block_segs(b.g, p) { i => i == k }, l.accent) } else { draw_card(mut v, l, b.g, k, p, scale, true) }
+        if scale < BOARD_NAMES { ink_blocks(mut v, "blocks", p, block_segs(b.g, p) { i => i == k }, l.accent) } else { draw_card(mut v, l, b.rev, b.g, k, p, scale, true) }
         return
     }
     let .Some(one) = (if b.pick is .Some(_) { b.pick } else { b.over }) else { return }
@@ -210,7 +211,7 @@ priv fn draw_lit(mut v: ui.View<Msg>, l: Look, b: Board, p: Patch, scale: f64) {
     v.col_rev("lit", mark, ui.Box { w: .Fixed { pt: p.w.to_f32() }, h: .Fixed { pt: p.h.to_f32() } }) { mut v =>
         v.stack("all", ui.Box { w: .Fixed { pt: p.w.to_f32() }, h: .Fixed { pt: p.h.to_f32() } }) { mut v =>
             v.decorative()
-            if sure { v.rect("veil", ui.Box { w: .Fixed { pt: p.w.to_f32() }, h: .Fixed { pt: p.h.to_f32() }, style: v.style(ui.Style { bg: .Some(ui.Color.with_alpha(board_ground(l), 0.74)) }) }) }
+            if sure { v.rect("veil", ui.Box { w: .Fixed { pt: p.w.to_f32() }, h: .Fixed { pt: p.h.to_f32() }, style: v.style(ui.Style { bg: .Some(ui.Color.with_alpha(board_ground(l), 0.68)) }) }) }
             let segs: Vec<Seg> = []
             for i in 0..b.g.ties.len() { if b.g.ties[i].from == one || b.g.ties[i].to == one { b.trace(i, b.r.of(i), p, scale, mut segs) } }
             ink_segs(mut v, "links", p, segs, l.accent, link_width(p.step, scale) * 1.25)
@@ -221,7 +222,7 @@ priv fn draw_lit(mut v: ui.View<Msg>, l: Look, b: Board, p: Patch, scale: f64) {
                 return
             }
             if sure { v.stack("cards", ui.Box { w: .Fixed { pt: p.w.to_f32() }, h: .Fixed { pt: p.h.to_f32() } }) { mut v =>
-                for i in 0..n { let c: view Card = b.g.cards[i]; if lit[i] && p.has(c.x, c.y, c.x + c.w, c.y + c.h) { draw_card(mut v, l, b.g, i, p, scale, i == one) } }
+                for i in 0..n { let c: view Card = b.g.cards[i]; if lit[i] && p.has(c.x, c.y, c.x + c.w, c.y + c.h) { draw_card(mut v, l, b.rev, b.g, i, p, scale, i == one) } }
             } }
         }
     }
@@ -241,7 +242,7 @@ priv fn draw_names(mut v: ui.View<Msg>, l: Look, b: Board, view_: MapView, w: f6
     v.stack("names", ui.Box { w: .Fixed { pt: w.to_f32() }, h: .Fixed { pt: h.to_f32() } }) { mut v =>
         v.decorative()
         for i in order {
-            if taken.len() > 34 { break }
+            if taken.len() > 26 { break }
             let c: view Card = b.g.cards[i]
             let (x, y) = ((c.x + c.w / 2.0 - view_.x) * view_.scale + w / 2.0, (c.y + c.h / 2.0 - view_.y) * view_.scale + h / 2.0)
             if x < 30.0 || y < 14.0 || x > w - 30.0 || y > h - 14.0 { continue }
@@ -273,7 +274,7 @@ priv fn draw_small(mut v: ui.View<Msg>, l: Look, b: Board, view_: MapView, w: f6
             let (vw, vh) = (w / view_.scale * q.4, h / view_.scale * q.4)
             let (x0, y0) = ((8.0 + (view_.x - b.box.0) * q.4 - vw / 2.0).max(2.0), (8.0 + (view_.y - b.box.1) * q.4 - vh / 2.0).max(2.0))
             let (x1, y1) = ((8.0 + (view_.x - b.box.0) * q.4 + vw / 2.0).min(q.2 - 2.0), (8.0 + (view_.y - b.box.1) * q.4 + vh / 2.0).min(q.3 - 2.0))
-            if x1 - x0 > 2.0 && y1 - y0 > 2.0 { placed(mut v, "seen", x0.to_f32(), y0.to_f32(), (x1 - x0).to_f32(), (y1 - y0).to_f32()) { mut v => v.rect("box", ui.Box { w: .Fixed { pt: (x1 - x0).to_f32() }, h: .Fixed { pt: (y1 - y0).to_f32() }, style: v.style(ui.Style { bg: .Some(ui.Color.with_alpha(l.accent, 0.16)), radius: 3.0 }) }) } }
+            if x1 - x0 > 2.0 && y1 - y0 > 2.0 { placed(mut v, "seen", x0.to_f32(), y0.to_f32(), (x1 - x0).to_f32(), (y1 - y0).to_f32()) { mut v => v.rect("box", ui.Box { w: .Fixed { pt: (x1 - x0).to_f32() }, h: .Fixed { pt: (y1 - y0).to_f32() }, style: v.style(ui.Style { bg: .Some(ui.Color.with_alpha(l.accent, if l.dark { 0.08 } else { 0.16 })), radius: 3.0 }) }) } }
         }
     }
 }

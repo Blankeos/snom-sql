@@ -273,6 +273,10 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
     // A long scroll by a script, and how long each picture of it took.
     let glide: u64 = 0
     let slide: f32 = 0.0
+    // The same with two fingers that spread by this much every picture, and back again after half of them.
+    let swell: f64 = 0.0
+    // When a script began to wait for a diagram to be on the screen.
+    let opening: u64 = 0
     let took: Vec<u64> = []
     // A script can have everything move as it would on a screen, and take sixty pictures of each second of it.
     let lively = false
@@ -306,7 +310,8 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
 
         // A script plays the part of the person. In a real window it leaves the app open for one.
         let woke = std.sys.Clock.now()
-        if glide > 0 { scene.input(mut a, .Wheel { x: a.w * 0.6, y: a.h * 0.7, dy: slide, dx: 0.0, precise: true }); touched = true }
+        if glide > 0 && swell > 0.0 { let _ = a.board_pinch(if took.len() < (took.len() + glide) / 2 { swell } else { 1.0 / swell }, a.w.to_f64() * 0.6, a.h.to_f64() * 0.5); a.settle(); touched = true }
+        else if glide > 0 { scene.input(mut a, .Wheel { x: a.w * 0.6, y: a.h * 0.7, dy: slide, dx: 0.0, precise: true }); touched = true }
         if (watching || cue < start.script.len()) && glide == 0 && shot.len() == 0 && (rush || !((a.awaits() || a.map_unready()) && now < pause + 20 * SECOND)) && now >= pause {
             // The end of a script is somebody quitting.
             if cue >= start.script.len() { if a.copy_works() { a.need(.Quit) } else { break } }
@@ -336,7 +341,10 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
                     // Two fingers spread at a place: x,y and by how much.
                     "pinch" => if cut_at(s.with, " ") is .Some((p, by)) { let (x, y) = point_of(p); let _ = a.board_pinch(std.num.parse_f64(by) ?? 1.0, x.to_f64(), y.to_f64()) }
                     "spots" => std.sys.Stdio.write_out("${a.board_spots()}\n") ?? ()
-                    "glide" => { let (n, dy) = point_of(s.with); glide = n.to_u64(); slide = dy; took = [] }
+                    "glide" => { let (n, dy) = point_of(s.with); glide = n.to_u64(); slide = dy; swell = 0.0; took = [] }
+                    "swell" => if cut_at(s.with, ",") is .Some((n, by)) { glide = std.num.parse_u64(n) ?? 0; swell = std.num.parse_f64(by) ?? 1.0; took = [] }
+                    // How long from here until the diagram is drawn.
+                    "opening" => opening = std.sys.Clock.now()
                     "menu" => { a.hear_msg(menu_msg(std.num.parse_u64(s.with) ?? 0)); a.settle() }
                     // A press of the real window, which goes the way of a real one.
                     "press" => if !watching { let (x, y) = point_of(s.with); Shell.try_click(x.to_f64(), y.to_f64()) }
@@ -407,6 +415,7 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
             else if !(shown is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) { let _ = sh.present(mut scene, shown, active) }
             if first && start.watch == "-" { std.sys.Stdio.write_out("first picture after ${(std.sys.Clock.now() - began) / 1_000_000} ms\n") ?? () }
         }
+        if opening > 0 && a.board_shown() { std.sys.Stdio.write_out("diagram after ${(std.sys.Clock.now() - opening) / 1000} µs\n") ?? (); opening = 0 }
         if glide > 0 {
             took.push(std.sys.Clock.now() - woke)
             glide -= 1
