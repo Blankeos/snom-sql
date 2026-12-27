@@ -1,0 +1,180 @@
+/// A row's values up close, among its details: trees that fold, numbers as a line, pictures and bytes.
+namespace snom
+
+/// What was found out about the row in view. It is worked out once when the row changes, never while drawing.
+pub struct Near {
+    mark: str = ""
+    items: Vec<Closer> = []
+    /// Lines of trees that are folded or opened by hand: the column times 10,000 and the line.
+    turned: Vec<u64> = []
+    /// The picture that is shown, its own size, and whether it could be read.
+    photo: Option<u64> = .None
+    photo_mark: str = ""
+    turn: u64 = 0
+    wide: u64 = 0
+    tall: u64 = 0
+    read: PhotoRead = .Waits
+}
+
+@derive(Copy, Eq, Show)
+pub enum PhotoRead { Waits, Done, Broken, Large }
+
+pub const PHOTO_MOST: u64 = 560
+/// Bytes in a cell beyond which a picture is not even tried. The hex is twice as long.
+priv const PHOTO_BYTES: u64 = 64_000_000
+
+priv fn Tab.near_mark(t: Tab) -> str {
+    let out = "${t.id} ${t.at} ${t.turn} ${t.took_ns} ${t.grid.row} ${t.count()} ${t.width()}"
+    let n = t.results[t.at].rows.count()
+    if t.grid.row >= n { let k = t.grid.row - n; if k < t.draft.fresh.len() { for v in t.draft.fresh[k] { if v is .Text { text } { out.push(" ${text.len()} ${text[0..text.floor_char_boundary(std.num.min<u64>(text.len(), 200))]}") } } } }
+    for w in t.draft.tweaks { if w.row == t.grid.row { out.push("|${w.col}"); if w.value is .Text { text } { out.push(" ${text.len()} ${text[0..text.floor_char_boundary(std.num.min<u64>(text.len(), 200))]}") } } }
+    out
+}
+
+/// Looks at a row when it comes into the details.
+pub fn App.near_tick(mut a: App) {
+    if a.frame().detail <= 0.0 { return }
+    let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+    if t.at >= t.results.len() || t.count() == 0 || t.grid.row >= t.count() { return }
+    let mark = t.near_mark()
+    let r: view Rows = t.results[t.at].rows
+    let row = t.grid.row
+    if mark != a.near.mark {
+        let e = a.engine()
+        let items: Vec<Closer> = []
+        for c in 0..std.num.min<u64>(t.width(), 200) {
+            if t.shape_at(row, c) is .Some(_) { items.push(.Plain); continue }
+            // Cells as they came are looked at where they are, without a copy.
+            items.push(if row < r.count() && t.draft.find(row, c) is .None { closer_of(e, r.cols[c].type_name, r.kind(row, c), r.bytes(row, c)) } else { let (kind, text, _) = t.cell(row, c); closer_of(e, r.cols[c].type_name, kind, text) })
+        }
+        a.near = Near { mark: mark.clone(), items, turn: a.near.turn, photo_mark: a.near.photo_mark, wide: a.near.wide, tall: a.near.tall, read: a.near.read, photo: a.near.photo }
+    }
+    // One picture at a time: the one the cursor is on, or else the first.
+    let which: Option<u64> = .None
+    for c in 0..a.near.items.len() { if a.near.items[c] is .Photo { .. } { if which is .None || c == t.grid.col { which = .Some(c) } } }
+    let photo_mark = if which is .Some(c) { "$c $mark" } else { "" }
+    if photo_mark == a.near.photo_mark { return }
+    a.near.photo_mark = photo_mark
+    a.near.photo = which
+    a.near.wide = 0
+    a.near.tall = 0
+    a.near.read = .Waits
+    let .Some(c) = which else { return }
+    let (_, text, _) = if row < r.count() && r.bytes(row, c).len() > PHOTO_BYTES * 2 { (BYTES, "", Mark.Same) } else { t.cell(row, c) }
+    if text.len() == 0 { a.near.read = .Large; return }
+    a.near.turn += 1
+    let j: Job = .Paint { chore: .Photo { turn: a.near.turn, raw: bytes_of(text), most: PHOTO_MOST } }
+    a.job(PAINT_LANE, move j)
+}
+
+pub fn App.photo_came(mut a: App, turn: u64, w: u64, h: u64, read: PhotoRead) {
+    if turn != a.near.turn { return }
+    a.near.wide = w
+    a.near.tall = h
+    a.near.read = read
+}
+
+/// Opens or folds a line of a tree.
+pub fn App.turn_twig(mut a: App, key: u64) { if a.near.turned.contains(key) { a.near.turned.retain { k => k != key } } else { a.near.turned.push(key) } }
+
+/// Whether a value is drawn here. When not, its text is shown as it is.
+/// `raw` is what the value begins with, and `long` how many bytes it has.
+pub fn draw_closer(mut v: ui.View<Msg>, a: App, c: u64, raw: [u8], long: u64) -> bool {
+    if c >= a.near.items.len() { return false }
+    let l: view Look = a.look
+    match a.near.items[c] {
+        .Plain => false
+        .Tree { twigs, cut } => { draw_tree(mut v, a, c, twigs, cut); true }
+        .Numbers { n, long: far, least, most, line } => {
+            let line_of: view Vec<f32> = line
+            v.col("numbers", ui.Box { gap: 4.0, pad: ui.Insets { left: 0.0, top: S1, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.canvas_static("line", ui.Size { w: LOOK_W, h: 34.0 }) { mut k =>
+                    let ink = ui.canvas.StrokeStyle { width: 1.3, ink: l.accent }
+                    let step = LOOK_W / std.num.max<u64>(line_of.len() - 1, 1).to_f32()
+                    // Zero, when it is in between.
+                    if least < 0.0 && most > 0.0 { let y = 32.0 - (0.0 - least / (most - least)).to_f32() * 30.0; k.line(ui.canvas.Pt { x: 0.0, y }, ui.canvas.Pt { x: LOOK_W, y }, ui.canvas.StrokeStyle { width: 1.0, ink: l.line }) }
+                    for i in 1..line_of.len() { k.line(ui.canvas.Pt { x: (i - 1).to_f32() * step, y: 32.0 - line_of[i - 1] * 30.0 }, ui.canvas.Pt { x: i.to_f32() * step, y: 32.0 - line_of[i] * 30.0 }, ink) }
+                }
+                words_fill(mut v, "says", "${grouped(n)} numbers · length ${short_number(far, 4)} · ${short_number(least, 4)} to ${short_number(most, 4)}", 12.0, ui.FACE_REGULAR, l.dim)
+                let head = std.text.from_utf8_lossy(raw[0..std.num.min<u64>(raw.len(), 200)])
+                v.text_box("first", if long > 200 { "${head}…" } else { head }, .Fill, .Hug, v.style(ui.Style { font: mono(12.0), color: .Some(l.ink) }))
+                v.on_click(.CopyCell(c))
+            }
+            true
+        }
+        .Photo { word, n } => {
+            v.col("photo", ui.Box { gap: S2, pad: ui.Insets { left: 0.0, top: S1, right: 0.0, bottom: 0.0 } }) { mut v =>
+                let p: view Plate = a.maps.plates[2]
+                let mine = a.near.photo == Option.Some(c)
+                if mine && a.near.read is .Done && p.image is .Some(id) && p.w > 0 && p.h > 0 {
+                    // Never larger than it is, and never taller than it is useful.
+                    let (w, h) = (p.w.to_f32(), p.h.to_f32())
+                    let k = std.num.min<f32>(std.num.min<f32>(LOOK_W / w, 260.0 / h), std.num.max<f32>(a.near.wide.to_f32() / w, 0.01))
+                    v.stack("frame", ui.Box { w: .Fixed { pt: w * k }, h: .Fixed { pt: h * k }, style: v.style(ui.Style { clip_children: true, radius: l.r1 }) }) { mut v => v.image("it", ui.Size { w: w * k, h: h * k }, id) }
+                }
+                let size = if mine && a.near.wide > 0 { " · ${grouped(a.near.wide)} × ${grouped(a.near.tall)}" } else { "" }
+                let why = if !mine { "" } else { match a.near.read { .Broken => " · cannot be read", .Large => " · too large to show", _ => "" } }
+                bytes_foot(mut v, l, c, "$word$size · ${size_words(n)}$why")
+            }
+            true
+        }
+        .Raw { word, n } => {
+            v.col("raw", ui.Box { gap: S2 }) { mut v =>
+                v.text_box("hex", hex_lines(raw, 12), .Fill, .Hug, v.style(ui.Style { font: mono(10.5), color: .Some(l.ink) }))
+                bytes_foot(mut v, l, c, "${if word.len() > 0 { "$word · " } else { "" }}${size_words(n)}${if n > 96 { ", the first 96 shown" } else { "" }}")
+            }
+            true
+        }
+        .Laid { text } => {
+            v.text_box("laid", if text.len() > 4000 { "${text[0..text.floor_char_boundary(4000)]}…" } else { text.clone() }, .Fill, .Hug, v.style(ui.Style { font: mono(12.0), color: .Some(l.ink) }))
+            v.on_click(.CopyCell(c))
+            true
+        }
+        .Said { text } => {
+            let whole_text = std.text.from_utf8_lossy(raw[0..std.num.min<u64>(raw.len(), 4000)])
+            v.text_box("value", whole_text, .Fill, .Hug, v.style(ui.Style { font: mono(12.5), color: .Some(l.ink) }))
+            v.on_click(.CopyCell(c))
+            words_fill(mut v, "says", text, 12.0, ui.FACE_REGULAR, l.dim)
+            true
+        }
+    }
+}
+
+priv fn bytes_foot(mut v: ui.View<Msg>, l: Look, c: u64, says: str) {
+    v.row("foot", ui.Box { align: .Center, gap: S2 }) { mut v =>
+        words_fill(mut v, "says", says, 12.0, ui.FACE_REGULAR, l.dim)
+        knob(mut v, l, "save", "Save to a file", "square.and.arrow.down", CONTROL, false, .KeepBytes(c))
+    }
+}
+
+priv const TREE_ROW: f32 = 20.0
+
+priv fn draw_tree(mut v: ui.View<Msg>, a: App, c: u64, twigs: Vec<Twig>, cut: bool) {
+    let l: view Look = a.look
+    let turned: Vec<u64> = []
+    for k in a.near.turned { if k / 10000 == c { turned.push(k % 10000) } }
+    let shown = twigs_shown(twigs, turned, 301)
+    v.col("tree", ui.Box { gap: 0.0, pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        for i in shown {
+            if i == shown[shown.len() - 1] && shown.len() == 301 { continue }
+            let t: view Twig = twigs[i]
+            let left = std.num.min<u64>(t.depth - 1, 10).to_f32() * 13.0
+            v.stack_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: TREE_ROW } }) { mut v =>
+                let id = v.scope_id().child("go")
+                let open = twig_open(t) != turned.contains(i)
+                let name = if t.holds { "${t.name}, ${if open { "open" } else { "folded" }}" } else { "Copy ${t.name}" }
+                v.button_box("go", name, .Fill, .Fill, v.style(ui.Style { font: face(0.0, 0), radius: l.r1, bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hush), pad: ui.Insets.zero(), focus_for: id }), if t.holds { .Twig(c * 10000 + i) } else { .CopyText(t.text.clone()) })
+                v.row("over", ui.Box { h: .Fill, align: .Center, gap: 5.0, pad: ui.Insets { left: left + 2.0, top: 0.0, right: 4.0, bottom: 0.0 } }) { mut v =>
+                    v.decorative()
+                    v.row("fold", ui.Box { w: .Fixed { pt: 11.0 }, align: .Center }) { mut v => if t.holds && t.kids > 0 { glyph(mut v, "way", if open { "chevron.down" } else { "chevron.right" }, 7.5, l.faint) } }
+                    let f = mono(12.0)
+                    let name = fit(mut v, t.name, f, 120.0)
+                    v.text_box("name", name, .Hug, .Hug, v.style(ui.Style { font: f, color: .Some(l.dim) }))
+                    let room = LOOK_W - left - 26.0 - v.measure_text(name, f)
+                    if !(t.holds && open) { v.text_box("text", fit(mut v, one_space(t.text), f, room), .Hug, .Hug, v.style(ui.Style { font: f, color: .Some(if t.holds { l.faint } else { l.kind(t.kind) }) })) }
+                }
+            }
+        }
+        if shown.len() == 301 || cut { words(mut v, "more", if cut { "Only the first ${grouped(TWIGS_MOST)} are listed" } else { "More below. Fold something to see it." }, 12.0, ui.FACE_REGULAR, l.faint) }
+    }
+}

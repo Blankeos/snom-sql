@@ -2,12 +2,12 @@
 namespace snom
 
 @derive(Copy, Eq, Show)
-pub enum Format { Csv, Tsv, Json, JsonLines, Sql, Markdown }
+pub enum Format { Csv, Tsv, Json, JsonLines, Sql, Markdown, GeoJson }
 
 pub fn formats() -> Vec<Format> { [.Csv, .Tsv, .Json, .JsonLines, .Sql, .Markdown] }
 
-pub fn Format.word(f: Format) -> str { match f { .Csv => "CSV", .Tsv => "TSV", .Json => "JSON", .JsonLines => "JSON lines", .Sql => "SQL inserts", .Markdown => "Markdown" } }
-pub fn Format.ext(f: Format) -> str { match f { .Csv => "csv", .Tsv => "tsv", .Json => "json", .JsonLines => "jsonl", .Sql => "sql", .Markdown => "md" } }
+pub fn Format.word(f: Format) -> str { match f { .Csv => "CSV", .Tsv => "TSV", .Json => "JSON", .JsonLines => "JSON lines", .Sql => "SQL inserts", .Markdown => "Markdown", .GeoJson => "GeoJSON" } }
+pub fn Format.ext(f: Format) -> str { match f { .Csv => "csv", .Tsv => "tsv", .Json => "json", .JsonLines => "jsonl", .Sql => "sql", .Markdown => "md", .GeoJson => "geojson" } }
 
 /// `text` as a JSON string, quotes included.
 pub fn json_text(text: str) -> str {
@@ -76,6 +76,7 @@ pub fn file_head(f: Format, r: Rows) -> std.bytes.Bytes {
             out.push_str("\n")
         }
         .Json => out.push_str("[")
+        .GeoJson => out.push_str("{\"type\": \"FeatureCollection\", \"features\": [")
         .Markdown => {
             for c in r.cols { out.push_str("| ${c.name.replace("|", "\\|")} ") }
             out.push_str("|\n")
@@ -87,13 +88,15 @@ pub fn file_head(f: Format, r: Rows) -> std.bytes.Bytes {
     out
 }
 
-pub fn file_tail(f: Format) -> str { if f is .Json { "\n]\n" } else { "" } }
+pub fn file_tail(f: Format) -> str { match f { .Json => "\n]\n", .GeoJson => "\n]}\n", _ => "" } }
 
 /// Rows as the body of a file. `first` is whether nothing has been written before them.
 pub fn file_rows(f: Format, r: Rows, from: u64, end: u64, first: bool, e: Engine, table: str) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     let names: Vec<str> = []
     for c in r.cols { names.push(if f is .Sql { e.ident(c.name) } else { json_text(c.name) }) }
+    let shapes: Vec<u64> = if f is .GeoJson { shape_columns(r, e) } else { [] }
+    let main = if shapes.is_empty() { r.width() } else { shapes[0] }
     let i = from
     while i < end {
         match f {
@@ -106,6 +109,24 @@ pub fn file_rows(f: Format, r: Rows, from: u64, end: u64, first: bool, e: Engine
                 if f is .Json { out.push_str(if first && i == from { "\n  {" } else { ",\n  {" }) } else { out.push_str("{") }
                 for c in 0..r.width() { if c > 0 { out.push_str(", ") }; out.push_str(names[c]); out.push_str(": "); out.push_str(json_cell(r, i, c)) }
                 out.push_str(if f is .Json { "}" } else { "}\n" })
+            }
+            .GeoJson => {
+                out.push_str(if first && i == from { "\n  " } else { ",\n  " })
+                out.push_str("{\"type\": \"Feature\", \"geometry\": ")
+                out.push_str(feature_shape(r, i, main, e))
+                out.push_str(", \"properties\": {")
+                let any = false
+                for c in 0..r.width() {
+                    if c == main { continue }
+                    if any { out.push_str(", ") }
+                    any = true
+                    out.push_str(names[c])
+                    out.push_str(": ")
+                    // Shapes in other columns stay readable too.
+                    let other = if shapes.contains(c) { feature_shape(r, i, c, e) } else { "null" }
+                    out.push_str(if other == "null" { json_cell(r, i, c) } else { other })
+                }
+                out.push_str("}}")
             }
             .Markdown => {
                 for c in 0..r.width() { out.push_str("| ${r.cell(i, c).replace("|", "\\|").replace("\n", " ")} ") }
@@ -132,6 +153,40 @@ pub fn file_rows(f: Format, r: Rows, from: u64, end: u64, first: bool, e: Engine
         i += 1
     }
     out
+}
+
+/// The columns that hold shapes, judged by their first rows.
+pub fn shape_columns(r: Rows, e: Engine) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in 0..r.width() {
+        for i in 0..std.num.min<u64>(r.count(), 500) { if geo_cell(e, r.cols[c].type_name, r.kind(i, c), r.bytes(i, c)) is .Some(_) { out.push(c); break } }
+    }
+    out
+}
+
+priv fn feature_shape(r: Rows, row: u64, col: u64, e: Engine) -> str {
+    if col >= r.width() { return "null" }
+    let .Some(g) = geo_cell(e, r.cols[col].type_name, r.kind(row, col), r.bytes(row, col)) else { return "null" }
+    let .Some(x) = g.on_globe() else { return "null" }
+    x.geojson()
+}
+
+/// Why rows cannot become GeoJSON, which is longitude and latitude and nothing else.
+pub fn not_geojson(r: Rows, e: Engine) -> Option<Fault> {
+    let all = shape_columns(r, e)
+    if all.is_empty() { return .Some(Fault { text: "There is no shape in these rows", hint: "GeoJSON needs a column that holds one." }) }
+    for i in 0..r.count() {
+        if geo_cell(e, r.cols[all[0]].type_name, r.kind(i, all[0]), r.bytes(i, all[0])) is .Some(g) {
+            if g.on_globe() is .None { return .Some(Fault { text: "Row ${i + 1} cannot be written as GeoJSON", hint: no_globe(g) }) }
+        }
+    }
+    .None
+}
+
+/// Why a shape has no longitude and latitude.
+pub fn no_globe(g: Geo) -> str {
+    if g.srid == 0 { return "GeoJSON is in longitude and latitude, and this shape does not say what its numbers are" }
+    if system_of(g.srid) is .Plain { "GeoJSON is in longitude and latitude, and SRID ${g.srid} cannot be turned into them here" } else { "It lies outside of where SRID ${g.srid} works" }
 }
 
 /// Reads CSV or TSV, quotes and new lines inside cells included. The first line gives the names.

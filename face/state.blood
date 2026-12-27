@@ -34,7 +34,7 @@ pub const GUTTER: f32 = 50.0
 pub enum TabKind { Query, Table }
 
 @derive(Copy, Eq, Show)
-pub enum Side { Data, Structure, Sql }
+pub enum Side { Data, Map, Structure, Sql }
 
 pub struct HintBox { hints: Hints, at: u64 = 0 }
 
@@ -92,6 +92,7 @@ pub struct Tab {
     altering: bool = false
     /// Rows are being fetched to go below the ones already here.
     adding: bool = false
+    chart: Chart = Chart {}
 }
 
 pub fn Tab.rows(t: Tab) -> Option<view Rows> { if t.at < t.results.len() { .Some(t.results[t.at].rows) } else { .None } }
@@ -193,7 +194,7 @@ pub enum Sheet {
 }
 
 @derive(Eq, Show)
-pub enum Menu { None, More, Column { filter: u64, x: f32, y: f32 }, Op { filter: u64, x: f32, y: f32 }, Session, Database, Engine, Thing { ix: u64, x: f32, y: f32 }, Cell { x: f32, y: f32 }, MapTo { col: u64, x: f32, y: f32 } }
+pub enum Menu { None, More, Column { filter: u64, x: f32, y: f32 }, Op { filter: u64, x: f32, y: f32 }, Session, Database, Engine, Thing { ix: u64, x: f32, y: f32 }, Cell { x: f32, y: f32 }, Tint { x: f32, y: f32 }, Choice { x: f32, y: f32, at: u64 }, MapTo { col: u64, x: f32, y: f32 } }
 
 @derive(Copy, Eq, Show)
 pub enum PasteTo { Editor, Grid }
@@ -204,6 +205,8 @@ pub enum Need {
     Copy { text: str }, Paste
     Job { lane: u64, job: u64 }, Stop { lane: u64 }
     SaveSettings, SaveProfiles, SaveKept, SavePast, SaveDesks
+    /// A picture came from the thread that draws.
+    Plate
     PickFile, ImportFile, ExportFile { name: str }, DatabaseFile
     Secret { name: str, text: str }, Connect { id: u64 }, Test, Errand, Title { text: str }, Shade, NewTheme, OpenUrl { url: str }, Reveal { path: str }, Quit
 }
@@ -214,7 +217,7 @@ pub enum Flag { Show, ReadOnly, Tunnel, More, Asks }
 pub enum Msg {
     None
     // Raw input for the parts that draw themselves
-    GridIn(ui.InputEvent), EditIn(ui.InputEvent), SideIn(ui.InputEvent), ValueIn(ui.InputEvent)
+    GridIn(ui.InputEvent), EditIn(ui.InputEvent), SideIn(ui.InputEvent), ValueIn(ui.InputEvent), MapIn(ui.InputEvent), OnMap(MapMsg)
     Split(f32), SideDrag(f32), Hold(Option<f32>), PalAt(u64)
     // Everywhere
     Do(Act), Ask(AskMsg), Fix, Escape, Enter, CloseMenu, Zoom, SaveKey, FindKey, Tab(i64), Url(str)
@@ -228,6 +231,7 @@ pub enum Msg {
     // Query
     RunHere, RunAll, Stop, Format2, Result(u64), Hint(u64), FindText(str), FindNext(bool), KeepName(str), KeepDone, DropKept(u64)
     // Table
+    Twig(u64), CopyCell(u64), KeepBytes(u64), ChooseMove(i64), Choose(u64)
     Show2(Side), Filters, AddFilter, DropFilter(u64), FilterCol(u64, str), FilterOp(u64, Op), FilterText(u64, str), WhereText(str), Filter2, ClearFilters, Reload
     AddRow, DropRows, SetNull, SetDefault, Undo2, Review, Discard, Apply, CellText(str), CellDone(i64, i64), Follow, OpenValue, SaveValue
     CopyCells(Format), FilterByCell, Alter2(Alter, str), AlterField(str), AlterName(str), AlterType(str), AlterDefault(str), AlterNull, AlterDo, FollowBond(u64, bool)
@@ -280,4 +284,8 @@ pub struct App {
     /// The agents found on this computer, once somebody looked.
     agents: Option<Vec<u64>> = .None
     side_from: f32 = 0.0
+    maps: Maps = Maps {}
+    near: Near = Near {}
+    /// The cell whose bytes go to the file that is being chosen.
+    keeping: Option<(u64, u64)> = .None
 }

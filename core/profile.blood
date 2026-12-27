@@ -146,7 +146,7 @@ pub fn read_url(pasted: str) -> Option<Pasted> {
         let low = std.text.ascii_lower_str(text)
         let is_path = text.starts_with("/") || text.starts_with("~") || text.starts_with("./")
         if !is_path { return .None }
-        let e: Engine = if low.ends_with(".duckdb") || low.ends_with(".ddb") { .DuckDb } else if low.ends_with(".db") || low.ends_with(".sqlite") || low.ends_with(".sqlite3") || low.ends_with(".db3") { .Sqlite } else { return .None }
+        let e: Engine = if low.ends_with(".duckdb") || low.ends_with(".ddb") { .DuckDb } else if low.ends_with(".db") || low.ends_with(".sqlite") || low.ends_with(".sqlite3") || low.ends_with(".db3") || low.ends_with(".gpkg") { .Sqlite } else { return .None }
         let p = Profile.fresh(e)
         p.path = text.clone()
         return .Some(Pasted { profile: p, password: "" })

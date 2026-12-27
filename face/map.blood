@@ -1,0 +1,673 @@
+/// The map: every shape of a table or a result, drawn under the pointer, and one shape in a row's details.
+///
+/// This file decides what to look at. The pictures are made by the thread in work/painter.blood.
+namespace snom
+
+@derive(Eq, Show)
+pub enum MapMsg { In, Out, Fit, Near, Step(i64), Tint(Option<u64>), Only(u8), Column(u64), Rows, Show, More, CopyAs(GeoForm) }
+
+@derive(Copy, Eq, Show)
+pub enum GeoForm { Json, Wkt, Wkb }
+
+/// One line of the legend.
+@derive(Eq, Show)
+pub struct Tone2 { ink: u8, says: str, count: u64 }
+
+/// What a tab remembers about its map.
+pub struct Chart {
+    /// A query shows its map in place of its rows.
+    open: bool = false
+    facts: Vec<ChartFacts> = []
+    /// Which of several columns of shapes is shown.
+    which: u64 = 0
+    view: Option<MapView> = .None
+    /// The room it was fitted to. It is fitted again when that changes, until somebody moves the map.
+    fitted: Option<(f64, f64)> = .None
+    /// Where the view is going, from where, and since when.
+    goal: Option<(MapView, MapView, u64)> = .None
+    hold: Option<(f32, f32, MapView, bool)> = .None
+    /// The current row is marked on the map.
+    pick: bool = false
+    /// The column that colours the shapes, and what came of it.
+    tint: Option<u64> = .None
+    tint_for: str = ""
+    tints: Vec<u8> = []
+    legend: Vec<Tone2> = []
+    ramp: bool = false
+    /// Only this ink is shown in colour.
+    only: Option<u8> = .None
+}
+
+/// A picture the window holds.
+pub struct Plate { key: ChartKey = ChartKey { tab: 0, at: 0, col: 0 }, view: MapView = MapView {}, w: u64 = 0, h: u64 = 0, image: Option<ui.ImageId> = .None }
+
+/// One that has come and is not on the screen's card yet.
+pub struct Fresh { plate: u64, key: ChartKey, view: MapView, w: u64, h: u64, rgba: Vec<u8> }
+
+pub struct Maps {
+    plates: Vec<Plate> = [Plate {}, Plate {}, Plate {}]
+    fresh: Vec<Fresh> = []
+    /// Pixels to a point on the screen the window is on.
+    px: f64 = 2.0
+    turn: u64 = 0
+    /// What the last picture was asked for, and since when it is awaited: 0 when it has come.
+    asked: str = ""
+    busy: u64 = 0
+    look_asked: str = ""
+    look_turn: u64 = 0
+    look_busy: bool = false
+    facts: Option<ShapeFacts> = .None
+}
+
+pub fn map_id(kind: TabKind) -> ui.Id { ui.key("root").child("face").child("main").child(if kind is .Table { "table" } else { "query" }).child("map-at").child("map") }
+
+/// Whether a tab has shapes to show, and whether it shows them now.
+pub fn Tab.has_map(t: Tab) -> bool { t.at < t.results.len() && !t.results[t.at].rows.maps.is_empty() }
+pub fn Tab.on_map(t: Tab) -> bool { (if t.kind is .Table { t.side is .Map } else { t.chart.open }) && t.has_map() }
+
+/// The column of shapes the map shows.
+pub fn Tab.map_col(t: Tab) -> u64 { let m: view Vec<GeoCol> = t.results[t.at].rows.maps; m[std.num.min<u64>(t.chart.which, m.len() - 1)].col }
+
+pub fn Tab.map_facts(t: Tab) -> Option<ChartFacts> {
+    if !t.has_map() { return .None }
+    let col = t.map_col()
+    for f in t.chart.facts { if f.key.at == t.at && f.key.col == col { return .Some(f) } }
+    .None
+}
+
+pub fn App.drop_charts(mut a: App, tab: u64) { a.job(PAINT_LANE, .Paint { chore: .Forget { tab, keep: [] } }) }
+
+// ---- Colours
+
+priv fn channel(x: f32) -> u32 {
+    let v = x.to_f64().max(0.0).min(1.0)
+    let g = if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.pow(1.0 / 2.4) - 0.055 }
+    (g * 255.0 + 0.5).to_u32()
+}
+
+pub fn plain_rgb(c: ui.Color) -> u32 { (channel(c.r) << 16) | (channel(c.g) << 8) | channel(c.b) }
+
+/// Five colours that stay apart for everybody, also side by side, also for those who see fewer of them.
+/// More than five cannot, so the rest of the values share a grey.
+priv fn map_inks(l: Look) -> Vec<u32> { if l.dark { [0x5470F2, 0x1DD274, 0xC2169A, 0xD78FF6, 0xA67C2C] } else { [0x1495E0, 0xB55987, 0x02A824, 0x442DC6, 0x4C6610] } }
+/// One colour in five strengths, for numbers.
+priv fn map_ramp(l: Look) -> Vec<u32> { if l.dark { [0x1757AC, 0x2370CD, 0x519CED, 0x9DC8F7, 0xE4F0FE] } else { [0x84B9F3, 0x519CED, 0x2370CD, 0x1757AC, 0x0E3D7E] } }
+priv const INKS: u8 = 5
+
+/// The ground with some of the ink in it.
+priv fn Look.tone(l: Look, x: f32) -> u32 { plain_rgb(ui.Color.over_srgb(l.card, l.ink, x)) }
+
+priv fn App.canvas(a: App, c: Chart, w: f64, h: f64) -> Canvas {
+    let l: view Look = a.look
+    let inks: Vec<u32> = if c.tint is .None { [plain_rgb(l.accent)] } else { let v = if c.ramp { map_ramp(l) } else { map_inks(l) }; v.push(plain_rgb(l.faint)); v }
+    if c.only is .Some(k) { for i in 0..inks.len() { if i != k.to_u64() { inks[i] = l.tone(0.22) } } }
+    let same = contrast(l.accent, l.ink) < 1.4
+    Canvas {
+        view: c.view ?? MapView {}, w: (w * a.maps.px).round().max(1.0).to_u64(), h: (h * a.maps.px).round().max(1.0).to_u64(), px: a.maps.px
+        sea: plain_rgb(l.card), land: l.tone(if l.dark { 0.10 } else { 0.075 }), grid: l.tone(0.10), halo: plain_rgb(l.card), inks
+        pick: if same { if l.dark { 0xFF9A5C } else { 0xE8590C } } else { plain_rgb(l.ink) }
+    }
+}
+
+priv fn looks_like(c: Canvas) -> str { "${c.view.x} ${c.view.y} ${c.view.scale} ${c.w} ${c.h} ${c.px} ${c.sea} ${c.land} ${c.pick} ${c.picked ?? 0} ${c.picked is .None} ${c.inks.len()} ${c.inks[0]} ${c.inks[c.inks.len() - 1]}" }
+
+/// Sorts the rows of a column into the colours of the map.
+priv fn Tab.paint_by(mut t: Tab) {
+    let .Some(col) = t.chart.tint else { return }
+    let rows = t.results[t.at].rows.count()
+    let mark = "${t.at} $col $rows ${t.turn} ${t.took_ns}"
+    if mark == t.chart.tint_for { return }
+    t.chart.tint_for = mark
+    let r: view Rows = t.results[t.at].rows
+    if col >= r.width() { t.chart.tint = .None; return }
+    let tints: Vec<u8> = Vec.filled(rows, INKS)
+    let legend: Vec<Tone2> = []
+    let nums: Vec<f64> = []
+    let numbers = r.cols[col].kind == NUMBER
+    let counts: Map<str, u64> = Map.new()
+    let names: Vec<str> = []
+    for i in 0..rows {
+        if r.is_null(i, col) { continue }
+        let b = r.bytes(i, col)
+        let text = std.text.from_utf8_lossy(b[0..std.num.min<u64>(b.len(), 80)])
+        if numbers { nums.push(std.num.parse_f64(text) ?? 0.0) }
+        if counts.get_view(text) is .Some(n) { let k = n + 1; counts.insert(text, k) } else if names.len() < 5000 { names.push(text.clone()); counts.insert(text, 1) }
+    }
+    t.chart.ramp = numbers && names.len() > INKS.to_u64()
+    if t.chart.ramp {
+        // Each strength gets as many rows as the others, so that one far number does not wash out the rest.
+        nums.sort()
+        let edges: Vec<f64> = []
+        for k in 1..INKS.to_u64() { edges.push(nums[k * nums.len() / INKS.to_u64()]) }
+        let many: Vec<u64> = Vec.filled(INKS.to_u64(), 0)
+        for i in 0..rows {
+            if r.is_null(i, col) { continue }
+            let x = std.num.parse_f64(r.cell(i, col)) ?? 0.0
+            let k: u64 = 0
+            while k < edges.len() && x >= edges[k] { k += 1 }
+            tints[i] = k.to_u8()
+            many[k] += 1
+        }
+        for k in 0..INKS.to_u64() {
+            let from = if k == 0 { nums[0] } else { edges[k - 1] }
+            if many[k] > 0 { legend.push(Tone2 { ink: k.to_u8(), says: "from ${round_word(from)}", count: many[k] }) }
+        }
+        legend[0].says = "under ${round_word(edges[0])}"
+    } else {
+        let top: Vec<(str, u64)> = []
+        for n in names { top.push((n.clone(), counts.get(n) ?? 0)) }
+        top.sort_by { x, y => if x.1 > y.1 || x.1 == y.1 && x.0 < y.0 { .Less } else { .Greater } }
+        for i in 0..rows {
+            if r.is_null(i, col) { continue }
+            let b = r.bytes(i, col)
+            let text = std.text.from_utf8_lossy(b[0..std.num.min<u64>(b.len(), 80)])
+            for k in 0..std.num.min<u64>(top.len(), INKS.to_u64()) { if top[k].0 == text { tints[i] = k.to_u8(); break } }
+        }
+        for k in 0..std.num.min<u64>(top.len(), INKS.to_u64()) { legend.push(Tone2 { ink: k.to_u8(), says: if top[k].0 == "" { "Empty" } else { top[k].0.clone() }, count: top[k].1 }) }
+    }
+    let rest: u64 = 0
+    for x in tints { if x == INKS { rest += 1 } }
+    if rest > 0 { legend.push(Tone2 { ink: INKS, says: if names.len() > INKS.to_u64() && !t.chart.ramp { "Others" } else { "NULL" }, count: rest }) }
+    t.chart.tints = tints
+    t.chart.legend = legend
+}
+
+// ---- Asking for pictures
+
+/// How much room the map has.
+priv fn App.map_room(a: App) -> (f64, f64) { let f = a.frame(); ((f.w - f.detail).to_f64(), f.grid.to_f64()) }
+
+pub fn App.map_moving(a: App) -> bool { if !a.has_tab() { return false }; let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]; t.on_map() && t.chart.goal is .Some(_) }
+pub fn App.map_awaits(a: App) -> bool { a.maps.busy > 0 || a.maps.look_busy }
+
+/// Whether the map or the details still wait for what they need, for scripts.
+pub fn App.map_unready(a: App) -> bool {
+    if a.map_awaits() || a.map_moving() { return true }
+    if !a.has_tab() { return false }
+    let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+    t.on_map() && t.map_facts() is .None
+}
+
+/// Keeps the map in step with everything it shows. Runs before every picture of the window.
+pub fn App.map_tick(mut a: App) {
+    if !a.has_tab() { return }
+    let s = a.here
+    let i = a.sessions[s].tab
+    a.look_tick()
+    a.near_tick()
+    if !a.sessions[s].tabs[i].on_map() { return }
+    let .Some(f) = a.sessions[s].tabs[i].map_facts() else { return }
+    let (w, h) = a.map_room()
+    if a.sessions[s].tabs[i].chart.goal is .Some(g) {
+        let span = 220_000_000u64
+        let gone = if a.now > g.2 { a.now - g.2 } else { 0 }
+        if a.calm || gone >= span { a.sessions[s].tabs[i].chart.view = .Some(g.1); a.sessions[s].tabs[i].chart.goal = .None } else {
+            let x = 1.0 - gone.to_f64() / span.to_f64()
+            a.sessions[s].tabs[i].chart.view = .Some(between(g.0, g.1, 1.0 - x * x * x))
+        }
+    }
+    if a.sessions[s].tabs[i].chart.fitted is .Some(r) { if r.0 != w || r.1 != h { a.sessions[s].tabs[i].chart.view = .None } }
+    if a.sessions[s].tabs[i].chart.view is .None { a.sessions[s].tabs[i].chart.fitted = .Some((w, h)); a.sessions[s].tabs[i].chart.view = .Some(if f.drawn > 0 { view_of_box(f.box, w, h, f.plain) } else { MapView { scale: w } }.kept(w, h, f.plain)) }
+    a.sessions[s].tabs[i].chart.view = .Some((a.sessions[s].tabs[i].chart.view ?? MapView {}).kept(w, h, f.plain))
+    if a.maps.busy > 0 { return }
+    a.sessions[s].tabs[i].paint_by()
+    let t: view Tab = a.sessions[s].tabs[i]
+    let c = a.canvas(t.chart, w, h)
+    if t.chart.pick && t.grid.row < t.results[t.at].rows.count() { c.picked = .Some(t.grid.row) }
+    let mark = "${f.key} ${f.found} ${f.drawn} ${t.turn} ${t.chart.tint_for} ${t.chart.only is .None} ${t.chart.only ?? 0} ${looks_like(c)}"
+    if mark == a.maps.asked { return }
+    if t.chart.tint is .Some(_) { c.tints = t.chart.tints.clone() }
+    a.maps.asked = mark
+    a.maps.busy = std.num.max<u64>(a.now, 1)
+    a.maps.turn += 1
+    let j: Job = .Paint { chore: .Paint { key: f.key, turn: a.maps.turn, canvas: c } }
+    a.job(PAINT_LANE, move j)
+}
+
+/// Part of the way from one view to another, so that whatever stays in place really does.
+priv fn between(p: MapView, q: MapView, k: f64) -> MapView {
+    let scale = p.scale * (q.scale / p.scale).pow(k)
+    let (a, b, c) = (1.0 / p.scale, 1.0 / q.scale, 1.0 / scale)
+    let part = if (a - b).abs() < a * 1.0e-6 { k } else { (a - c) / (a - b) }
+    MapView { x: p.x + (q.x - p.x) * part, y: p.y + (q.y - p.y) * part, scale }
+}
+
+pub const LOOK_W: f32 = 267.0
+pub const LOOK_H: f32 = 168.0
+
+/// The column whose shape a row's details draw: the current one when it holds shapes, or else the first with one.
+pub fn Tab.look_col(t: Tab) -> Option<u64> {
+    if !t.has_map() || t.grid.row >= t.results[t.at].rows.count() { return .None }
+    let r: view Rows = t.results[t.at].rows
+    if r.map_at(t.grid.col) is .Some(k) { if r.maps[k].says_of(t.grid.row).len() > 0 { return .Some(t.grid.col) } }
+    for m in r.maps { if m.says_of(t.grid.row).len() > 0 { return .Some(m.col) } }
+    .None
+}
+
+/// Asks for the map in the row's details when the row changes.
+priv fn App.look_tick(mut a: App) {
+    if a.maps.look_busy || a.frame().detail <= 0.0 { return }
+    let s = a.here
+    let t: view Tab = a.sessions[s].tabs[a.sessions[s].tab]
+    let .Some(col) = t.look_col() else { return }
+    let r: view Rows = t.results[t.at].rows
+    let c = a.canvas(Chart {}, LOOK_W.to_f64(), LOOK_H.to_f64())
+    let mark = a.look_mark(t, col)
+    if mark == a.maps.look_asked { return }
+    let raw = r.bytes(t.grid.row, col).to_vec()
+    let (kind, type_name) = (r.kind(t.grid.row, col), r.cols[col].type_name.clone())
+    a.maps.look_asked = mark
+    a.maps.look_turn += 1
+    a.maps.look_busy = true
+    let j: Job = .Paint { chore: .Look { turn: a.maps.look_turn, engine: a.engine(), type_name, kind, raw, canvas: c } }
+    a.job(PAINT_LANE, move j)
+}
+
+priv fn App.look_mark(a: App, t: Tab, col: u64) -> str { "${t.id} ${t.at} ${t.turn} ${t.took_ns} ${t.grid.row} $col ${a.worn} ${a.look.dark} ${a.maps.px}" }
+
+pub fn App.hear_drawn(mut a: App, move n: News) {
+    let d: Drawn = match move n { .Drawn { drawn } => drawn, _ => return }
+    match move d {
+        .Charted { facts } => for s in 0..a.sessions.len() { for i in 0..a.sessions[s].tabs.len() { if a.sessions[s].tabs[i].id == facts.key.tab {
+            a.sessions[s].tabs[i].chart.facts.retain { f => f.key != facts.key }
+            a.sessions[s].tabs[i].chart.facts.push(facts)
+        } } }
+        .Painted { plate, key, view, w, h, rgba, .. } => {
+            if plate == PLATE_MAP { a.maps.busy = 0 }
+            a.maps.fresh.push(Fresh { plate, key, view, w, h, rgba })
+            a.need(.Plate)
+        }
+        .Struck { key, row } => a.struck(key, row)
+        .Found { key, near, box } => a.found_at(key, near, box)
+        .Looked { turn, facts, .. } => if turn == a.maps.look_turn { a.maps.look_busy = false; a.maps.facts = .Some(facts) }
+        .Photographed { turn, w, h, did } => a.photo_came(turn, w, h, match did { 1 => .Done, 2 => .Large, _ => .Broken })
+    }
+}
+
+priv fn App.map_tab(a: App, key: ChartKey) -> bool { a.has_tab() && a.sessions[a.here].tabs[a.sessions[a.here].tab].id == key.tab && a.sessions[a.here].tabs[a.sessions[a.here].tab].at == key.at }
+
+priv fn App.struck(mut a: App, key: ChartKey, row: Option<u64>) {
+    if !a.map_tab(key) { return }
+    let s = a.here
+    let i = a.sessions[s].tab
+    a.sessions[s].tabs[i].chart.pick = row is .Some(_)
+    let .Some(r) = row else { return }
+    let n = a.sessions[s].tabs[i].count()
+    a.sessions[s].tabs[i].grid.go(r.to_i64(), a.sessions[s].tabs[i].grid.col.to_i64(), false, n)
+}
+
+/// Goes to a shape: near it when asked, and only as far as needed when it is out of sight.
+priv fn App.found_at(mut a: App, key: ChartKey, near: bool, b: (f64, f64, f64, f64)) {
+    if !a.map_tab(key) { return }
+    let s = a.here
+    let i = a.sessions[s].tab
+    let .Some(f) = a.sessions[s].tabs[i].map_facts() else { return }
+    let (w, h) = a.map_room()
+    let v = a.sessions[s].tabs[i].chart.view ?? MapView {}
+    if near { a.map_go(view_of_box(b, w, h, f.plain)); return }
+    let (x, y) = v.from_middle((b.0 + b.2) / 2.0, (b.1 + b.3) / 2.0)
+    if x.abs() < w * 0.46 && y.abs() < h * 0.44 { return }
+    a.map_go(MapView { x: (b.0 + b.2) / 2.0, y: (b.1 + b.3) / 2.0, scale: v.scale })
+}
+
+priv fn App.map_go(mut a: App, to: MapView) {
+    let s = a.here
+    let i = a.sessions[s].tab
+    let (w, h) = a.map_room()
+    let plain = if a.sessions[s].tabs[i].map_facts() is .Some(f) { f.plain } else { false }
+    let from = a.sessions[s].tabs[i].chart.view ?? to
+    let q = to.kept(w, h, plain)
+    // The short way round the world.
+    if !plain { while q.x - from.x > 0.5 { from.x += 1.0 }; while from.x - q.x > 0.5 { from.x -= 1.0 } }
+    a.sessions[s].tabs[i].chart.fitted = .None
+    a.sessions[s].tabs[i].chart.goal = .Some((from, q, a.now))
+}
+
+/// Zooms by a factor around a place on the screen, measured from the middle.
+priv fn App.map_zoom(mut a: App, by: f64, x: f64, y: f64, slow: bool) {
+    let s = a.here
+    let i = a.sessions[s].tab
+    let v = a.sessions[s].tabs[i].chart.view ?? MapView {}
+    // Keys pressed fast add up instead of starting over.
+    if slow && a.sessions[s].tabs[i].chart.goal is .Some(g) { v = g.1 }
+    let (w, h) = a.map_room()
+    let plain = if a.sessions[s].tabs[i].map_facts() is .Some(f) { f.plain } else { false }
+    let to = MapView { x: v.x, y: v.y, scale: v.scale * by }.kept(w, h, plain)
+    to.x = v.x + x / v.scale - x / to.scale
+    to.y = v.y + y / v.scale - y / to.scale
+    if slow { a.map_go(to) } else { a.sessions[s].tabs[i].chart.goal = .None; a.sessions[s].tabs[i].chart.fitted = .None; a.sessions[s].tabs[i].chart.view = .Some(to.kept(w, h, plain)) }
+}
+
+priv fn App.map_slide(mut a: App, dx: f64, dy: f64) {
+    let s = a.here
+    let i = a.sessions[s].tab
+    let v = a.sessions[s].tabs[i].chart.view ?? MapView {}
+    if a.sessions[s].tabs[i].chart.goal is .Some(g) { v = g.1 }
+    a.map_go(MapView { x: v.x + dx / v.scale, y: v.y + dy / v.scale, scale: v.scale })
+}
+
+pub fn App.map_msg(mut a: App, m: MapMsg) {
+    a.menu = .None
+    if !a.has_tab() { return }
+    let s = a.here
+    let i = a.sessions[s].tab
+    if !a.sessions[s].tabs[i].has_map() { return }
+    let kind = a.sessions[s].tabs[i].kind
+    // A press on a button in the foot leaves the keys with the map.
+    if a.sessions[s].tabs[i].on_map() { a.focus = .Some(map_id(kind)) }
+    match m {
+        .In => a.map_zoom(1.9, 0.0, 0.0, true)
+        .Out => a.map_zoom(1.0 / 1.9, 0.0, 0.0, true)
+        .Fit => if a.sessions[s].tabs[i].map_facts() is .Some(f) { if f.drawn > 0 { let (w, h) = a.map_room(); a.map_go(view_of_box(f.box, w, h, f.plain)); a.sessions[s].tabs[i].chart.fitted = .Some((w, h)) } }
+        .Near => a.map_find(true)
+        .Step(by) => {
+            // To the next row that has a shape.
+            let r: view Rows = a.sessions[s].tabs[i].results[a.sessions[s].tabs[i].at].rows
+            let col = a.sessions[s].tabs[i].map_col()
+            let .Some(k) = r.map_at(col) else { return }
+            let n = r.count().to_i64()
+            let at = a.sessions[s].tabs[i].grid.row.to_i64()
+            if a.sessions[s].tabs[i].chart.pick { at += by }
+            while at >= 0 && at < n && r.maps[k].says_of(at.to_u64()).len() == 0 { at += if by < 0 { -1 } else { 1 } }
+            if at < 0 || at >= n { return }
+            let all = a.sessions[s].tabs[i].count()
+            a.sessions[s].tabs[i].grid.go(at, a.sessions[s].tabs[i].grid.col.to_i64(), false, all)
+            a.sessions[s].tabs[i].chart.pick = true
+            a.map_find(false)
+        }
+        .Tint(c) => { a.sessions[s].tabs[i].chart.tint = c; a.sessions[s].tabs[i].chart.tint_for = ""; a.sessions[s].tabs[i].chart.tints = []; a.sessions[s].tabs[i].chart.legend = []; a.sessions[s].tabs[i].chart.only = .None }
+        .Only(k) => a.sessions[s].tabs[i].chart.only = if a.sessions[s].tabs[i].chart.only == Option.Some(k) { .None } else { .Some(k) }
+        .Column(k) => { a.menu = .None; a.sessions[s].tabs[i].chart.which = k; a.sessions[s].tabs[i].chart.view = .None; a.sessions[s].tabs[i].chart.goal = .None }
+        .Show => {
+            if kind is .Table { a.sessions[s].tabs[i].side = .Map } else { a.sessions[s].tabs[i].chart.open = true }
+            if a.sessions[s].tabs[i].grid.row > 0 { a.sessions[s].tabs[i].chart.pick = true }
+            // The column the cursor is in is the one that is meant.
+            let r: view Rows = a.sessions[s].tabs[i].results[a.sessions[s].tabs[i].at].rows
+            if r.map_at(a.sessions[s].tabs[i].grid.col) is .Some(k) { if k != a.sessions[s].tabs[i].chart.which { a.sessions[s].tabs[i].chart.which = k; a.sessions[s].tabs[i].chart.view = .None } }
+            a.focus = .Some(map_id(kind))
+        }
+        .Rows => { if kind is .Table { a.sessions[s].tabs[i].side = .Data } else { a.sessions[s].tabs[i].chart.open = false }; a.focus = .Some(grid_id(kind)) }
+        .More => a.load_more()
+        .CopyAs(f) => a.copy_shape(f)
+    }
+}
+
+priv fn App.map_find(mut a: App, near: bool) {
+    let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+    if t.map_facts() is .Some(f) && t.chart.pick { a.job(PAINT_LANE, .Paint { chore: .Find { key: f.key, row: t.grid.row, near } }) }
+}
+
+/// Whether the current cell holds a shape.
+pub fn Tab.shape_here(t: Tab) -> bool { t.width() > 0 && t.count() > 0 && t.shape_at(t.grid.row, t.grid.col) is .Some(_) }
+
+/// Copies the shapes in the current cells of their column in the form asked for.
+priv fn App.copy_shape(mut a: App, f: GeoForm) {
+    let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+    let .Some(col) = t.look_col() else { return }
+    let r: view Rows = t.results[t.at].rows
+    let (r0, r1, _, _) = t.grid.area()
+    if f is .Json && r1 > r0 { a.copy_cells(.Some(.GeoJson)); return }
+    let out = std.bytes.Bytes.new()
+    let n: u64 = 0
+    for row in r0..std.num.min<u64>(r1 + 1, r.count()) {
+        let .Some(g) = geo_cell(a.engine(), r.cols[col].type_name, r.kind(row, col), r.bytes(row, col)) else { continue }
+        if n > 0 { out.push_str("\n") }
+        n += 1
+        match f {
+            // GeoJSON is longitude and latitude, whatever the table keeps.
+            .Json => match g.on_globe() { .Some(x) => out.push_str(x.geojson()), .None => { a.tell(no_globe(g), true); return } }
+            .Wkt => out.push_str(g.wkt())
+            .Wkb => push_hex(mut out, g.wkb(true).view_of())
+        }
+    }
+    a.need(.Copy { text: std.text.from_utf8_lossy(out.view_of()) })
+    a.tell("${if n > 1 { "${grouped(n)} shapes copied" } else { "Copied" }} as ${match f { .Json => "GeoJSON", .Wkt => "WKT", .Wkb => "WKB" }}", false)
+}
+
+pub fn App.map_in(mut a: App, e: ui.InputEvent) {
+    if !a.has_tab() { return }
+    let s = a.here
+    let i = a.sessions[s].tab
+    if !a.sessions[s].tabs[i].on_map() { return }
+    let (w, h) = a.map_room()
+    let (x, y) = (e.x.to_f64() - w / 2.0, e.y.to_f64() - h / 2.0)
+    let v = a.sessions[s].tabs[i].chart.view ?? MapView {}
+    match e.kind {
+        .Wheel { dy, precise, .. } => {
+            let d = std.num.clamp<f64>(dy.to_f64() * (if precise { 0.006 } else { 0.03 }), -0.7, 0.7)
+            a.map_zoom((0.0 - d).exp(), x, y, false)
+        }
+        .Down { button, clicks } => {
+            a.sessions[s].tabs[i].chart.goal = .None
+            if button is .Right {
+                if !a.sessions[s].tabs[i].chart.pick { return }
+                if a.sessions[s].tabs[i].look_col() is .Some(c) { a.sessions[s].tabs[i].grid.col = c; a.sessions[s].tabs[i].grid.to_col = c; a.sessions[s].tabs[i].grid.to_row = a.sessions[s].tabs[i].grid.row }
+                let f2 = a.frame()
+                a.menu = .Cell { x: f2.x + e.x, y: a.h - FOOT - h.to_f32() + e.y }
+                return
+            }
+            if !(button is .Left) { return }
+            if clicks == 2 { a.map_zoom(2.2, x, y, true); a.sessions[s].tabs[i].chart.hold = .None; return }
+            a.sessions[s].tabs[i].chart.hold = .Some((e.x, e.y, v, false))
+        }
+        .Move => if a.sessions[s].tabs[i].chart.hold is .Some(p) {
+            let (dx, dy) = ((e.x - p.0).to_f64(), (e.y - p.1).to_f64())
+            // A press that wobbles is still a press.
+            if !p.3 && dx.hypot(dy) < 4.0 { return }
+            let from = p.2
+            a.sessions[s].tabs[i].chart.fitted = .None
+            a.sessions[s].tabs[i].chart.view = .Some(MapView { x: from.x - dx / from.scale, y: from.y - dy / from.scale, scale: from.scale })
+            a.sessions[s].tabs[i].chart.hold = .Some((p.0, p.1, from, true))
+        }
+        .Up { .. } => {
+            if a.sessions[s].tabs[i].chart.hold is .Some(p) && !p.3 {
+                if a.sessions[s].tabs[i].map_facts() is .Some(f) { a.job(PAINT_LANE, .Paint { chore: .Hit { key: f.key, x: v.x + x / v.scale, y: v.y + y / v.scale, reach: 9.0 / v.scale } }) }
+            }
+            a.sessions[s].tabs[i].chart.hold = .None
+        }
+        .Cancel => a.sessions[s].tabs[i].chart.hold = .None
+        .Text { text } => match text { "+" | "=" => a.map_msg(.In), "-" | "_" => a.map_msg(.Out), "0" => a.map_msg(.Fit), "n" | "j" => a.map_msg(.Step(1)), "p" | "k" => a.map_msg(.Step(-1)), "z" => a.map_msg(.Near), "l" => a.map_msg(.More)
+            "c" => { let n = a.sessions[s].tabs[i].results[a.sessions[s].tabs[i].at].rows.maps.len(); if n > 1 { let next = (a.sessions[s].tabs[i].chart.which + 1) % n; a.map_msg(.Column(next)) } }
+            _ => {}
+        }
+        .Key { key, .. } => match key {
+            .Left => a.map_slide(-90.0, 0.0), .Right => a.map_slide(90.0, 0.0), .Up => a.map_slide(0.0, -90.0), .Down => a.map_slide(0.0, 90.0)
+            .PageDown => a.map_msg(.Step(1)), .PageUp => a.map_msg(.Step(-1)), .Home => a.map_msg(.Fit), .Enter => a.map_msg(.Near)
+            .Space => { if a.sessions[s].tabs[i].look_col() is .Some(c) { a.sessions[s].tabs[i].grid.col = c; a.sessions[s].tabs[i].grid.to_col = c }; a.open_value() }
+            _ => {}
+        }
+        _ => {}
+    }
+}
+
+// ---- Drawing
+
+/// Something at a place, which may be partly outside. Its corner is given from the corner of the box around it.
+priv fn placed(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, body: |mut ui.View<Msg>| -> ()) {
+    if x + w <= 0.0 || y + h <= 0.0 { return }
+    v.row(key, ui.Box { w: .Fixed { pt: x + w }, h: .Fixed { pt: y + h }, align: .End }) { mut v =>
+        v.col("x", ui.Box { w: .Fixed { pt: x + w }, h: .Fixed { pt: h }, align: .End }) { mut v => v.stack("it", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v => body(mut v) } }
+    }
+}
+
+/// A picture of a map, moved to where the map has gone since it was drawn.
+priv fn draw_plate(mut v: ui.View<Msg>, p: Plate, now: MapView, w: f64, h: f64, px: f64) {
+    let .Some(id) = p.image else { return }
+    let r = now.scale / p.view.scale
+    let (iw, ih) = (p.w.to_f64() / px * r, p.h.to_f64() / px * r)
+    let dx = p.view.x - now.x
+    let (x, y) = (w / 2.0 + dx * now.scale - iw / 2.0, h / 2.0 + (p.view.y - now.y) * now.scale - ih / 2.0)
+    if !iw.is_finite() || iw > 60000.0 || iw < 2.0 { return }
+    placed(mut v, "plate", x.to_f32(), y.to_f32(), iw.to_f32(), ih.to_f32()) { mut v => v.image("map", ui.Size { w: iw.to_f32(), h: ih.to_f32() }, id) }
+}
+
+/// Small words on the map, on a little of its ground so that shapes do not run through them.
+priv fn small_note(mut v: ui.View<Msg>, l: Look, key: str, text: str) {
+    v.row(key, ui.Box { w: .Hug, style: v.style(ui.Style { bg: .Some(ui.Color.with_alpha(l.card, 0.95)), radius: 3.0, pad: ui.Insets.xy(3.0, 0.0) }) }) { mut v => words(mut v, "t", text, 10.5, ui.FACE_REGULAR, l.dim) }
+}
+
+pub fn draw_map(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, h: f32) {
+    let l: view Look = a.look
+    let (fw, fh) = (w.to_f64(), h.to_f64())
+    v.stack("map", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(ui.Style { clip_children: true, bg: .Some(l.card) }) }) { mut v =>
+        if t.map_facts() is .Some(f) && t.chart.view is .Some(now) {
+            let p: view Plate = a.maps.plates[0]
+            if p.key == f.key {
+                // The world may have gone round since.
+                let near = now
+                if !f.plain { while near.x - p.view.x > 0.5 { near.x -= 1.0 }; while p.view.x - near.x > 0.5 { near.x += 1.0 } }
+                draw_plate(mut v, p, near, fw, fh, a.maps.px)
+            }
+            v.stack("labels", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.decorative()
+                let k: u64 = 0
+                for g in grid_lines(now, fw, fh, f.plain) {
+                    k += 1
+                    let at = if g.down { fw / 2.0 + (g.at - now.x) * now.scale } else { fh / 2.0 + (g.at - now.y) * now.scale }
+                    if g.down { if at > 70.0 && at < fw - 60.0 { placed(mut v, "g$k", at.to_f32() + 4.0, 4.0, 90.0, 14.0) { mut v => small_note(mut v, l, "t", g.says) } } }
+                    else if at > 34.0 && at < fh - 62.0 { placed(mut v, "g$k", 6.0, at.to_f32() + 2.0, 90.0, 14.0) { mut v => small_note(mut v, l, "t", g.says) } }
+                }
+                if !f.plain {
+                    let (long, says) = scale_mark(now)
+                    placed(mut v, "scale", 10.0, h - 26.0, 220.0, 18.0) { mut v =>
+                        v.col("in", ui.Box { gap: 2.0 }) { mut v =>
+                            small_note(mut v, l, "t", says)
+                            v.rect("bar", ui.Box { w: .Fixed { pt: long.to_f32() }, h: .Fixed { pt: 1.5 }, style: v.style(ui.Style { bg: .Some(l.faint) }) })
+                        }
+                    }
+                    if w > 420.0 { v.col("credit", ui.Box { h: .Fill, w: .Fill, align: .End, justify: .End, pad: ui.Insets.xy(10.0, 7.0) }) { mut v => small_note(mut v, l, "t", "Coast from Natural Earth, good to about 1 km") } }
+                } else { v.col("credit", ui.Box { h: .Fill, w: .Fill, align: .End, justify: .End, pad: ui.Insets.xy(10.0, 7.0) }) { mut v => small_note(mut v, l, "t", if f.srid == 0 { "No SRID, so a plain grid" } else { "SRID ${f.srid} is not one this app can place, so a plain grid" }) } }
+            }
+            if t.chart.tint is .Some(_) && !t.chart.legend.is_empty() { draw_legend(mut v, a, t, w) }
+            if f.drawn == 0 { v.col("none", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => v.decorative(); words(mut v, "t", "Nothing to draw in these rows", BODY, ui.FACE_REGULAR, l.dim) } }
+        }
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Focus | .Blur | .Leave | .Mods | .KeyUp { .. } | .Composing { .. } => .Pass
+            .Move => if t.chart.hold is .None { .Pass } else { .Send(.MapIn(e)) }
+            .Key { key, .. } => if map_leaves(key, e.mods) { .Pass } else { .Send(.MapIn(e)) }
+            _ => .Send(.MapIn(e))
+        }
+    }
+    v.describe(ui.SELECTABLE, "")
+}
+
+priv fn map_leaves(key: ui.KeyIn, m: ui.Mods) -> bool { m.cmd || m.ctrl || (match key { .Left | .Right | .Up | .Down | .PageUp | .PageDown | .Home | .Enter | .Space => false, _ => true }) }
+
+priv fn draw_legend(mut v: ui.View<Msg>, a: App, t: Tab, w: f32) {
+    let l: view Look = a.look
+    let inks = a.canvas(Chart { tint: t.chart.tint, ramp: t.chart.ramp }, 1.0, 1.0).inks
+    placed(mut v, "legend", w - 208.0, 24.0, 200.0, t.chart.legend.len().to_f32() * 24.0 + 6.0) { mut v =>
+        v.col("list", ui.Box { w: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.with_alpha(l.card, 0.96)), radius: l.r2, pad: ui.Insets.xy(3.0, 3.0) }) }) { mut v =>
+            for k in 0..t.chart.legend.len() {
+                let x: view Tone2 = t.chart.legend[k]
+                let off = t.chart.only is .Some(o) && o != x.ink
+                v.stack_ix(k, ui.Box { w: .Fill, h: .Fixed { pt: 24.0 } }) { mut v =>
+                    let id = v.scope_id().child("only")
+                    v.button_box("only", x.says, .Fill, .Fill, v.style(ui.Style { font: face(0.0, 0), radius: l.r1, bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hush), pad: ui.Insets.zero(), focus_for: id }), .OnMap(.Only(x.ink)))
+                    v.row("over", ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                        v.decorative()
+                        v.rect("ink", ui.Box { w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 9.0 }, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(inks[x.ink.to_u64()], if off { 0.25 } else { 1.0 })), radius: 4.5 }) })
+                        words_fill(mut v, "says", fit(mut v, x.says, face(12.0, ui.FACE_REGULAR), 118.0), 12.0, ui.FACE_REGULAR, if off { l.faint } else { l.ink })
+                        words(mut v, "count", grouped(x.count), 12.0, ui.FACE_REGULAR, l.faint)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// How many rows the map draws, and what became of the others.
+pub fn map_note(t: Tab) -> str {
+    let .Some(f) = t.map_facts() else { return "" }
+    let rows = t.results[t.at].rows.count()
+    let all = if t.total is .Some(n) && t.kind is .Table { n } else { rows }
+    let more = t.results[t.at].rows.more
+    let out = if f.drawn == all && !more { "All ${grouped(all)} rows drawn" } else { "${grouped(f.drawn)} of ${if more && all <= rows { "more than " } else { "" }}${grouped(all)} rows drawn" }
+    if f.cut > 0 { out.push(", ${grouped(f.cut)} left out for having too many points") }
+    if f.lost > 0 { out.push(", ${grouped(f.lost)} in another system or nowhere") }
+    out
+}
+
+/// The controls of the map, in the line under it.
+pub fn map_tools(mut v: ui.View<Msg>, a: App, t: Tab, f: Frame) {
+    let l: view Look = a.look
+    let r: view Rows = t.results[t.at].rows
+    if t.chart.pick && f.w > 900.0 && t.grid.row < r.count() { words(mut v, "row", fit(mut v, row_name(t), face(12.0, ui.FACE_MEDIUM), f.w - 760.0), 12.0, ui.FACE_MEDIUM, l.ink) }
+    words(mut v, "drawn", fit(mut v, map_note(t), face(12.0, ui.FACE_REGULAR), std.num.max<f32>(f.w - 560.0, 120.0)), 12.0, ui.FACE_REGULAR, l.dim)
+    v.row("map-do", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v =>
+        if r.more && t.kind is .Table { press(mut v, l, "more-rows", if t.adding { "Loading…" } else { "Load more" }, .Bare, .OnMap(.More)) }
+        let says = if t.chart.tint is .Some(c) { if c < r.width() { r.cols[c].name.clone() } else { "" } } else { "One colour" }
+        drop_press(mut v, l, "tint", fit(mut v, says, face(BODY, ui.FACE_REGULAR), 92.0), 128.0, .ShowMenu(.Tint { x: f.x + f.w - 300.0, y: f.y + f.h - FOOT }))
+        knob(mut v, l, "out", "Zoom out −", "minus", CONTROL, false, .OnMap(.Out))
+        knob(mut v, l, "in", "Zoom in +", "plus", CONTROL, false, .OnMap(.In))
+        knob(mut v, l, "fit", "Show everything 0", "arrow.up.left.and.arrow.down.right", CONTROL, false, .OnMap(.Fit))
+    }
+}
+
+/// The first few things a row says about itself, without its shape.
+priv fn row_name(t: Tab) -> str {
+    let r: view Rows = t.results[t.at].rows
+    let out: Vec<str> = []
+    for c in 0..r.width() {
+        if out.len() == 3 { break }
+        if r.map_at(c) is .Some(_) || r.is_null(t.grid.row, c) || r.bytes(t.grid.row, c).len() > 60 { continue }
+        out.push(r.cell(t.grid.row, c))
+    }
+    std.text.join(out, " · ")
+}
+
+priv fn menu_word(mut v: ui.View<Msg>, l: Look, key: str, text: str) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, align: .End, pad: ui.Insets { left: 9.0, top: 0.0, right: 9.0, bottom: 4.0 } }) { mut v => words(mut v, "t", text, 11.5, ui.FACE_REGULAR, l.dim) }
+}
+
+/// The list of columns that can colour the map, after those that have shapes when there are several.
+pub fn draw_tint_menu(mut v: ui.View<Msg>, a: App, x: f32, y: f32, move close: Msg) {
+    let l: view Look = a.look
+    if !a.has_tab() { return }
+    let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+    if !t.has_map() { return }
+    let r: view Rows = t.results[t.at].rows
+    let several = r.maps.len() > 1
+    let tall = std.num.min<f32>((r.width() - r.maps.len() + 1).to_f32() * (LINE + 1.0) + 9.0 + (if several { r.maps.len().to_f32() * (LINE + 1.0) + 48.0 } else { 0.0 }), 380.0)
+    popup(mut v, l, "menu", std.num.max<f32>(std.num.min<f32>(x, a.w - 240.0), S2), std.num.max<f32>(y - tall, 40.0), 230.0, tall, move close) { mut v =>
+        if several {
+            menu_word(mut v, l, "from", "Shapes in")
+            v.col("columns", ui.Box { w: .Fill }) { mut v =>
+                for k in 0..r.maps.len() { let c = r.maps[k].col; if c < r.width() { menu_item(mut v, l, k, fit(mut v, r.cols[c].name, face(BODY, ui.FACE_REGULAR), 130.0), short_type(r.cols[c].type_name), k == std.num.min<u64>(t.chart.which, r.maps.len() - 1), .OnMap(.Column(k))) } }
+            }
+            menu_word(mut v, l, "by", "Coloured by")
+        }
+        menu_item(mut v, l, 0, "One colour", "", t.chart.tint is .None, .OnMap(.Tint(.None)))
+        for c in 0..std.num.min<u64>(r.width(), 300) { if r.map_at(c) is .None { menu_item(mut v, l, c + 1, fit(mut v, r.cols[c].name, face(BODY, ui.FACE_REGULAR), 130.0), short_type(r.cols[c].type_name), t.chart.tint == Option.Some(c), .OnMap(.Tint(.Some(c)))) } }
+    }
+}
+
+/// The map of one row's shape, among its details, and what is known about it.
+pub fn draw_look(mut v: ui.View<Msg>, a: App) {
+    let l: view Look = a.look
+    let p: view Plate = a.maps.plates[1]
+    let .Some(f) = a.maps.facts else { v.spacer("room", .Fill, .Fixed { pt: LOOK_H }); return }
+    if f.brief == "" { return }
+    v.col("shape", ui.Box { gap: S2, pad: ui.Insets { left: 0.0, top: S1, right: 0.0, bottom: 0.0 } }) { mut v =>
+        if f.drawn {
+            v.stack("frame", ui.Box { w: .Fixed { pt: LOOK_W }, h: .Fixed { pt: LOOK_H }, style: v.style(ui.Style { clip_children: true, radius: l.r2, bg: .Some(l.hush) }) }) { mut v =>
+                if p.image is .Some(id) { v.image("map", ui.Size { w: LOOK_W, h: LOOK_H }, id) }
+                v.on_click(.OnMap(.Show))
+            }
+        }
+        v.text_box("facts", shape_words(f), .Fill, .Hug, v.style(ui.Style { font: face(12.0, ui.FACE_REGULAR), color: .Some(l.dim) }))
+    }
+}
+
+/// One line about a shape: how many points, how long or how wide, and in which system.
+pub fn shape_words(f: ShapeFacts) -> str {
+    let out: Vec<str> = []
+    if f.points > 1 { out.push("${grouped(f.points)} points") }
+    if f.long > 0.0 { out.push(length_word(f.long)) }
+    if f.area > 0.0 { out.push(area_word(f.area)) }
+    if f.extra != "" { out.push("with ${f.extra}") }
+    out.push(if f.srid == 0 { "no SRID" } else { let n = system_name(f.srid); if n == "" { "SRID ${f.srid}, on a plain grid" } else { "SRID ${f.srid}, $n" } })
+    std.text.join(out, " · ")
+}

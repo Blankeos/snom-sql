@@ -147,6 +147,9 @@ priv fn Db.pg_things(mut d: Db) -> Vec<Thing> needs { Line } fails { Fault } {
     out
 }
 
+/// Whether somebody made this type, so it may be a list of words.
+priv fn pg_own_type(ty: str) -> bool { kind_of_type(ty) == TEXT && !(ty.starts_with("character") || ty == "text" || ty == "uuid" || ty == "inet" || ty.starts_with("interval") || ty == "name") }
+
 priv fn Db.pg_shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault } {
     let s = Shape { thing: t.clone() }
     let e = d.engine
@@ -167,6 +170,10 @@ priv fn Db.pg_shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault }
             auto: r.rows.cell(i, 4).len() > 0 || made.len() > 0 || default.starts_with("nextval("), default,
             note: r.rows.cell(i, 6), key: whole(r.rows.cell(i, 7)) ?? 0,
         })
+    }
+    if (e is .Postgres | .Cockroach | .Greengage) && (s.fields.any { f => pg_own_type(f.type_name) }) {
+        let labels = d.run("SELECT a.attname, l.enumlabel FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_enum l ON l.enumtypid = a.atttypid WHERE a.attrelid = ${me} AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum, l.enumsortorder LIMIT 5000", [], 0)?
+        for i in 0..labels.rows.count() { for k in 0..s.fields.len() { if s.fields[k].name == labels.rows.cell(i, 0) { s.fields[k].choices.push(labels.rows.cell(i, 1)) } } }
     }
     if t.sort is .View | .Stored {
         s.ddl = "CREATE ${if t.sort is .Stored { "MATERIALIZED " } else { "" }}VIEW ${e.path(t.schema, t.name)} AS\n${d.word("SELECT pg_catalog.pg_get_viewdef(${me}, true)")?}"

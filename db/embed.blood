@@ -13,6 +13,7 @@ pub shareable extern service Embedded {
     fn flag(lane: u64) -> u64 = "snom_flag"
     fn raise(lane: u64, up: u64) = "snom_flag_raise"
     fn home(mut out: [u8]) -> u64 = "snom_embed_home"
+    fn picture(raw: [u8], most: u64, mut out: [u8], mut size: [u8]) -> u64 = "snom_picture"
 }
 
 pub shareable extern service SqliteLib {

@@ -35,6 +35,14 @@ pub fn draw_table(mut v: ui.View<Msg>, a: App, t: Tab, f: Frame) {
                     if f.detail > 0.0 { draw_details(mut v, a, t, f, f.filters) }
                 }
             }
+            .Map => {
+                draw_filters(mut v, a, t, f)
+                if t.on_map() {
+                    v.col("map-at", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: f.filters, right: 0.0, bottom: 0.0 } }) { mut v => draw_map(mut v, a, t, w, f.grid) }
+                    if f.detail > 0.0 { draw_details(mut v, a, t, f, f.filters) }
+                } else if t.fault is .Some(x) { v.col("fault-at", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: f.filters, right: 0.0, bottom: 0.0 } }) { mut v => draw_fault(mut v, l, x, w, f.grid) } }
+                else if t.results.is_empty() { waiting(mut v, a, t, f.filters) } else { no_rows(mut v, a, t, w, f) }
+            }
             .Structure => draw_shape(mut v, a, t, f)
             .Sql => if t.shape is .Some(s) { draw_code(mut v, a, "ddl", wrap_code(tidy_ddl(s.ddl), std.num.max<u64>(((f.w - 40.0) / (a.store.settings.size.to_f32() * a.cell)).to_u64(), 20)), f.w, f.h - FOOT) }
         }
@@ -71,10 +79,21 @@ priv fn table_foot(mut v: ui.View<Msg>, a: App, t: Tab, f: Frame) {
         line_across(mut v, l, "rule")
         v.row("foot", ui.Box { h: .Fixed { pt: FOOT - 1.0 }, align: .Center, gap: S3, pad: ui.Insets.xy(S2, 0.0) }) { mut v =>
             let ddl = t.shape is .Some(s) && s.ddl.len() > 0
-            let at: u64 = match t.side { .Data => 0, .Structure => 1, .Sql => 2 }
-            let names: Vec<str> = if ddl || t.side is .Sql { ["Rows", "Structure", "SQL"] } else { ["Rows", "Structure"] }
-            choices(mut v, l, "sides", names.view_of(), at) { i => .Show2(match i { 0 => .Data, 1 => .Structure, _ => .Sql }) }
+            let sides: Vec<(str, Side)> = [("Rows", .Data)]
+            // A map is offered where there is something to put on one.
+            if t.has_map() || t.side is .Map { sides.push(("Map", .Map)) }
+            sides.push(("Structure", .Structure))
+            if ddl || t.side is .Sql { sides.push(("SQL", .Sql)) }
+            let names: Vec<str> = []
+            let at: u64 = 0
+            for i in 0..sides.len() { names.push(sides[i].0.clone()); if sides[i].1 == t.side { at = i } }
+            choices(mut v, l, "sides", names.view_of(), at) { i => .Show2(sides[i].1) }
             v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            if t.on_map() {
+                map_tools(mut v, a, t, f)
+                knob(mut v, l, "filter", "Filter ⌘F", "line.3.horizontal.decrease", CONTROL, t.filtering, .Filters)
+                more_knob(mut v, a)
+            }
             if t.side is .Data {
                 let n = if t.results.is_empty() { 0 } else { t.results[0].rows.count() }
                 let text = if t.results.is_empty() || n == 0 { "" }
@@ -182,18 +201,26 @@ pub fn draw_details(mut v: ui.View<Msg>, a: App, t: Tab, f: Frame, top: f32) {
             let r = t.grid.row
             for c in 0..std.num.min<u64>(t.width(), 200) {
                 let col: view Column = t.results[t.at].rows.cols[c]
-                let (kind, text, _) = t.cell(r, c)
+                let looks = t.look_col() == Option.Some(c)
+                let shape = t.shape_at(r, c)
+                let (kind, text, _, long) = if shape is .Some(s) { (TEXT, if looks && a.maps.facts is .Some(x) && !a.maps.look_busy && x.wkt.len() > 0 { if x.cut { "${x.wkt}…" } else { x.wkt.clone() } } else { s.clone() }, Mark.Same, 0u64) } else { t.peek(r, c, 60_000) }
                 v.col_ix(c, ui.Box { gap: 2.0 }) { mut v =>
                     v.row("name", ui.Box { gap: 6.0 }) { mut v =>
                         let over = v.hover_within(v.scope_id())
                         words(mut v, "text", fit(mut v, col.name, face(12.0, ui.FACE_REGULAR), 180.0), 12.0, ui.FACE_REGULAR, l.faint)
                         if over { words(mut v, "type", fit(mut v, short_type(col.type_name), face(SMALL, ui.FACE_REGULAR), 80.0), SMALL, ui.FACE_REGULAR, l.faint) }
                     }
-                    let deep = (text.starts_with("{") || text.starts_with("[")) && text.len() < 60_000 && json_ok(text)
+                    if shape is .Some(_) && looks { draw_look(mut v, a) }
+                    if shape is .None && kind != NULL && draw_closer(mut v, a, c, text, long) { return }
+                    if kind == TEXT && shape is .None && swatch_of(text) is .Some(s) {
+                        v.row("colour", ui.Box { align: .Center, gap: 7.0 }) { mut v => swatch_dot(mut v, l, s, 14.0); words(mut v, "value", text, BODY, ui.FACE_REGULAR, l.ink); v.on_click(.CopyCell(c)) }
+                        return
+                    }
+                    let deep = (text.starts_with("{") || text.starts_with("[")) && long < 60_000 && json_ok(text)
                     let shown = if deep { std.json.format_pretty(text) ?? text } else { text }
                     if shown.len() > 4000 { shown = "${shown[0..shown.floor_char_boundary(4000)]}…" }
                     v.text_box("value", if shown.len() == 0 { "Empty" } else { shown }, .Fill, .Hug, v.style(ui.Style { font: if deep || kind == NUMBER || kind == TIME || kind == BYTES { mono(12.5) } else { face(BODY, ui.FACE_REGULAR) }, color: .Some(if shown.len() == 0 { l.faint } else { l.kind(kind) }) }))
-                    if kind != NULL && text.len() > 0 { v.on_click(.CopyText(text)) }
+                    if shape is .Some(_) { if looks { v.on_click(.OnMap(.CopyAs(.Wkt))) } } else if kind != NULL && text.len() > 0 { v.on_click(.CopyCell(c)) }
                 }
             }
             if t.shape is .Some(s) && !s.inbound.is_empty() {

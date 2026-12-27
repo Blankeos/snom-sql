@@ -1,0 +1,277 @@
+/// Every shape of a result, placed and ready to draw, and the few words and lines the grid shows for each.
+///
+/// The thread that fetched the rows makes these. The grid and the map only ever draw from them.
+namespace snom
+
+/// A column of shapes: what each cell says, and a tiny outline of it.
+pub struct GeoCol {
+    col: u64
+    /// Rows known until now. Rows after the first page add to it.
+    rows: u64 = 0
+    says: std.bytes.Bytes = std.bytes.Bytes.new()
+    ends: Vec<u64> = []
+    /// Outlines: for each stretch its number of points, whether it closes, and the points in a box of 255 by 255.
+    thumbs: std.bytes.Bytes = std.bytes.Bytes.new()
+    thumb_ends: Vec<u64> = []
+}
+
+/// What the grid says for a row, or nothing when its cell is no shape.
+pub fn GeoCol.says_of(g: GeoCol, row: u64) -> str {
+    if row >= g.ends.len() { return "" }
+    let from = if row == 0 { 0 } else { g.ends[row - 1] }
+    std.text.from_utf8_lossy(g.says.view_of()[from..g.ends[row]])
+}
+
+pub fn GeoCol.thumb_of(g: GeoCol, row: u64) -> [u8] from { g } {
+    if row >= g.thumb_ends.len() { return g.thumbs.view_of()[0..0] }
+    let from = if row == 0 { 0 } else { g.thumb_ends[row - 1] }
+    g.thumbs.view_of()[from..g.thumb_ends[row]]
+}
+
+/// The column of shapes at `col`, when it is one.
+pub fn Rows.map_at(r: Rows, col: u64) -> Option<u64> {
+    for i in 0..r.maps.len() { if r.maps[i].col == col { return .Some(i) } }
+    .None
+}
+
+priv fn GeoCol.fill(mut g: GeoCol, rows: u64) {
+    while g.ends.len() < rows { g.ends.push(g.says.len()); g.thumb_ends.push(g.thumbs.len()) }
+    g.rows = rows
+}
+
+/// Adds the shapes of the next page under these.
+pub fn Rows.join_maps(mut r: Rows, more: Rows) {
+    if r.maps.is_empty() && more.maps.is_empty() { return }
+    let had = r.count()
+    for m in more.maps { if r.map_at(m.col) is .None { r.maps.push(GeoCol { col: m.col }) } }
+    for i in 0..r.maps.len() {
+        r.maps[i].fill(had)
+        if more.map_at(r.maps[i].col) is .Some(j) {
+            let from: view GeoCol = more.maps[j]
+            let (a, b) = (r.maps[i].says.len(), r.maps[i].thumbs.len())
+            r.maps[i].says.push_bytes(from.says.view_of())
+            r.maps[i].thumbs.push_bytes(from.thumbs.view_of())
+            for e in from.ends { r.maps[i].ends.push(a + e) }
+            for e in from.thumb_ends { r.maps[i].thumb_ends.push(b + e) }
+        }
+        r.maps[i].fill(had + more.count())
+    }
+}
+
+pub const PART_DOT: u8 = 0
+pub const PART_LINE: u8 = 1
+pub const PART_EDGE: u8 = 2
+pub const PART_HOLE: u8 = 3
+
+/// A dot, a line, or one ring of a polygon.
+@derive(Copy, Eq, Show)
+pub struct MapPart { kind: u8, end: u64 }
+
+/// The shape of one row: its parts, and the box around them.
+@derive(Copy, Eq, Show)
+pub struct Placed { row: u64, end: u64, x0: f64, y0: f64, x1: f64, y1: f64 }
+
+/// The shapes of one column, placed on the world map, or on a plain grid when nobody knows where they are.
+pub struct Atlas {
+    col: u64
+    /// Not on the world map: the numbers as they are, with y growing downward like everything drawn.
+    plain: bool = false
+    /// The first system met, which the map names.
+    srid: u32 = 0
+    settled: bool = false
+    /// Pairs of x and y.
+    xy: Vec<f64> = []
+    parts: Vec<MapPart> = []
+    rows: Vec<Placed> = []
+    /// Rows with a shape, drawn or not.
+    found: u64 = 0
+    /// Rows left out because there were too many points.
+    cut: u64 = 0
+    /// Rows left out because their system is another one, or their numbers are nowhere on Earth.
+    lost: u64 = 0
+}
+
+/// Points one result may draw. Past this the map says that it was cut short.
+pub const ATLAS_MOST: u64 = 3_000_000
+
+pub fn Atlas.is_empty(a: Atlas) -> bool { a.rows.is_empty() }
+
+/// The box around everything, or nothing when there is nothing.
+pub fn Atlas.bounds(a: Atlas) -> Option<(f64, f64, f64, f64)> {
+    if a.rows.is_empty() { return .None }
+    let f = a.rows[0]
+    let (x0, y0, x1, y1) = (f.x0, f.y0, f.x1, f.y1)
+    for p in a.rows { x0 = x0.min(p.x0); y0 = y0.min(p.y0); x1 = x1.max(p.x1); y1 = y1.max(p.y1) }
+    .Some((x0, y0, x1, y1))
+}
+
+/// Adds the shape of a row.
+pub fn Atlas.add(mut a: Atlas, row: u64, g: Geo) {
+    a.found += 1
+    if g.is_empty() { return }
+    let s = system_of(g.srid)
+    if !a.settled { a.settled = true; a.srid = g.srid; a.plain = s is .Plain }
+    if a.plain && g.srid != a.srid || !a.plain && s is .Plain { a.lost += 1; return }
+    let flat = g.straight()
+    if a.xy.len() / 2 + flat.points() > ATLAS_MOST { a.cut += 1; return }
+    let (xy_was, parts_was) = (a.xy.len(), a.parts.len())
+    let wide = flat.wide()
+    let at: u64 = 0
+    let (x0, y0) = (std.f64.INFINITY, std.f64.INFINITY)
+    let (x1, y1) = (std.f64.NEG_INFINITY, std.f64.NEG_INFINITY)
+    let first = true
+    let ok = true
+    for n in flat.nodes {
+        if n.kind == G_POLYGON { first = true; continue }
+        if n.kind != G_POINT && n.kind != G_LINE && n.kind != G_RING { continue }
+        let from = a.xy.len()
+        let turn: f64 = 0.0
+        for i in 0..n.count {
+            let x = flat.nums[at + i * wide]
+            let y = flat.nums[at + i * wide + 1]
+            if a.plain { y = - y } else {
+                match s.degrees(x, y) { .Some((lon, lat)) => { let (wx, wy) = world_place(lon, lat); x = wx; y = wy }, .None => { ok = false; break } }
+            }
+            if !x.is_finite() || !y.is_finite() { ok = false; break }
+            let k = a.xy.len()
+            if k > from { turn = turn + (a.xy[k - 2] * y - x * a.xy[k - 1]) }
+            a.xy.push(x)
+            a.xy.push(y)
+            x0 = x0.min(x); y0 = y0.min(y); x1 = x1.max(x); y1 = y1.max(y)
+        }
+        if !ok { break }
+        at += n.count * wide
+        if a.xy.len() == from { if n.kind == G_RING { first = false }; continue }
+        let kind = if n.kind == G_POINT { PART_DOT } else if n.kind == G_LINE { PART_LINE } else if first { PART_EDGE } else { PART_HOLE }
+        if n.kind == G_RING {
+            first = false
+            // Edges go one way round and holes the other, so that filling them adds up.
+            let k = a.xy.len()
+            turn = turn + (a.xy[k - 2] * a.xy[from + 1] - a.xy[from] * a.xy[k - 1])
+            if (turn < 0.0) == (kind == PART_EDGE) { flip_pairs(mut a.xy, from) }
+        }
+        a.parts.push(MapPart { kind, end: a.xy.len() / 2 })
+    }
+    if !ok || a.parts.len() == parts_was {
+        a.xy.truncate(xy_was)
+        a.parts.truncate(parts_was)
+        a.lost += 1
+        return
+    }
+    a.rows.push(Placed { row, end: a.parts.len(), x0, y0, x1, y1 })
+}
+
+priv fn flip_pairs(mut xy: Vec<f64>, from: u64) {
+    let i = from
+    let j = xy.len() - 2
+    while i < j {
+        let (x, y) = (xy[i], xy[i + 1])
+        xy[i] = xy[j]
+        xy[i + 1] = xy[j + 1]
+        xy[j] = x
+        xy[j + 1] = y
+        i += 2
+        j -= 2
+    }
+}
+
+/// Puts the shapes of the next page under these. Its rows already count from the first page.
+pub fn Atlas.join(mut a: Atlas, b: Atlas) {
+    a.found += b.found
+    a.cut += b.cut
+    a.lost += b.lost
+    if b.rows.is_empty() { return }
+    if !a.settled { a.settled = true; a.srid = b.srid; a.plain = b.plain }
+    if a.plain != b.plain || a.plain && a.srid != b.srid { a.lost += b.rows.len(); return }
+    if a.xy.len() / 2 + b.xy.len() / 2 > ATLAS_MOST { a.cut += b.rows.len(); return }
+    let points = a.xy.len() / 2
+    let parts = a.parts.len()
+    a.xy.reserve(b.xy.len())
+    for x in b.xy { a.xy.push(x) }
+    for p in b.parts { a.parts.push(MapPart { kind: p.kind, end: p.end + points }) }
+    for r in b.rows { a.rows.push(Placed { end: r.end + parts, ..r }) }
+}
+
+/// How many cells of a column decide whether it holds shapes.
+priv const TRIED: u64 = 20
+
+priv fn Rows.holds_shapes(r: Rows, e: Engine, col: u64) -> bool {
+    let c: view Column = r.cols[col]
+    if geo_type(e, c.type_name) { return true }
+    if c.kind == NUMBER || c.kind == BOOL || c.kind == TIME { return false }
+    let seen: u64 = 0
+    for row in 0..std.num.min<u64>(r.count(), 2000) {
+        if r.is_null(row, col) { continue }
+        if geo_cell(e, c.type_name, r.kind(row, col), r.bytes(row, col)) is .None { return false }
+        seen += 1
+        if seen == TRIED { break }
+    }
+    seen > 0
+}
+
+/// Finds the columns that hold shapes and reads them. `first` is the number of the first of these rows.
+pub fn Rows.survey(mut r: Rows, e: Engine, first: u64) -> Vec<Atlas> {
+    let out: Vec<Atlas> = []
+    if r.is_empty() { return out }
+    let maps: Vec<GeoCol> = []
+    for col in 0..r.cols.len() {
+        // Four maps are more than anybody looks at.
+        if maps.len() == 12 || !r.holds_shapes(e, col) { continue }
+        let g = GeoCol { col }
+        let a = Atlas { col }
+        for row in 0..r.count() {
+            if geo_cell(e, r.cols[col].type_name, r.kind(row, col), r.bytes(row, col)) is .Some(shape) {
+                g.says.push_str(shape.brief())
+                put_thumb(mut g.thumbs, shape)
+                a.add(first + row, shape)
+            }
+            g.ends.push(g.says.len())
+            g.thumb_ends.push(g.thumbs.len())
+        }
+        g.rows = r.count()
+        if a.found == 0 { continue }
+        maps.push(g)
+        out.push(a)
+    }
+    r.maps = maps
+    out
+}
+
+/// Points a thumbnail may have. More would not be seen at its size.
+priv const THUMB_MOST: u64 = 28
+
+/// A tiny outline: up to three stretches, the longest first come first, with fewer points.
+priv fn put_thumb(mut out: std.bytes.Bytes, g: Geo) {
+    if g.kind() == G_POINT || g.is_empty() { return }
+    let flat = g.straight()
+    let (x0, y0, x1, y1) = flat.bounds()
+    let size = (x1 - x0).max(y1 - y0)
+    if !size.is_finite() || size <= 0.0 { return }
+    let wide = flat.wide()
+    let total = std.num.max<u64>(flat.points(), 1)
+    let at: u64 = 0
+    let used: u64 = 0
+    let (dx, dy) = ((size - (x1 - x0)) / 2.0, (size - (y1 - y0)) / 2.0)
+    for n in flat.nodes {
+        let run = n.kind == G_LINE || n.kind == G_RING
+        if !run && n.kind != G_POINT { continue }
+        let share = if n.kind == G_POINT { 1 } else { std.num.max<u64>(n.count * THUMB_MOST / total, if n.kind == G_RING { 4 } else { 2 }) }
+        let keep = std.num.min<u64>(std.num.min<u64>(share, n.count), THUMB_MOST)
+        if keep > 0 && used + keep <= THUMB_MOST {
+            used += keep
+            out.push_byte(keep.to_u8())
+            out.push_byte(if n.kind == G_RING { 1 } else { 0 })
+            // A ring's last point is its first, so a gap is kept between the last kept point and it.
+            let span = if n.kind == G_RING { n.count } else { std.num.max<u64>(n.count, 1) - 1 }
+            let steps = if n.kind == G_RING { keep } else { std.num.max<u64>(keep, 2) - 1 }
+            for i in 0..keep {
+                let p = at + std.num.min<u64>(i * span / steps, n.count - 1) * wide
+                let x = (flat.nums[p] - x0 + dx) / size * 255.0
+                let y = (y1 - flat.nums[p + 1] + dy) / size * 255.0
+                out.push_byte(x.max(0.0).min(255.0).to_u8())
+                out.push_byte(y.max(0.0).min(255.0).to_u8())
+            }
+        }
+        at += n.count * wide
+    }
+}

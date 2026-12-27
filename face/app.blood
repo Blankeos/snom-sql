@@ -74,7 +74,9 @@ pub fn App.free_lanes(a: App) -> Option<u64> {
 pub const LANES: u64 = 12
 /// One more tries out connections, and one more asks for statements.
 pub const ASK_LANE: u64 = 13
-pub const ALL_LANES: u64 = 14
+/// This one draws maps, and never opens a connection.
+pub const PAINT_LANE: u64 = 14
+pub const ALL_LANES: u64 = 15
 
 /// Opens a connection. The password is already at hand.
 pub fn App.connect(mut a: App, p: Profile, password: str) {
@@ -127,6 +129,7 @@ pub fn App.leave(mut a: App, i: u64) {
     let lane = a.sessions[i].lanes
     a.need(.Stop { lane }); a.need(.Stop { lane: lane + 1 })
     a.job(lane, .Close); a.job(lane + 1, .Close)
+    for t in a.sessions[i].tabs.clone() { a.drop_charts(t.id) }
     let kept: Vec<Session> = []
     for k in 0..a.sessions.len() { if k != i { kept.push(a.sessions[k].clone()) } }
     a.sessions = kept
@@ -203,6 +206,7 @@ pub fn App.close_tab(mut a: App, i: u64, sure: bool) {
         return
     }
     if a.sessions[a.here].tabs[i].running { a.stop_tab(i) }
+    a.drop_charts(a.sessions[a.here].tabs[i].id)
     let kept: Vec<Tab> = []
     for k in 0..a.sessions[a.here].tabs.len() { if k != i { kept.push(a.sessions[a.here].tabs[k].clone()) } }
     a.sessions[a.here].tabs = kept
@@ -269,6 +273,8 @@ pub fn App.load_more(mut a: App) {
     if !(t.kind is .Table) || t.adding || t.running || t.at >= t.results.len() { return }
     let ask = t.ask.clone()
     ask.offset = t.results[t.at].rows.count()
+    // A map wants all the shapes it can get, in helpings that stay small when each shape is heavy.
+    if t.on_map() && ask.offset > 0 { ask.limit = std.num.clamp<u64>(64_000_000 / (t.results[t.at].rows.weight() / ask.offset + 1), PAGE, 20000) }
     let j: Job = .Page { to: Ticket { tab: t.id, turn: t.turn }, ask, shape: t.shape.clone(), count: false }
     a.sessions[s].tabs[i].adding = true
     a.job(a.sessions[s].lanes, move j)
@@ -307,6 +313,9 @@ pub fn App.run_parts(mut a: App, parts: Vec<str>, at: u64, sure: bool) {
     a.sessions[s].tabs[i].hoping = 0
     a.sessions[s].tabs[i].results = []
     a.sessions[s].tabs[i].at = 0
+    // Whoever looked at a map wants to see the next one too.
+    a.drop_charts(a.sessions[s].tabs[i].id)
+    a.sessions[s].tabs[i].chart = Chart { open: a.sessions[s].tabs[i].chart.open }
     a.sessions[s].tabs[i].grid = Grid { w: a.sessions[s].tabs[i].grid.w, h: a.sessions[s].tabs[i].grid.h }
     let to = Ticket { tab: a.sessions[s].tabs[i].id, turn: a.sessions[s].tabs[i].turn }
     a.job(lane, .Run { to, parts: parts.clone(), limit: a.store.settings.limit })
@@ -458,6 +467,16 @@ pub fn App.begin_cell(mut a: App, text: str, fresh: bool) {
     let t: view Tab = a.sessions[s].tabs[i]
     if t.count() == 0 { return }
     let old = t.value(t.grid.row, t.grid.col) ?? ""
+    if a.shape_column(t.grid.col) { a.open_value(); return }
+    if !fresh && !a.choices().is_empty() {
+        let f = a.frame()
+        let all = a.choices()
+        let now = t.value(t.grid.row, t.grid.col)
+        let at: u64 = 0
+        for k in 0..all.len() { if all[k] == now { at = k } }
+        a.menu = .Choice { x: f.x + GUTTER + (t.grid.left_of(t.grid.col) - t.grid.x).to_f32(), y: f.y + f.h - FOOT - f.grid + HEAD + ((t.grid.row + 1).to_f64() * ROW.to_f64() - t.grid.y).to_f32() + 2.0, at }
+        return
+    }
     // Long values and values with lines in them get room of their own.
     if !fresh && (old.contains("\n") || old.len() > 200) { a.open_value(); return }
     a.sessions[s].tabs[i].grid.typing = .Some(if fresh { text.clone() } else { old })
@@ -474,7 +493,7 @@ pub fn App.end_cell(mut a: App, keep: bool, down: i64, right: i64) {
         let (r, c) = (a.sessions[s].tabs[i].grid.row, a.sessions[s].tabs[i].grid.col)
         let old = a.sessions[s].tabs[i].value(r, c)
         // Opening a NULL and leaving it alone does not turn it into an empty text.
-        if keep && !(old is .None && text.len() == 0) { a.sessions[s].tabs[i].write(r, c, .Text { text: "${text}" }) }
+        if keep && !(old is .None && text.len() == 0) { a.sessions[s].tabs[i].write(r, c, .Text { text: a.as_kept(r, c, "${text}") }) }
     }
     a.sessions[s].tabs[i].grid.typing = .None
     let n = a.sessions[s].tabs[i].count()
@@ -482,16 +501,47 @@ pub fn App.end_cell(mut a: App, keep: bool, down: i64, right: i64) {
     a.focus = .Some(grid_id(.Table))
 }
 
+/// What the current cell can be, when its type is a short list of words. `.None` is NULL.
+pub fn App.choices(a: App) -> Vec<Option<str>> {
+    if !a.has_tab() { return [] }
+    let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+    if !(t.kind is .Table) || t.at >= t.results.len() || t.grid.col >= t.width() { return [] }
+    let .Some(s) = t.shape else { return [] }
+    let col: view Column = t.results[t.at].rows.cols[t.grid.col]
+    for f in s.fields {
+        if f.name != col.name { continue }
+        let words: Vec<str> = if f.choices.is_empty() { type_choices(f.type_name) } else { f.choices.clone() }
+        if words.is_empty() { return [] }
+        let out: Vec<Option<str>> = []
+        for w in words { out.push(.Some(w.clone())) }
+        if f.nullable { out.push(.None) }
+        return out.clone()
+    }
+    []
+}
+
+/// The longest text that opens at full size.
+pub const OPEN_MOST: u64 = 1_000_000
+
 pub fn App.open_value(mut a: App) {
     if !a.has_tab() { return }
     let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
     if t.count() == 0 { return }
     let (r, c) = (t.grid.row, t.grid.col)
+    let (kind, _, _, long) = t.peek(r, c, 16)
+    // Text of millions of letters, or bytes nobody reads as hex, would only make everybody wait.
+    if long > OPEN_MOST || kind == BYTES && long > 200_000 && !a.shape_column(c) {
+        a.tell("${size_words(if kind == BYTES { long / 2 } else { long })} is too much to open here. ${if kind == BYTES { "Save it to a file from the row details." } else { "Copying and exporting still take all of it." }}", false)
+        return
+    }
     let raw = t.value(r, c) ?? ""
-    let shown = if json_ok(raw) && (raw.starts_with("{") || raw.starts_with("[")) { std.json.format_pretty(raw) ?? raw } else { raw.clone() }
+    let shape: Option<Geo> = if a.shape_column(c) { a.shape_in(r, c) } else { .None }
+    let shown = if shape is .Some(g) { wkt_lines(g.wkt()) } else if json_ok(raw) && (raw.starts_with("{") || raw.starts_with("[")) { std.json.format_pretty(raw) ?? raw } else { raw.clone() }
     let v = Tab { id: 0, title: t.results[t.at].rows.cols[c].name.clone() }
     v.script = Script.of(shown)
     v.refresh(.Mongo)
+    // One line of tens of thousands of words has no end to draw.
+    if v.widest > 20000 && v.pieces.len() > 20000 { a.tell("One line of ${size_words(v.widest)} is too much to open here. Copying and exporting still take all of it.", false); return }
     a.sheet = .Value { row: r, col: c, tab: v, raw: shown }
     a.focus = .Some(value_id())
 }

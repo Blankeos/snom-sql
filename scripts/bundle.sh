@@ -45,7 +45,7 @@ cat >"$app/Contents/Info.plist" <<P
 <key>CFBundleTypeName</key><string>Database file</string>
 <key>CFBundleTypeRole</key><string>Editor</string>
 <key>LSHandlerRank</key><string>Alternate</string>
-<key>CFBundleTypeExtensions</key><array><string>db</string><string>sqlite</string><string>sqlite3</string><string>db3</string><string>duckdb</string></array>
+<key>CFBundleTypeExtensions</key><array><string>db</string><string>sqlite</string><string>sqlite3</string><string>db3</string><string>gpkg</string><string>duckdb</string></array>
 </dict></array>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSLocalNetworkUsageDescription</key><string>To reach databases on your network.</string>

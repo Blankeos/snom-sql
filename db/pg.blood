@@ -144,6 +144,9 @@ priv fn PgDb.body(mut d: PgDb, tag: u8, n: u64) -> pg.BackendMsg fails { Fault }
     m
 }
 
+/// What a type holds. A `bit` here is a row of ones and zeros, where elsewhere it is yes or no.
+priv fn pg_kind(ty: str) -> u8 { if ty == "bit" { TEXT } else { kind_of_type(ty) } }
+
 /// The names of the types every Postgres has.
 priv fn pg_builtin(oid: u32) -> str {
     match oid {
@@ -220,7 +223,7 @@ pub fn PgDb.run(mut d: PgDb, sql: str, args: Vec<Option<str>>, limit: u64) -> Ou
                 for f in fields {
                     let ty = d.type_name(f.type_oid)
                     if ty.len() == 0 { strange.push((cols.len(), f.type_oid)) }
-                    cols.push(Column { name: f.name.clone(), kind: kind_of_type(ty), type_name: ty })
+                    cols.push(Column { name: f.name.clone(), kind: pg_kind(ty), type_name: ty })
                 }
                 got.rows = Rows.new(move cols)
             }
@@ -259,7 +262,7 @@ priv fn PgDb.learn(mut d: PgDb, strange: Vec<(u64, u32)>, mut got: Outcome) need
     }
     for s in strange {
         let t = d.type_name(s.1)
-        got.rows.cols[s.0].kind = kind_of_type(t)
+        got.rows.cols[s.0].kind = pg_kind(t)
         got.rows.cols[s.0].type_name = t
     }
 }

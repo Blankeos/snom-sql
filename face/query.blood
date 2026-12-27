@@ -20,6 +20,7 @@ pub fn draw_query(mut v: ui.View<Msg>, a: App, t: Tab, f: Frame) {
             if t.fault is .Some(x) && (t.results.is_empty() || !t.running && t.width() == 0) { v.col("fault-at", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0 } }) { mut v => draw_fault(mut v, l, x, w, f.grid) } }
             else if t.results.is_empty() { waiting(mut v, a, t, top) }
             else if t.width() == 0 { did_note(mut v, l, t.results[t.at], top) }
+            else if t.on_map() { v.col("map-at", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0 } }) { mut v => draw_map(mut v, a, t, w, f.grid) } }
             else { v.col("grid-at", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0 } }) { mut v => draw_grid(mut v, a, t, w, f.grid) } }
             if f.detail > 0.0 { draw_details(mut v, a, t, f, top) }
         }
@@ -90,16 +91,19 @@ priv fn query_foot(mut v: ui.View<Msg>, a: App, t: Tab, f: Frame) {
     if t.results.is_empty() && !t.running && t.fault is .None { return }
     v.col("foot-at", ui.Box { h: .Fill, justify: .End }) { mut v =>
         line_across(mut v, l, "rule")
-        v.row("foot", ui.Box { h: .Fixed { pt: FOOT - 1.0 }, align: .Center, gap: S3, pad: ui.Insets.xy(S4, 0.0) }) { mut v =>
-            if t.width() > 0 {
+        v.row("foot", ui.Box { h: .Fixed { pt: FOOT - 1.0 }, align: .Center, gap: S3, pad: ui.Insets.xy(if t.has_map() { S2 } else { S4 }, 0.0) }) { mut v =>
+            if t.has_map() { choices(mut v, l, "sides", ["Rows", "Map"], if t.on_map() { 1 } else { 0 }) { i => .OnMap(if i == 1 { .Show } else { .Rows }) } }
+            if t.width() > 0 && !t.on_map() {
                 let r: view Rows = t.results[t.at].rows
                 let n = r.count()
                 words(mut v, "count", if r.more { "First ${grouped(n)} rows" } else { "${grouped(n)} ${if n == 1 { "row" } else { "rows" }}" }, 12.0, ui.FACE_REGULAR, l.dim)
                 words(mut v, "took", time_word(t.results[t.at].took_ns), 12.0, ui.FACE_REGULAR, l.faint)
             }
             v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
-            if t.width() > 0 { selection_note(mut v, l, t) }
-            caret_place(mut v, a, t)
+            if t.on_map() { map_tools(mut v, a, t, f) } else {
+                if t.width() > 0 { selection_note(mut v, l, t) }
+                caret_place(mut v, a, t)
+            }
         }
     }
     let _ = f

@@ -47,6 +47,7 @@ pub fn draw_sheets(mut v: ui.View<Msg>, a: App) {
                 sheet_title(mut v, l, "Export rows")
                 words_fill(mut v, "text", if a.has_tab() && a.sessions[a.here].tabs[a.sessions[a.here].tab].kind is .Table { "Every row that matches the filters, in this order." } else { "Runs the statement again, without the row limit." }, BODY, ui.FACE_REGULAR, l.dim)
                 let all = formats()
+                if a.has_tab() && a.sessions[a.here].tabs[a.sessions[a.here].tab].has_map() { all.push(.GeoJson) }
                 let at: u64 = 0
                 let names: Vec<str> = []
                 for i in 0..all.len() { names.push(all[i].word()); if all[i] == format { at = i } }
@@ -58,7 +59,7 @@ pub fn draw_sheets(mut v: ui.View<Msg>, a: App) {
             }
         }
         .Import { rows, map, name } => draw_import(mut v, a, rows, map, name)
-        .Value { tab, .. } => {
+        .Value { tab, row, col, .. } => {
             let (w, h) = (std.num.min<f32>(a.w - 80.0, 700.0), std.num.min<f32>(a.h - 180.0, std.num.clamp<f32>(tab.script.lines.len().to_f32() * Tab.step_y(a.edit_size()) + 40.0, 140.0, 460.0)))
             sheet(mut v, l, "value", w, a.h - 48.0, .Escape) { mut v =>
                 v.row("top", ui.Box { h: .Fixed { pt: 52.0 }, align: .Center, gap: S2, pad: ui.Insets { left: S5, top: 0.0, right: S4, bottom: 0.0 } }) { mut v =>
@@ -69,8 +70,11 @@ pub fn draw_sheets(mut v: ui.View<Msg>, a: App) {
                 let free = a.locked().len() == 0
                 sheet_foot(mut v) { mut v =>
                     let text = tab.script.text
-                    let deep = text.starts_with("{") || text.starts_with("[")
-                    words_fill(mut v, "note", if deep && !json_ok(text) { "Not valid JSON" } else { "${grouped(text.len())} bytes" }, 12.0, ui.FACE_REGULAR, if deep && !json_ok(text) { l.warn } else { l.faint })
+                    let deep = (text.starts_with("{") || text.starts_with("[")) && text.len() < 200_000 && !json_ok(text)
+                    let shape = a.shape_column(col)
+                    let (says, bad) = if shape { a.shape_note(row, col, text) } else { ("", false) }
+                    if shape { words_fill(mut v, "note", fit(mut v, says, face(12.0, ui.FACE_REGULAR), w - 260.0), 12.0, ui.FACE_REGULAR, if bad { l.warn } else { l.faint }) }
+                    else { words_fill(mut v, "note", if deep { "Not valid JSON" } else { "${grouped(text.len())} bytes" }, 12.0, ui.FACE_REGULAR, if deep { l.warn } else { l.faint }) }
                     press(mut v, l, "no", if free { "Cancel" } else { "Close" }, .Soft, .Escape)
                     if free { press_key(mut v, l, "yes", "Set value", "⌘↩", .Main, .SaveValue) }
                 }
@@ -122,7 +126,7 @@ pub fn sheet_foot(mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
 pub fn code_box(mut v: ui.View<Msg>, a: App, key: str, text: str, w: f32, most: f32) {
     let l: view Look = a.look
     let size = a.store.settings.size.to_f32()
-    let wide = std.num.max<u64>(((w - 26.0) / (size * a.cell)).to_u64(), 10)
+    let wide = std.num.max<u64>(((w - S4 * 2.0) / (size * a.cell)).to_u64(), 10)
     let s = Script.of(wrap_code(text, wide))
     let tall = std.num.min<f32>(s.lines.len().to_f32() * (size * 1.6).round() + 28.0, most)
     v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: tall }, style: v.style(ui.Style { bg: .Some(l.hush), radius: l.r2, clip_children: true }) }) { mut v => draw_code(mut v, a, "text", s.text, w, tall) }
@@ -136,14 +140,17 @@ pub fn wrap_code(text: str, wide: u64) -> str {
         if !first { out.push_byte('\n') }
         first = false
         let rest: str = "${whole_line}"
-        while rest.len() > wide {
-            let cut = rest.floor_char_boundary(wide)
+        // What is carried over starts two spaces in, which leaves it less room.
+        let room = wide
+        while rest.len() > room {
+            let cut = rest.floor_char_boundary(room)
             let k = cut
             while k > cut / 2 && rest.byte(k) != ' ' { k -= 1 }
             if k <= cut / 2 { k = std.num.max<u64>(cut, 1) }
             out.push_str(rest[0..k])
             out.push_str("\n  ")
             rest = rest[k..rest.len()].trim_start().clone()
+            room = std.num.max<u64>(wide, 8) - 2
         }
         out.push_str(rest)
     }
@@ -287,7 +294,7 @@ pub fn half(mut v: ui.View<Msg>, key: str, x: Look) {
 priv fn draw_keys(mut v: ui.View<Msg>, a: App) {
     let l: view Look = a.look
     let left: Vec<(str, str)> = [("Command palette", "⌘K"), ("Go to table", "⌘P"), ("New query", "⌘T"), ("New connection", "⌘N"), ("Ask for a query", "⌘J"), ("Close tab", "⌘W"), ("Next tab", "⌃⇥"), ("Tab 1 to 9", "⌘1…9"), ("Sidebar", "⌘B"), ("Row details", "⌘I"), ("History", "⌘Y"), ("Reload", "⌘R"), ("Light or dark", "⇧⌘L"), ("Settings", "⌘,")]
-    let right: Vec<(str, str)> = [("Run statement or selection", "⌘↩"), ("Run everything", "⇧⌘↩"), ("Stop", "⌘."), ("Suggest", "⌃Space"), ("Comment out", "⌘/"), ("Tidy up the SQL", "⇧⌘F"), ("Find, or filter", "⌘F"), ("Save query, or review rows", "⌘S"), ("Edit a cell", "↩"), ("Whole value", "Space"), ("Follow a key", "⌘ click"), ("Set to NULL", "⌫"), ("Delete rows", "⌘⌫")]
+    let right: Vec<(str, str)> = [("Run statement or selection", "⌘↩"), ("Run everything", "⇧⌘↩"), ("Stop", "⌘."), ("Suggest", "⌃Space"), ("Comment out", "⌘/"), ("Tidy up the SQL", "⇧⌘F"), ("Find, or filter", "⌘F"), ("Save query, or review rows", "⌘S"), ("Edit a cell", "↩"), ("Whole value", "Space"), ("Follow a key", "⌘ click"), ("Set to NULL", "⌫"), ("Delete rows", "⌘⌫"), ("Next shape on a map", "N"), ("Zoom to it, fit all", "Z, 0"), ("Load more, next shape column", "L, C")]
     sheet(mut v, l, "keys", 620.0, a.h - 48.0, .Escape) { mut v =>
         v.col("body", ui.Box { gap: S4, pad: ui.Insets.all(S5) }) { mut v =>
             v.row("top", ui.Box { align: .Center }) { mut v => sheet_title(mut v, l, "Keyboard shortcuts"); knob(mut v, l, "close", "Close", "xmark", CONTROL, false, .Escape) }
@@ -364,11 +371,17 @@ pub fn draw_menus(mut v: ui.View<Msg>, a: App) {
             let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
             let table = t.kind is .Table
             let free = a.locked().len() == 0
-            popup(mut v, l, "menu", std.num.min<f32>(x, a.w - 240.0), std.num.max<f32>(std.num.min<f32>(y, a.h - (if free { 350.0 } else { 230.0 })), 40.0), 220.0, 400.0, move close) { mut v =>
+            popup(mut v, l, "menu", std.num.min<f32>(x, a.w - 240.0), std.num.max<f32>(std.num.min<f32>(y, a.h - (if free { 350.0 } else { 230.0 }) - (if t.shape_here() { 95.0 } else { 0.0 })), 40.0), 220.0, 460.0, move close) { mut v =>
                 menu_item(mut v, l, 0, "Whole value", "Space", false, .OpenValue)
                 if table && t.width() > t.grid.col && t.shape is .Some(s) && s.bond_at(t.results[t.at].rows.cols[t.grid.col].name) is .Some(b) { menu_item(mut v, l, 1, fit(mut v, "Go to ${b.table}", face(BODY, ui.FACE_REGULAR), 140.0), "⌘↩", false, .Follow) }
                 if table { menu_item(mut v, l, 2, "Only rows like this", "", false, .FilterByCell) }
                 menu_rule(mut v, l, "rule")
+                if t.shape_here() {
+                    menu_item(mut v, l, 7, "Copy as GeoJSON", "", false, .OnMap(.CopyAs(.Json)))
+                    menu_item(mut v, l, 8, "Copy as WKT", "", false, .OnMap(.CopyAs(.Wkt)))
+                    menu_item(mut v, l, 9, "Copy as WKB", "", false, .OnMap(.CopyAs(.Wkb)))
+                    menu_rule(mut v, l, "rule3")
+                }
                 menu_item(mut v, l, 10, "Copy as CSV", "", false, .CopyCells(.Csv))
                 menu_item(mut v, l, 11, "Copy as JSON", "", false, .CopyCells(.Json))
                 menu_item(mut v, l, 12, "Copy as SQL", "", false, .CopyCells(.Sql))
@@ -380,6 +393,17 @@ pub fn draw_menus(mut v: ui.View<Msg>, a: App) {
                     menu_item(mut v, l, 22, "Take back changes", "⌘Z", false, .Undo2)
                     menu_item(mut v, l, 23, "Delete rows", "⌘⌫", false, .DropRows)
                 }
+            }
+        }
+        .Tint { x, y } => draw_tint_menu(mut v, a, x, y, move close)
+        .Choice { x, y, at } => {
+            let all = a.choices()
+            let tall = std.num.min<f32>(all.len().to_f32() * (LINE + 1.0) + 9.0, 330.0)
+            popup(mut v, l, "menu", std.num.min<f32>(std.num.max<f32>(x, S2), a.w - 220.0), if y + tall > a.h - S2 { std.num.max<f32>(y - tall - ROW - 4.0, 40.0) } else { y }, 200.0, tall, move close) { mut v =>
+                v.key(.Down, ui.Mods {}, .ChooseMove(1))
+                v.key(.Up, ui.Mods {}, .ChooseMove(-1))
+                v.key(.Enter, ui.Mods {}, .Choose(at))
+                for i in 0..std.num.min<u64>(all.len(), 500) { menu_item(mut v, l, i, if all[i] is .Some(w) { fit(mut v, w, face(BODY, ui.FACE_REGULAR), 170.0) } else { "NULL" }, "", i == at, .Choose(i)) }
             }
         }
         .MapTo { col, x, y } => if a.sheet is .Import { rows, map, .. } {
@@ -452,4 +476,15 @@ pub fn draw_palette(mut v: ui.View<Msg>, a: App, p: Palette) {
             }
         }
     }
+}
+
+/// What the sheet says under a shape while it is typed: what it is, or what is wrong with it.
+priv fn App.shape_note(a: App, row: u64, col: u64, text: str) -> (str, bool) {
+    // Reading a very long one on every key would be felt.
+    if text.len() > 200000 { return ("${grouped(text.len())} bytes", false) }
+    try {
+        let g = typed_geo(text)?
+        if g.srid == 0 { let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]; g.srid = type_srid(t.results[t.at].rows.cols[col].type_name); if g.srid == 0 && a.shape_in(row, col) is .Some(old) { g.srid = old.srid } }
+        ("${g.brief()}${if g.srid > 0 { " · SRID ${g.srid}" } else { "" }}", false)
+    } catch { NotGeo { why } => (if text.trim().is_empty() { "WKT or GeoJSON" } else { why }, !text.trim().is_empty()) }
 }

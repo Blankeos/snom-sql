@@ -145,6 +145,14 @@ priv fn serve(mut a: App, mut sh: ui.Window, mut d: Dirty, mut vault: Vault, lan
                 .ExportFile { name } => { let p = if watching { std.path.join(a.store.folder, name) } else { choose_place(name) }; if p.len() > 0 { a.hear_msg(.SaveTo(p)) } }
                 .OpenUrl { url } => Shell.open_url(url)
                 .Reveal { path } => Shell.reveal(path)
+                .Plate => for x in move std.mem.take(mut a.maps.fresh) {
+                    let was = a.maps.plates[x.plate].image
+                    let id = if was is .Some(old) && a.maps.plates[x.plate].w == x.w && a.maps.plates[x.plate].h == x.h { sh.replace_image(old, x.rgba.view_of(), x.w, x.h) } else {
+                        if was is .Some(old) { sh.release_image(old) }
+                        sh.upload_image(x.rgba.view_of(), x.w, x.h)
+                    }
+                    a.maps.plates[x.plate] = Plate { key: x.key, view: x.view, w: x.w, h: x.h, image: .Some(id) }
+                }
                 .Quit => go_on = false
             }
         }
@@ -225,6 +233,7 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
     let settling: u64 = 0
     let rush = false
     let tries: u64 = 0
+    let (wanted, held, waited) = (ui.key("root"), ui.key("root"), 0u64)
     let again = false
     let first = true
     let drawn: u64 = 0
@@ -240,7 +249,7 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
     let film: u64 = 0
     let ahead: u64 = 0
     loop {
-        let wait: u64 = if film > 0 { 0 } else if shot.len() > 0 { 4 } else if first || again || cue < start.script.len() || glide > 0 { 0 } else if scene.wants_frame() { if watching { 4 } else { 50 } } else if a.awaits() { 12 } else { 250 }
+        let wait: u64 = if film > 0 { 0 } else if shot.len() > 0 { 4 } else if first || again || cue < start.script.len() || glide > 0 { 0 } else if scene.wants_frame() { if watching { 4 } else { 50 } } else if a.map_moving() || a.map_awaits() { 4 } else if a.awaits() { 12 } else { 250 }
         let n = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 64)
             sh.poll_window(wait, mut into, mut scene, text)
@@ -268,7 +277,7 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
         // A script plays the part of the person. In a real window it leaves the app open for one.
         let woke = std.sys.Clock.now()
         if glide > 0 { scene.input(mut a, .Wheel { x: a.w * 0.6, y: a.h * 0.7, dy: slide, dx: 0.0, precise: true }); touched = true }
-        if (watching || cue < start.script.len()) && glide == 0 && shot.len() == 0 && (rush || !(a.awaits() && now < pause + 20 * SECOND)) && now >= pause {
+        if (watching || cue < start.script.len()) && glide == 0 && shot.len() == 0 && (rush || !((a.awaits() || a.map_unready()) && now < pause + 20 * SECOND)) && now >= pause {
             if cue >= start.script.len() { break }
             else {
                 let s: view Cue = start.script[cue]
@@ -340,7 +349,9 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
         a.w = size.w
         a.h = size.h
         a.ask_tick()
+        { let p = sh.pixel_size(); if size.w > 0.0 && p.w > 0 { let px = (p.w.to_f64() / size.w.to_f64() * 4.0).round() / 4.0; if px >= 1.0 && px != a.maps.px { a.maps.px = px; touched = true } } }
         a.settle()
+        if a.map_moving() { touched = true }
         a.calm = watching && !lively || Shell.reduce_motion() != 0
         scene.prefer(if a.calm { .Reduced } else { .Full })
         if !watching && (touched || first) { let (p, q) = a.top_spans(sh); Shell.hot(p.0.to_f64(), p.1.to_f64(), q.0.to_f64(), q.1.to_f64()) }
@@ -380,10 +391,13 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
         }
         // What was asked to have the keyboard may only exist now that it has been drawn.
         if a.focus is .Some(id) {
-            tries += 1
-            if scene.focused() == id || tries > 4 { a.focus = .None; tries = 0 } else { scene.input(mut a, .Focus { id }); touched = true; again = true }
+            if waited == 0 || wanted != id { wanted = id; held = scene.focused(); waited = now; tries = 0 }
+            if scene.focused() == id || tries > 4 { a.focus = .None; tries = 0; waited = 0 }
+            else if scene.rect_of(id) is .Some(_) { tries += 1; scene.input(mut a, .Focus { id }); touched = true; again = true }
+            // Rows still on their way get it when they arrive, unless it went somewhere else by then.
+            else if scene.focused() != held && scene.rect_of(scene.focused()) is .Some(_) || now > waited + SECOND * 10 { a.focus = .None; tries = 0; waited = 0 }
         }
-        if shot.len() > 0 && (rush || !a.awaits()) { if settling == 0 { settling = now }; if scene.wants_frame() && now < settling + SECOND / 3 { continue }; let _ = sh.screenshot(shot); shot = ""; settling = 0 }
+        if shot.len() > 0 && (rush || !a.awaits() && !a.map_unready()) { if settling == 0 { settling = now }; if scene.wants_frame() && now < settling + SECOND / 3 { continue }; let _ = sh.screenshot(shot); shot = ""; settling = 0 }
         first = false
     }
     for i in 0..a.sessions.len() { a.note_desk(i) }
