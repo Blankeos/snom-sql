@@ -62,6 +62,7 @@ pub fn App.act(mut a: App, x: Act) {
         .System => a.set_pref(.Shade(.System))
         .Themes => a.hear_msg(.Pal(.Some(.Themes)))
         .NewTheme => a.need(.NewTheme)
+        .Newest => a.newer_msg(.Look)
         .Look { id } => a.set_pref(.Theme(id.clone()))
         .Open { ix } => a.hear_msg(.OpenThing(ix))
         .Structure { ix } => if a.working() && ix < a.sessions[s].things.len() { a.open_thing(a.sessions[s].things[ix].clone(), [], .Structure) }
@@ -147,6 +148,7 @@ pub fn App.offers(a: App) -> Vec<Offer> {
         all.push(Offer { name: "Make a theme", act: .NewTheme })
         all.push(Offer { name: "Who answers when you ask", act: .Helper })
         all.push(Offer { name: "Settings", keys: "⌘,", act: .Settings })
+        all.push(Offer { name: "Check for updates", act: .Newest, also: "new version upgrade" })
         all.push(Offer { name: "Keyboard shortcuts", keys: "⌘/", act: .Keys })
     }
     if find.len() == 0 { return all }

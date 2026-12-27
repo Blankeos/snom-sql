@@ -252,6 +252,7 @@ void snom_menu_setup(void) {
 
     NSMenu *app = [[NSMenu alloc] initWithTitle:@"snom-sql"];
     item(app, @"About snom-sql", @selector(orderFrontStandardAboutPanel:), @"");
+    own(app, @"Check for Updates…", 17, @"", 0);
     [app addItem:NSMenuItem.separatorItem];
     own(app, @"Settings…", 1, @",", cmd);
     [app addItem:NSMenuItem.separatorItem];
