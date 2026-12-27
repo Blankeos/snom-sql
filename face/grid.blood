@@ -147,8 +147,9 @@ pub fn Tab.grid_event(mut t: Tab, e: ui.InputEvent, vim: bool) -> Wish {
             if e.x > t.grid.w - 12.0 && e.y > HEAD && tall > room { t.grid.hold = .BarY { from: e.y, was: t.grid.y }; return .None }
             if e.y > t.grid.h - 12.0 && t.grid.wide() > (t.grid.w - GUTTER).to_f64() { t.grid.hold = .BarX { from: e.x, was: t.grid.x }; return .None }
             if e.y < HEAD {
+                let edge: f64 = 0.0
                 for i in 0..t.grid.widths.len() {
-                    let edge = t.grid.left_of(i + 1)
+                    edge += t.grid.widths[i].to_f64()
                     if (x - edge).abs() < 5.0 {
                         if clicks == 2 { return .None }
                         t.grid.hold = .Width { col: i, from: e.x, was: t.grid.widths[i] }
