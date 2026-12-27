@@ -13,6 +13,8 @@ pub struct Start {
     open: Vec<str> = []
     w: f32 = 1180.0
     h: f32 = 760.0
+    /// The size was asked for, so it goes before the one the window was left at.
+    sized: bool = false
 }
 
 /// One step of a script: `key cmd+k`, `type text`, `click 40,200`, `wait 300`, `shot name`, `idle`.
@@ -192,7 +194,7 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
     if !sh.is_open() { return 2 }
     defer sh.close()
     if !watching {
-        Shell.window_setup()
+        Shell.window_setup(if start.sized { start.w.to_f64() } else { 0.0 }, if start.sized { start.h.to_f64() } else { 0.0 })
         Shell.menu_setup()
         Shell.drop_setup()
     }

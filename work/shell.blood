@@ -2,7 +2,7 @@
 namespace snom
 
 pub extern service Shell {
-    fn window_setup() = "snom_window_setup"
+    fn window_setup(w: f64, h: f64) = "snom_window_setup"
     fn window_title(text: [u8]) = "snom_window_title"
     fn visible() -> u64 = "snom_visible"
     fn reduce_motion() -> u64 = "snom_reduce_motion"

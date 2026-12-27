@@ -93,14 +93,16 @@ uint64_t snom_visible(void) {
     return w && w.isVisible && !w.isMiniaturized && (w.occlusionState & NSWindowOcclusionStateVisible);
 }
 
-// The title bar melts into the content, and the window opens where it was left.
-void snom_window_setup(void) {
+// The title bar melts into the content, and the window opens where it was left. One of a size that was asked for opens in the middle, and is not remembered.
+void snom_window_setup(double wide, double tall) {
     NSWindow *w = window();
     w.titlebarAppearsTransparent = YES;
     w.titleVisibility = NSWindowTitleHidden;
     w.styleMask |= NSWindowStyleMaskFullSizeContentView;
     tall_title(w);
-    [w setFrameAutosaveName:@"snom-sql"];
+    if (wide < 1 || tall < 1) { [w setFrameAutosaveName:@"snom-sql"]; return; }
+    [w setFrame:NSMakeRect(0, 0, wide, tall) display:YES];
+    [w center];
 }
 
 void snom_window_title(const uint8_t *s, size_t n) { window().title = text(s, n); }
