@@ -36,7 +36,7 @@ Or [download the app](https://github.com/Blankeos/snom-sql/releases/latest/downl
 - **Files.** Import CSV, JSON and SQL. Export CSV, [Excel](docs/databases.md#excel), JSON and SQL.
 - **Backups.** Back up and restore whole databases with their own tools, like `pg_dump` and `mongodump`. [Which, and how](docs/databases.md#backing-up-and-restoring).
 - **Careful.** Read-only connections, production marked and confirmed, a question before anything is dropped or emptied.
-- **Yours.** Six themes, each light and dark, following the Mac if you like, or [your own from a few colours](docs/themes.md). Vim keys, a command palette (`⌘K`), and every shortcut under `⌘/`.
+- **Yours.** Six themes, each light and dark, following the Mac if you like, or [your own from a few colours](docs/themes.md). Vim keys, a command palette (`⌘K`) that also finds any table or column, and every shortcut under `⌘/`.
 
 ## Build it yourself
 

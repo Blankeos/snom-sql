@@ -442,7 +442,7 @@ pub fn draw_palette(mut v: ui.View<Msg>, a: App, p: Palette) {
             v.col("panel", ui.Box { w: .Fixed { pt: w }, style: v.style(st) }) { mut v =>
                 v.row("ask", ui.Box { h: .Fixed { pt: 48.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(S4, 0.0) }) { mut v =>
                     glyph(mut v, "sign", if p.hunt is .History { "clock.arrow.circlepath" } else { "magnifyingglass" }, 13.0, l.faint)
-                    let hint = match p.hunt { .Themes => "Choose a theme", .Commands => "Do something", .Tables => "Go to table", .Places => "Tables with ${p.of}", .History => "Search what was run" }
+                    let hint = match p.hunt { .Themes => "Choose a theme", .Commands => if a.working() { "Find a command, table or column" } else { "Do something" }, .Tables => "Go to table", .Places => "Tables with ${p.of}", .History => "Search what was run" }
                     v.field("text", hint, p.text, ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: v.style(bare_style(l, p.text, 15.0)) }) { move t => .PalText(t) }
                     v.on_key(.Down, ui.Mods {}, .PalMove(1))
                     v.on_key(.Up, ui.Mods {}, .PalMove(-1))
