@@ -49,7 +49,7 @@ The connection form says so too.
 | MongoDB GeoJSON | 8 | |
 | SurrealDB `geometry` | 3 | |
 | GeoJSON or WKT in text and JSON | all of the above | |
-| SQL Server `geometry`, `geography` | **sample bytes only** | Curves are named, not drawn. |
+| SQL Server `geometry`, `geography` | **sample bytes only** | Curves included. |
 
 Redis positions, Oracle's `SDO_GEOMETRY` and Snowflake's `GEOGRAPHY` are not drawn, except where a query returns them as GeoJSON or WKT.
 

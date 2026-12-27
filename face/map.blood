@@ -503,7 +503,7 @@ priv fn draw_plate(mut v: ui.View<Msg>, p: Plate, now: MapView, w: f64, h: f64, 
 
 /// Small words on the map, on a little of its ground so that shapes do not run through them.
 priv fn small_note(mut v: ui.View<Msg>, l: Look, key: str, text: str) {
-    v.row(key, ui.Box { w: .Hug, style: v.style(ui.Style { bg: .Some(ui.Color.with_alpha(l.card, 0.82)), radius: 3.0, pad: ui.Insets.xy(3.0, 0.0) }) }) { mut v => words(mut v, "t", text, 10.5, ui.FACE_REGULAR, l.dim) }
+    v.row(key, ui.Box { w: .Hug, style: v.style(ui.Style { bg: .Some(ui.Color.with_alpha(l.card, 0.95)), radius: 3.0, pad: ui.Insets.xy(3.0, 0.0) }) }) { mut v => words(mut v, "t", text, 10.5, ui.FACE_REGULAR, l.dim) }
 }
 
 pub fn draw_map(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, h: f32) {

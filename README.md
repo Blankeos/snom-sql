@@ -17,6 +17,8 @@ A small, quick database app for the Mac. One window for 23 databases, usable wit
 - **Careful.** Read-only connections, production marked and confirmed, a question before anything is dropped or emptied.
 - **Yours.** Six themes, each light and dark, following the Mac if you like, or [your own from a few colours](docs/themes.md). Vim keys, a command palette (`⌘K`), and every shortcut under `⌘/`.
 
+![Made-up districts, coloured by how many live there](docs/pictures/map.png)
+
 ![Four of the themes](docs/pictures/themes.png)
 
 [Which databases, and how well each was tried](docs/databases.md)

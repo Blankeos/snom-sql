@@ -370,6 +370,8 @@ pub fn paint_map(mut s: Picture, land: Land, a: Atlas, c: Canvas) {
     }
     let inks = std.num.max<u64>(c.inks.len(), 1)
     let used: Vec<bool> = Vec.filled(inks, false)
+    // Colours that stand for something have to match their legend.
+    let tinted = !c.tints.is_empty()
     let kinds: Vec<bool> = [false, false, false]
     for r in 0..a.rows.len() { used[c.ink_of(a.rows[r].row)] = true }
     for p in a.parts { kinds[std.num.min<u64>(p.kind.to_u64(), 2)] = true }
@@ -381,7 +383,7 @@ pub fn paint_map(mut s: Picture, land: Land, a: Atlas, c: Canvas) {
             let seen: Vec<bool> = if pass >= 2 { Vec.filled((c.w / 2 + 2) * (c.h / 2 + 2), false) } else { [] }
             for turn in first..last + 1 { paint_shapes(mut s, a, c, mut seen, pass, ink, ox + turn.to_f64() * k, oy, k) }
             match pass {
-                0 => s.fill(c.inks[ink], 62)
+                0 => s.fill(c.inks[ink], if tinted { 150 } else { 62 })
                 1 => s.fill(c.inks[ink], 236)
                 2 => s.fill(c.halo, 210)
                 _ => s.fill(c.inks[ink], 256)
