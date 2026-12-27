@@ -177,7 +177,7 @@ priv fn Tab.paint_by(mut t: Tab) {
 /// How much room the map has.
 priv fn App.map_room(a: App) -> (f64, f64) { let f = a.frame(); ((f.w - f.detail).to_f64(), f.grid.to_f64()) }
 
-pub fn App.map_moving(a: App) -> bool { if !a.has_tab() { return false }; let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]; t.on_map() && t.chart.goal is .Some(_) }
+pub fn App.map_moving(a: App) -> bool { if !a.has_tab() { return false }; let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]; t.on_map() && t.chart.goal is .Some(_) || t.board.goal is .Some(_) }
 pub fn App.map_awaits(a: App) -> bool { a.maps.busy > 0 || a.maps.look_busy }
 
 /// Whether the map or the details still wait for what they need, for scripts.

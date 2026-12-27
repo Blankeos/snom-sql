@@ -38,6 +38,7 @@ pub fn App.hear_note(mut a: App, move n: Note) {
             // The hints were waiting for these columns.
             if at == a.here { a.renew_hints() }
         }
+        .Plan { shapes } => a.board_hear(at, move shapes)
         .Calls { calls } => a.sessions[at].calls = calls
         .Page { to, ask, got, shape, count } => a.hear_page(at, to, ask, move got, move shape, count)
         .Ran { to, got } => {
@@ -58,7 +59,7 @@ pub fn App.hear_note(mut a: App, move n: Note) {
                 let l = a.letter()
                 a.sessions[at].tabs[i].measure(l)
             }
-            if changes && makes_things(a.sessions[at].tabs[i].results[n].sql) { a.job(a.sessions[at].lanes, .Things); a.sessions[at].shapes = Map.new(); a.sessions[at].called = false; a.sessions[at].asked = Set.new() }
+            if changes && makes_things(a.sessions[at].tabs[i].results[n].sql) { a.job(a.sessions[at].lanes, .Things); a.sessions[at].shapes = Map.new(); a.sessions[at].called = false; a.sessions[at].asked = Set.new(); a.sessions[at].planned = false }
         }
         .Finished { to, fault, sql, took_ns } => {
             let .Some(i) = a.tab_of(at, to) else { return }
@@ -77,7 +78,7 @@ pub fn App.hear_note(mut a: App, move n: Note) {
             }
         }
         .Applied { to, changed } => {
-            if to.tab == 0 { a.job(a.sessions[at].lanes, .Things); a.tell("Done", false); return }
+            if to.tab == 0 { a.sessions[at].planned = false; a.job(a.sessions[at].lanes, .Things); a.tell("Done", false); return }
             let .Some(i) = a.tab_of(at, to) else { return }
             let altered = a.sessions[at].tabs[i].altering
             a.sessions[at].tabs[i].altering = false
@@ -87,6 +88,7 @@ pub fn App.hear_note(mut a: App, move n: Note) {
                 a.sessions[at].shapes = Map.new()
                 a.sessions[at].called = false
                 a.sessions[at].asked = Set.new()
+                a.sessions[at].planned = false
                 a.job(a.sessions[at].lanes, .Things)
             }
             a.tell(if altered { "Structure changed" } else if changed == 1 { "1 row saved" } else if changed == 0 { "Saved" } else { "${grouped(changed)} rows saved" }, false)
@@ -94,6 +96,7 @@ pub fn App.hear_note(mut a: App, move n: Note) {
         }
         .Failed { to, what, fault } => {
             if what == "export" { a.sessions[at].exporting = false }
+            if what == "plan" { a.board_failed(at, fault); return }
             if to is .Some(t) {
                 if t.tab == 0 { a.tell(fault.text, true); return }
                 let .Some(i) = a.tab_of(at, t) else { return }

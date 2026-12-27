@@ -51,9 +51,9 @@ priv fn point_of(text: str) -> (f32, f32) {
 }
 
 /// Things that have to reach the disk soon.
-priv struct Dirty { settings: bool = false, profiles: bool = false, kept: bool = false, past: bool = false, desks: bool = false, since: u64 = 0 }
+priv struct Dirty { settings: bool = false, profiles: bool = false, kept: bool = false, past: bool = false, desks: bool = false, boards: bool = false, since: u64 = 0 }
 
-priv fn Dirty.any(d: Dirty) -> bool { d.settings || d.profiles || d.kept || d.past || d.desks }
+priv fn Dirty.any(d: Dirty) -> bool { d.settings || d.profiles || d.kept || d.past || d.desks || d.boards }
 
 priv fn save_all(a: App, mut d: Dirty) needs { std.sys.Fs } {
     if d.settings { a.store.save_settings() }
@@ -61,6 +61,7 @@ priv fn save_all(a: App, mut d: Dirty) needs { std.sys.Fs } {
     if d.kept { a.store.save_kept() }
     if d.past { a.store.save_past() }
     if d.desks { a.store.save_desks() }
+    if d.boards { a.store.save_boards() }
     d = Dirty {}
 }
 
@@ -130,6 +131,7 @@ priv fn serve(mut a: App, mut sh: ui.Window, mut d: Dirty, mut vault: Vault, lan
                 .SaveKept => d.kept = true
                 .SavePast => d.past = true
                 .SaveDesks => d.desks = true
+                .SaveBoards => d.boards = true
                 .SaveMade => a.store.save_made()
                 .Copying { sure } => { let secret = if a.copying is .Some(c) { if c.profile.id > 0 { vault.get(secret_name(c.profile.id)) } else { "" } } else { "" }; a.copy_send(sure, secret) }
                 .OpenText { path } => open_text(mut a, path)
@@ -331,6 +333,9 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
                     // At a place: x,y and how far.
                     "roll" => if cut_at(s.with, " ") is .Some((p, by)) { let (x, y) = point_of(p); let (dx, dy) = point_of(by); scene.input(mut a, .Wheel { x, y, dy, dx, precise: true }) }
                     "wheel" => { let (x, y) = point_of(s.with); scene.input(mut a, .Wheel { x: a.w * 0.6, y: a.h * 0.7, dy: y, dx: x, precise: true }) }
+                    // Two fingers spread at a place: x,y and by how much.
+                    "pinch" => if cut_at(s.with, " ") is .Some((p, by)) { let (x, y) = point_of(p); let _ = a.board_pinch(std.num.parse_f64(by) ?? 1.0, x.to_f64(), y.to_f64()) }
+                    "spots" => std.sys.Stdio.write_out("${a.board_spots()}\n") ?? ()
                     "glide" => { let (n, dy) = point_of(s.with); glide = n.to_u64(); slide = dy; took = [] }
                     "menu" => { a.hear_msg(menu_msg(std.num.parse_u64(s.with) ?? 0)); a.settle() }
                     // A press of the real window, which goes the way of a real one.
@@ -353,6 +358,8 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
         if !watching {
             let chosen = Shell.menu_take()
             if chosen > 0 { a.hear_msg(menu_msg(chosen)); a.settle(); touched = true }
+            let spread = Shell.pinch(0)
+            if spread != 1.0 && a.board_pinch(spread, Shell.pinch(1), Shell.pinch(2)) { touched = true }
             let path = take_drop()
             if path.len() > 0 { take_file(mut a, path); touched = true }
         }
@@ -455,6 +462,7 @@ pub fn App.report(a: App) -> str {
         if t.total is .Some(n) { head.push(" total=${n}") }
         if t.fault is .Some(f) { head.push(" error=${f.text}") }
         if t.kind is .Query { head.push(" sql=[${t.script.text.replace("\n", "\\n")}]") }
+        if t.kind is .Diagram { head.push(t.board.report()) }
         if t.hints is .Some(h) {
             head.push(" hints=${h.hints.items.len()}${if h.hints.quiet { " quiet" } else { " chosen=${h.hints.items[h.at].word}" }}:")
             for i in 0..std.num.min<u64>(h.hints.items.len(), 6) { head.push(" ${h.hints.items[i].word} (${h.hints.items[i].note});") }

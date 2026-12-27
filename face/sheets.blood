@@ -319,6 +319,7 @@ pub fn draw_menus(mut v: ui.View<Msg>, a: App) {
     let close: Msg = .ShowMenu(.None)
     match a.menu {
         .None | .Engine => {}
+        .Board { .. } | .BoardFile | .BoardOf => draw_board_menu(mut v, a, move close)
         .More => if a.has_tab() {
             let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
             let f = a.frame()
@@ -365,9 +366,10 @@ pub fn draw_menus(mut v: ui.View<Msg>, a: App) {
         .Thing { ix, x, y } => if a.working() && ix < a.sessions[a.here].things.len() {
             let t: view Thing = a.sessions[a.here].things[ix]
             let free = !a.sessions[a.here].profile.read_only
-            popup(mut v, l, "menu", std.num.min<f32>(x, a.w - 230.0), std.num.min<f32>(y, a.h - 190.0), 210.0, 300.0, move close) { mut v =>
+            popup(mut v, l, "menu", std.num.min<f32>(x, a.w - 230.0), std.num.min<f32>(y, a.h - 220.0), 210.0, 300.0, move close) { mut v =>
                 menu_item(mut v, l, 0, "Open rows", "", false, .OpenThing(ix))
                 menu_item(mut v, l, 1, "Open structure", "", false, .Do(.Structure { ix }))
+                if a.engine().has_bonds() && !(t.sort is .View | .Stored) { menu_item(mut v, l, 3, "Show in diagram", "", false, .Do(.InDiagram { ix })) }
                 menu_item(mut v, l, 2, "Copy name", "", false, .CopyText(t.name.clone()))
                 if free && drop_sql(a.engine(), t, true) is .Some(_) { menu_rule(mut v, l, "rule"); menu_item(mut v, l, 4, "Empty…", "", false, .DropThing(ix, true)) }
                 if free && drop_sql(a.engine(), t, false) is .Some(_) { menu_item(mut v, l, 5, if t.sort is .Key { "Delete…" } else { "Drop…" }, "", false, .DropThing(ix, false)) }
@@ -421,7 +423,7 @@ pub fn draw_menus(mut v: ui.View<Msg>, a: App) {
     }
 }
 
-priv fn menu_rule(mut v: ui.View<Msg>, l: Look, key: str) { v.col(key, ui.Box { pad: ui.Insets.xy(9.0, S1) }) { mut v => line_across(mut v, l, "line") } }
+pub fn menu_rule(mut v: ui.View<Msg>, l: Look, key: str) { v.col(key, ui.Box { pad: ui.Insets.xy(9.0, S1) }) { mut v => line_across(mut v, l, "line") } }
 
 pub fn draw_palette(mut v: ui.View<Msg>, a: App, p: Palette) {
     let l: view Look = a.look
@@ -442,7 +444,7 @@ pub fn draw_palette(mut v: ui.View<Msg>, a: App, p: Palette) {
             v.col("panel", ui.Box { w: .Fixed { pt: w }, style: v.style(st) }) { mut v =>
                 v.row("ask", ui.Box { h: .Fixed { pt: 48.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(S4, 0.0) }) { mut v =>
                     glyph(mut v, "sign", if p.hunt is .History { "clock.arrow.circlepath" } else { "magnifyingglass" }, 13.0, l.faint)
-                    let hint = match p.hunt { .Themes => "Choose a theme", .Commands => "Do something", .Tables => "Go to table", .History => "Search what was run" }
+                    let hint = match p.hunt { .Themes => "Choose a theme", .Commands => "Do something", .Tables => "Go to table", .History => "Search what was run", .Board => "Find in the diagram" }
                     v.field("text", hint, p.text, ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: v.style(bare_style(l, p.text, 15.0)) }) { move t => .PalText(t) }
                     v.on_key(.Down, ui.Mods {}, .PalMove(1))
                     v.on_key(.Up, ui.Mods {}, .PalMove(-1))

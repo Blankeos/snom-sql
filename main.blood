@@ -24,7 +24,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
     if first == "--probe" && args.len() >= 2 { return provide { Plain } { probe(args[1]) } }
     if first == "--query" && args.len() >= 3 { return provide { Plain } { query(args[1], args[2], 100) } }
     if first == "--look" && args.len() >= 2 { return provide { Plain } { look(args[1], if args.len() > 2 { args[2] } else { "" }) } }
-    if first == "--diagram" && args.len() >= 3 { return provide { Plain } { diagram_once(args[1], args[2], if args.len() > 3 { args[3] } else { "" }) } }
+    if first == "--diagram" && args.len() >= 3 { return provide { Plain, Paper } { diagram_once(args[1], args[2], if args.len() > 3 { args[3] } else { "" }) } }
     // Asks an agent (a command) or an API (an address, with its key in SNOM_ASK_KEY) without a window.
     if first == "--ask" && args.len() >= 3 { return provide { Plain, Agent } { ask_once(args[1], args[2], if args.len() > 3 { args[3] } else { "" }) } }
     // Backs up a whole database to a file, or restores one, without a window.
@@ -32,7 +32,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
         let restore = first == "--restore"
         let extra: Vec<str> = []
         for i in (if restore { 4u64 } else { 3u64 })..args.len() { extra.push(args[i].clone()) }
-        return provide { MacTls, Embedded, SqliteLib, DuckLib, Ssh, Agent, Programs, Press } { copy_once(args[1], restore, args[2], if restore && args.len() > 3 { args[3] } else { "" }, extra) }
+        return provide { MacTls, Embedded, SqliteLib, DuckLib, Ssh, Agent, Programs, Press, Paper } { copy_once(args[1], restore, args[2], if restore && args.len() > 3 { args[3] } else { "" }, extra) }
     }
     let start = Start {}
     let i: u64 = 0
@@ -58,7 +58,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
         // Every connection works on threads of its own. This one only ever draws.
         scope {
             let hands: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-            for i in 0..ALL_LANES { hands.push(fork { provide { MacTls, Embedded, SqliteLib, DuckLib, Ssh, Agent, Programs, Press } { lane(i, lanes[i], out) } }) }
+            for i in 0..ALL_LANES { hands.push(fork { provide { MacTls, Embedded, SqliteLib, DuckLib, Ssh, Agent, Programs, Press, Paper } { lane(i, lanes[i], out) } }) }
             code = provide { ui.WindowHost, ui.MacUnsafeHost, Shell } { window_loop(start, lanes, out) }
             for i in 0..ALL_LANES { Embedded.raise(i, 1); lanes[i].close() }
             for t in move hands { t.join_ok() }

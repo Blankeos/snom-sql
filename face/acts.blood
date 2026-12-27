@@ -26,6 +26,7 @@ pub fn App.act(mut a: App, x: Act) {
             a.sessions[s].shapes = Map.new()
             a.sessions[s].called = false
             a.sessions[s].asked = Set.new()
+            a.sessions[s].planned = false
             a.job(a.sessions[s].lanes, .Things)
         }
         .SideBar => a.side = !a.side
@@ -77,6 +78,9 @@ pub fn App.act(mut a: App, x: Act) {
         .Connect { id } => a.need(.Connect { id })
         .Session { ix } => a.hear_msg(.Session(ix))
         .Database { name } => a.hear_msg(.Database(name.clone()))
+        .Diagram => a.open_board(.None, "")
+        .InDiagram { ix } => if a.working() && ix < a.sessions[s].things.len() { a.open_board(.None, shape_key(a.sessions[s].things[ix])) }
+        .BoardGo { key } => a.board_go(key)
     }
 }
 
@@ -101,7 +105,8 @@ pub fn App.offers(a: App) -> Vec<Offer> {
         for t in a.all_themes() { if find.len() == 0 || match_score(t.name, find) > 0 { all.push(Offer { name: t.name.clone(), note: if t.file.len() > 0 { "yours" } else { "" }, act: .Look { id: t.id.clone() } }) } }
         return all
     }
-    if on && (p.hunt is .Tables || find.len() > 0) {
+    if p.hunt is .Board && on { for o in a.board_offers() { all.push(o.clone()) } }
+    if on && !(p.hunt is .Board) && (p.hunt is .Tables || find.len() > 0) {
         for i in 0..a.sessions[a.here].things.len() { let t: view Thing = a.sessions[a.here].things[i]; all.push(Offer { name: t.name.clone(), note: if t.schema.len() > 0 { t.schema.clone() } else { t.sort.word() }, act: .Open { ix: i } }) }
     }
     if p.hunt is .Commands {
@@ -110,6 +115,7 @@ pub fn App.offers(a: App) -> Vec<Offer> {
             let q = t && a.sessions[a.here].tabs[a.sessions[a.here].tab].kind is .Query
             all.push(Offer { name: "New query", keys: "⌘T", act: .NewQuery })
             all.push(Offer { name: "Go to table", keys: "⌘P", act: .Tables })
+            if a.engine().traits().sql { all.push(Offer { name: "Diagram", act: .Diagram, also: "schema er foreign keys relations tables map" }) }
             if q {
                 all.push(Offer { name: "Ask for a query", keys: "⌘J", act: .Ask })
                 all.push(Offer { name: "Run statement", keys: "⌘↩", act: .Run })
@@ -121,7 +127,7 @@ pub fn App.offers(a: App) -> Vec<Offer> {
             }
             all.push(Offer { name: "History", keys: "⌘Y", act: .History })
             if a.can_export() { all.push(Offer { name: "Export rows", keys: "⇧⌘E", act: .Export }) }
-            if t && !q {
+            if t && a.sessions[a.here].tabs[a.sessions[a.here].tab].kind is .Table {
                 let side = a.sessions[a.here].tabs[a.sessions[a.here].tab].side
                 if a.locked().len() == 0 { all.push(Offer { name: "Add a row", act: .AddRow }); all.push(Offer { name: "Import rows", act: .Import }) }
                 if side is .Data { all.push(Offer { name: "Filter", keys: "⌘F", act: .Filter }) }

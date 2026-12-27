@@ -75,7 +75,7 @@ priv fn draw_work(mut v: ui.View<Msg>, a: App) {
             else if !a.has_tab() { draw_nothing(mut v, a, s) }
             else {
                 let t: view Tab = s.tabs[s.tab]
-                if t.kind is .Table { draw_table(mut v, a, t, f) } else { draw_query(mut v, a, t, f) }
+                if t.kind is .Table { draw_table(mut v, a, t, f) } else if t.kind is .Diagram { draw_board(mut v, a, t, f) } else { draw_query(mut v, a, t, f) }
             }
         }
         if a.has_tab() && s.tabs[s.tab].kind is .Query && !(s.link is .Down) { draw_hints(mut v, a, s.tabs[s.tab], f.x, f.y) }

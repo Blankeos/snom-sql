@@ -9,7 +9,7 @@ priv fn since(from: u64) -> str needs { std.sys.Clock } {
 
 priv fn tell(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") ?? () }
 
-pub fn diagram_once(url: str, file: str, schema: str) -> u8 needs { Line, Stop, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+pub fn diagram_once(url: str, file: str, schema: str) -> u8 needs { Line, Stop, Paper, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     let .Some(p) = read_url(url) else { std.sys.Stdio.eprintln("That is not a URL this app knows"); return 1 }
     if !p.profile.engine.has_bonds() { std.sys.Stdio.eprintln(p.profile.engine.no_bonds()); return 1 }
     let shapes = try {
@@ -31,6 +31,7 @@ pub fn diagram_once(url: str, file: str, schema: str) -> u8 needs { Line, Stop, 
     from = std.sys.Clock.now()
     let r = lay_out(mut g, plan)
     tell("${g.cards.len()} cards and ${g.ties.len()} links: sorted out in $read, placed in $placed, linked in ${since(from)}")
+    if file.ends_with(".png") { return try { g.sheet(r, Inks {}).write(whole_path(file))?; 0 } catch { f => { std.sys.Stdio.eprintln("${f.text}"); 1 } } }
     let text = if file.ends_with(".svg") { g.svg(r, Inks {}) } else { g.mermaid() }
     try { std.sys.write_text(whole_path(file), text)?; 0 } catch { _ => { std.sys.Stdio.eprintln("Could not write $file"); 1 } }
 }

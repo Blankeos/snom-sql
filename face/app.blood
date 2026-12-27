@@ -149,6 +149,7 @@ pub fn App.note_desk(mut a: App, i: u64) {
     let tabs: Vec<TabNote> = []
     for t in a.sessions[i].tabs {
         if t.kind is .Table { tabs.push(TabNote { table: .Some(t.thing.clone()) }) }
+        else if t.kind is .Diagram { tabs.push(TabNote { board: .Some(BoardOf { schema: t.board.schema.clone() }) }) }
         else if t.script.text.trim().len() > 0 && !holds_secret(t.script.text) { tabs.push(TabNote { sql: t.script.text.clone(), title: t.title.clone(), kept: t.kept }) }
     }
     let at = a.sessions[i].tab
@@ -165,7 +166,8 @@ pub fn App.restore(mut a: App, id: u64) {
         for n in d.tabs {
             let t = Tab { id: a.next_tab }
             a.next_tab += 1
-            if n.table is .Some(th) { t.kind = .Table; t.thing = th.clone(); t.ask = Ask { thing: th.clone() }; t.title = th.name.clone() }
+            if n.board is .Some(b) { t.kind = .Diagram; t.board = Board { schema: b.schema.clone() }; t.title = board_title(b.schema) }
+            else if n.table is .Some(th) { t.kind = .Table; t.thing = th.clone(); t.ask = Ask { thing: th.clone() }; t.title = th.name.clone() }
             else { t.script = Script.of(n.sql); t.title = n.title.clone(); t.kept = n.kept; t.kept_text = if n.kept > 0 { n.sql.clone() } else { "" }; t.refresh(a.engine()) }
             a.sessions[a.here].tabs.push(t)
         }
@@ -199,7 +201,7 @@ pub fn App.pick_tab(mut a: App, i: u64) {
     a.sessions[a.here].tab = i
     let kind = a.sessions[a.here].tabs[i].kind
     if kind is .Table && !a.sessions[a.here].tabs[i].loaded && !a.sessions[a.here].tabs[i].running { a.load(true) }
-    a.focus = .Some(if kind is .Table { grid_id(.Table) } else { editor_id() })
+    a.focus = .Some(match kind { .Table => grid_id(.Table), .Diagram => board_id(), .Query => editor_id() })
 }
 
 pub fn App.close_tab(mut a: App, i: u64, sure: bool) {

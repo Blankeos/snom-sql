@@ -1,0 +1,415 @@
+/// Draws a diagram.
+///
+/// The cards and links around what one looks at are drawn once and kept, and moving or zooming only moves and scales
+/// that. What is picked, pointed at or in the hand lies in a layer over it, so none of that touches the many cards below.
+namespace snom
+
+/// From this scale on a card shows its columns, below it only its name, and below `BOARD_NAMES` cards are only blocks.
+pub const BOARD_FULL: f64 = 0.5
+pub const BOARD_NAMES: f64 = 0.16
+
+/// Where the cards lie, the cards, and the links at rest.
+pub fn board_ground(l: Look) -> ui.Color { if l.dark { l.card } else { ui.Color.over_srgb(l.card, l.ink, 0.035) } }
+pub fn board_card(l: Look) -> ui.Color { if l.dark { ui.Color.over_srgb(l.card, l.ink, 0.065) } else { l.card } }
+pub fn board_link(l: Look) -> ui.Color { ui.Color.over_srgb(board_ground(l), l.ink, if l.dark { 0.30 } else { 0.27 }) }
+
+/// A stretch of a link: straight, or a round corner when `bend` is there.
+@derive(Copy)
+priv struct Seg { ax: f64, ay: f64, bx: f64, by: f64, bend: Option<(f64, f64)> = .None }
+
+/// The part of the diagram that is drawn and kept: a little more than what can be seen.
+@derive(Copy)
+priv struct Patch { x: f64, y: f64, w: f64, h: f64, step: f64, rev: u64 }
+
+priv fn Patch.has(p: Patch, x0: f64, y0: f64, x1: f64, y1: f64) -> bool { x1 >= p.x && x0 <= p.x + p.w && y1 >= p.y && y0 <= p.y + p.h }
+
+/// Steps of zoom, eight to a doubling at most. Whatever depends on the scale is made for a step, and stays until the next.
+priv fn zoom_step(scale: f64, per: f64) -> f64 { (2.0f64).pow((scale.log2() * per).floor() / per) }
+
+priv fn patch_of(b: Board, v: MapView, w: f64, h: f64) -> Patch {
+    // Tiles about as large as the window, so that a new patch is needed only every so often.
+    let octave = zoom_step(v.scale, 1.0)
+    let tile = 640.0 / octave
+    let (x0, y0) = (((v.x - w / 2.0 / v.scale) / tile).floor() * tile, ((v.y - h / 2.0 / v.scale) / tile).floor() * tile)
+    let (x1, y1) = (((v.x + w / 2.0 / v.scale) / tile).ceil() * tile, ((v.y + h / 2.0 / v.scale) / tile).ceil() * tile)
+    // Nothing is outside the diagram.
+    x0 = x0.max((b.box.0 - 60.0).min(v.x))
+    y0 = y0.max((b.box.1 - 60.0).min(v.y))
+    x1 = x1.min((b.box.2 + 60.0).max(v.x))
+    y1 = y1.min((b.box.3 + 60.0).max(v.y))
+    let step = if v.scale >= BOARD_FULL { 1.0 } else { zoom_step(v.scale, if v.scale >= BOARD_NAMES { 4.0 } else { 2.0 }) }
+    let p = Patch { x: x0, y: y0, w: (x1 - x0).max(1.0), h: (y1 - y0).max(1.0), step, rev: 0 }
+    let m: u64 = 1469598103934665603
+    for n in [p.x, p.y, p.w, p.h, step] { m = (m ^ n.to_bits()).wrapping_mul(1099511628211) }
+    p.rev = m ^ b.rev.wrapping_mul(0x9E3779B97F4A7C15)
+    p
+}
+
+/// The straight parts and corners of one link, and the marks at its ends.
+priv fn Board.trace(b: Board, i: u64, way: [(f64, f64)], p: Patch, scale: f64, mut out: Vec<Seg>) {
+    let n = way.len()
+    if n < 2 { return }
+    let (x0, y0, x1, y1) = (way[0].0, way[0].1, way[0].0, way[0].1)
+    for q in way { x0 = x0.min(q.0); y0 = y0.min(q.1); x1 = x1.max(q.0); y1 = y1.max(q.1) }
+    if !p.has(x0 - 20.0, y0 - 20.0, x1 + 20.0, y1 + 20.0) { return }
+    let round: f64 = if scale >= BOARD_FULL { 7.0 } else { 0.0 }
+    let from = way[0]
+    for k in 1..n {
+        let to = way[k]
+        if k == n - 1 || round == 0.0 { if p.has(from.0.min(to.0), from.1.min(to.1), from.0.max(to.0), from.1.max(to.1)) { out.push(Seg { ax: from.0, ay: from.1, bx: to.0, by: to.1 }) }; from = to; continue }
+        let next = way[k + 1]
+        let (la, lb) = ((to.0 - way[k - 1].0).abs() + (to.1 - way[k - 1].1).abs(), (next.0 - to.0).abs() + (next.1 - to.1).abs())
+        let c = round.min(la / 2.0).min(lb / 2.0)
+        if c < 0.5 { out.push(Seg { ax: from.0, ay: from.1, bx: to.0, by: to.1 }); from = to; continue }
+        let (ix, iy) = (to.0 - (to.0 - way[k - 1].0) / la * c, to.1 - (to.1 - way[k - 1].1) / la * c)
+        let (ox, oy) = (to.0 + (next.0 - to.0) / lb * c, to.1 + (next.1 - to.1) / lb * c)
+        out.push(Seg { ax: from.0, ay: from.1, bx: ix, by: iy })
+        out.push(Seg { ax: ix, ay: iy, bx: ox, by: oy, bend: .Some(to) })
+        from = (ox, oy)
+    }
+    if scale < 0.34 { return }
+    let lines: Vec<(f64, f64, f64, f64)> = []
+    let t: view Tie = b.g.ties[i]
+    end_marks(way[0].0, way[0].1, way_out(way), !t.one, mut lines)
+    end_marks(way[n - 1].0, way[n - 1].1, way_in(way), false, mut lines)
+    if scale >= BOARD_FULL { for s in b.g.brackets(i, way) { lines.push(s) } }
+    for s in lines { out.push(Seg { ax: s.0, ay: s.1, bx: s.2, by: s.3 }) }
+}
+
+/// Lines in one colour, as many canvases as it takes.
+priv fn ink_segs(mut v: ui.View<Msg>, key: str, p: Patch, segs: Vec<Seg>, ink: ui.Color, wide: f64) {
+    let most = ui.canvas.CTX_STROKES
+    let part: u64 = 0
+    v.stack(key, ui.Box { w: .Fixed { pt: p.w.to_f32() }, h: .Fixed { pt: p.h.to_f32() } }) { mut v =>
+        while part * most < segs.len() {
+            v.stack_ix(part, ui.Box { w: .Fixed { pt: p.w.to_f32() }, h: .Fixed { pt: p.h.to_f32() } }) { mut v =>
+                v.canvas_static("ink", ui.Size { w: p.w.to_f32(), h: p.h.to_f32() }) { mut c =>
+                    let st = ui.canvas.StrokeStyle { width: wide.to_f32(), ink }
+                    for k in part * most..std.num.min<u64>((part + 1) * most, segs.len()) {
+                        let s = segs[k]
+                        let (a, z) = (ui.canvas.Pt.new((s.ax - p.x).to_f32(), (s.ay - p.y).to_f32()), ui.canvas.Pt.new((s.bx - p.x).to_f32(), (s.by - p.y).to_f32()))
+                        if s.bend is .Some(m) { c.quad_bezier(a, ui.canvas.Pt.new((m.0 - p.x).to_f32(), (m.1 - p.y).to_f32()), z, st) } else { c.line(a, z, st) }
+                    }
+                }
+                v.decorative()
+            }
+            part += 1
+        }
+    }
+}
+
+/// Cards as plain blocks: each is one short, very wide line.
+priv fn block_segs(g: Graph, p: Patch, pick: |u64| -> bool) -> Vec<(f64, Seg)> {
+    let out: Vec<(f64, Seg)> = []
+    for i in 0..g.cards.len() {
+        let c: view Card = g.cards[i]
+        if !pick(i) || !p.has(c.x, c.y, c.x + c.w, c.y + c.h) { continue }
+        out.push((c.w, Seg { ax: c.x + c.w / 2.0, ay: c.y, bx: c.x + c.w / 2.0, by: c.y + c.h }))
+    }
+    out
+}
+
+priv fn ink_blocks(mut v: ui.View<Msg>, key: str, p: Patch, blocks: Vec<(f64, Seg)>, ink: ui.Color) {
+    let most = ui.canvas.CTX_STROKES
+    let part: u64 = 0
+    v.stack(key, ui.Box { w: .Fixed { pt: p.w.to_f32() }, h: .Fixed { pt: p.h.to_f32() } }) { mut v =>
+        while part * most < blocks.len() {
+            v.stack_ix(part, ui.Box { w: .Fixed { pt: p.w.to_f32() }, h: .Fixed { pt: p.h.to_f32() } }) { mut v =>
+                v.canvas_static("ink", ui.Size { w: p.w.to_f32(), h: p.h.to_f32() }) { mut c =>
+                    for k in part * most..std.num.min<u64>((part + 1) * most, blocks.len()) {
+                        let (wide, s) = blocks[k]
+                        c.line(ui.canvas.Pt.new((s.ax - p.x).to_f32(), (s.ay - p.y).to_f32()), ui.canvas.Pt.new((s.bx - p.x).to_f32(), (s.by - p.y).to_f32()), ui.canvas.StrokeStyle { width: wide.to_f32(), ink })
+                    }
+                }
+                v.decorative()
+            }
+            part += 1
+        }
+    }
+}
+
+/// One card at its place. `ring` is for the one that is picked.
+priv fn draw_card(mut v: ui.View<Msg>, l: Look, g: Graph, i: u64, p: Patch, scale: f64, ring: bool) {
+    let c: view Card = g.cards[i]
+    let (x, y, w, h) = ((c.x - p.x).to_f32(), (c.y - p.y).to_f32(), c.w.to_f32(), c.h.to_f32())
+    let full = scale >= BOARD_FULL
+    let st = ui.Style {
+        bg: .Some(board_card(l)), radius: l.r3 * 0.7, border_w: if ring { (1.75 / scale.min(1.0)).to_f32() } else { 0.0 }, border: .Some(l.accent)
+        shadow_blur: if full && !l.dark { 10.0 } else { 0.0 }, shadow_dy: if full && !l.dark { 2.0 } else { 0.0 }, shadow_alpha: if full && !l.dark { 0.07 } else { 0.0 }
+    }
+    // Cards partly before the patch begin outside it, so the room before each may be less than none.
+    placed(mut v, c.key, x, y, w, h) { mut v =>
+        v.rect("back", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(st) })
+        if !full {
+            // Only the name, as large as it has to be to be read from here, if there is room for that.
+            let size = (12.0 / p.step).min(h.to_f64() * 0.62).min((w.to_f64() - 16.0) / (letters_in(c.thing.name).to_f64() * 0.58)).to_f32()
+            if size.to_f64() * scale < 5.5 { return }
+            v.col("name-at", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center }) { mut v => words(mut v, "name", c.thing.name, size, ui.FACE_MEDIUM, l.ink) }
+            return
+        }
+        v.col("in", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+            v.row("head", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: CARD_HEAD.to_f32() }, align: .Center, gap: 8.0, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+                let several = g.schemas > 1 && c.thing.schema.len() > 0
+                let sw = if several { v.measure_text(c.thing.schema, face(SMALL, ui.FACE_REGULAR)) + 8.0 } else { 0.0 }
+                words_fill(mut v, "name", fit(mut v, c.thing.name, face(BODY, ui.FACE_SEMIBOLD), w - 24.0 - sw), BODY, ui.FACE_SEMIBOLD, l.ink)
+                if several { words(mut v, "schema", c.thing.schema, SMALL, ui.FACE_REGULAR, l.faint) }
+            }
+            for j in 0..c.shown.len() {
+                let k: view CardLine = c.lines[c.shown[j]]
+                v.row_ix(j, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: CARD_LINE.to_f32() }, align: .Center, gap: 8.0, pad: ui.Insets { left: 11.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+                    // A round mark is the primary key, a square one points at another table.
+                    v.rect("mark", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { bg: .Some(if k.key { l.accent } else if k.points { l.faint } else { ui.Color.clear() }), radius: if k.key { 3.0 } else { 1.0 } }) })
+                    let kind = card_type(k.type_name)
+                    let kw = v.measure_text(kind, face(SMALL, ui.FACE_REGULAR))
+                    words_fill(mut v, "name", fit(mut v, k.name, face(12.5, ui.FACE_REGULAR), w - 45.0 - kw), 12.5, ui.FACE_REGULAR, if k.key { l.ink } else { l.dim })
+                    words(mut v, "type", kind, SMALL, ui.FACE_REGULAR, l.faint)
+                }
+            }
+            if c.hidden() > 0 { v.row("more", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: CARD_LINE.to_f32() }, align: .Center, pad: ui.Insets { left: 25.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => words(mut v, "text", "${c.hidden()} more", 12.0, ui.FACE_REGULAR, l.faint) } }
+        }
+    }
+}
+
+/// The colours, as one number that changes with them.
+priv fn Look.mark(l: Look) -> u64 { (plain_rgb(l.card).to_u64() << 32) ^ (plain_rgb(l.ink).to_u64() << 8) ^ plain_rgb(l.accent).to_u64() ^ (l.r3.to_bits().to_u64() << 20) }
+
+/// How wide a link is, so that it is never thinner than a point.
+priv fn link_width(step: f64, scale: f64) -> f64 { if scale >= BOARD_FULL { 1.3 } else { 1.0 / step } }
+
+/// Everything in the patch that is not in the hand.
+priv fn draw_patch(mut v: ui.View<Msg>, l: Look, b: Board, p: Patch, scale: f64) {
+    v.col_rev("base", p.rev ^ l.mark(), ui.Box { w: .Fixed { pt: p.w.to_f32() }, h: .Fixed { pt: p.h.to_f32() } }) { mut v =>
+        v.stack("all", ui.Box { w: .Fixed { pt: p.w.to_f32() }, h: .Fixed { pt: p.h.to_f32() } }) { mut v =>
+            v.decorative()
+            let up = b.lift ?? b.g.cards.len()
+            let segs: Vec<Seg> = []
+            for i in 0..b.g.ties.len() { if b.g.ties[i].from != up && b.g.ties[i].to != up { b.trace(i, b.r.of(i), p, scale, mut segs) } }
+            ink_segs(mut v, "links", p, segs, board_link(l), link_width(p.step, scale))
+            if scale < BOARD_NAMES { ink_blocks(mut v, "blocks", p, block_segs(b.g, p) { i => i != up }, if l.dark { ui.Color.over_srgb(l.card, l.ink, 0.17) } else { ui.Color.over_srgb(l.card, l.ink, 0.13) }); return }
+            v.stack("cards", ui.Box { w: .Fixed { pt: p.w.to_f32() }, h: .Fixed { pt: p.h.to_f32() } }) { mut v =>
+                for i in 0..b.g.cards.len() { let c: view Card = b.g.cards[i]; if i != up && p.has(c.x, c.y, c.x + c.w, c.y + c.h) { draw_card(mut v, l, b.g, i, p, scale, false) } }
+            }
+        }
+    }
+}
+
+/// What is picked, pointed at or in the hand, over a veil that quiets the rest.
+priv fn draw_lit(mut v: ui.View<Msg>, l: Look, b: Board, p: Patch, scale: f64) {
+    let n = b.g.cards.len()
+    if b.lift is .Some(k) {
+        let segs: Vec<Seg> = []
+        for x in b.loose { b.trace(x.0, x.1.view_of(), p, scale, mut segs) }
+        ink_segs(mut v, "links", p, segs, l.accent, link_width(p.step, scale) * 1.2)
+        if scale < BOARD_NAMES { ink_blocks(mut v, "blocks", p, block_segs(b.g, p) { i => i == k }, l.accent) } else { draw_card(mut v, l, b.g, k, p, scale, true) }
+        return
+    }
+    let .Some(one) = (if b.pick is .Some(_) { b.pick } else { b.over }) else { return }
+    if one >= n { return }
+    let sure = b.pick is .Some(_)
+    let mark = p.rev ^ l.mark() ^ (one + 1).wrapping_mul(0xD6E8FEB86659FD93) ^ (if sure { 1u64 } else { 0u64 })
+    v.col_rev("lit", mark, ui.Box { w: .Fixed { pt: p.w.to_f32() }, h: .Fixed { pt: p.h.to_f32() } }) { mut v =>
+        v.stack("all", ui.Box { w: .Fixed { pt: p.w.to_f32() }, h: .Fixed { pt: p.h.to_f32() } }) { mut v =>
+            v.decorative()
+            if sure { v.rect("veil", ui.Box { w: .Fixed { pt: p.w.to_f32() }, h: .Fixed { pt: p.h.to_f32() }, style: v.style(ui.Style { bg: .Some(ui.Color.with_alpha(board_ground(l), 0.74)) }) }) }
+            let segs: Vec<Seg> = []
+            for i in 0..b.g.ties.len() { if b.g.ties[i].from == one || b.g.ties[i].to == one { b.trace(i, b.r.of(i), p, scale, mut segs) } }
+            ink_segs(mut v, "links", p, segs, l.accent, link_width(p.step, scale) * 1.25)
+            let lit = b.lit(one)
+            if scale < BOARD_NAMES {
+                ink_blocks(mut v, "near", p, block_segs(b.g, p) { i => lit[i] && i != one }, ui.Color.over_srgb(board_ground(l), l.accent, 0.55))
+                ink_blocks(mut v, "one", p, block_segs(b.g, p) { i => i == one }, l.accent)
+                return
+            }
+            if sure { v.stack("cards", ui.Box { w: .Fixed { pt: p.w.to_f32() }, h: .Fixed { pt: p.h.to_f32() } }) { mut v =>
+                for i in 0..n { let c: view Card = b.g.cards[i]; if lit[i] && p.has(c.x, c.y, c.x + c.w, c.y + c.h) { draw_card(mut v, l, b.g, i, p, scale, i == one) } }
+            } }
+        }
+    }
+}
+
+/// Far out, where names have no room on their cards, the tables with the most links say who they are. Those near what
+/// is picked or pointed at go first.
+priv fn draw_names(mut v: ui.View<Msg>, l: Look, b: Board, view_: MapView, w: f64, h: f64) {
+    if view_.scale >= BOARD_NAMES { return }
+    let order: Vec<u64> = []
+    let one = if b.pick is .Some(_) { b.pick } else { b.over }
+    if one is .Some(k) { order.push(k); let lit = b.lit(k); for i in 0..lit.len() { if lit[i] && i != k { order.push(i) } } }
+    let quiet = b.pick is .Some(_)
+    if !quiet { for k in b.known { order.push(k) } }
+    let taken: Vec<(f64, f64, f64, f64)> = []
+    if b.small(w, h) is .Some(q) { taken.push((q.0, q.1, q.0 + q.2, q.1 + q.3)) }
+    v.stack("names", ui.Box { w: .Fixed { pt: w.to_f32() }, h: .Fixed { pt: h.to_f32() } }) { mut v =>
+        v.decorative()
+        for i in order {
+            if taken.len() > 34 { break }
+            let c: view Card = b.g.cards[i]
+            let (x, y) = ((c.x + c.w / 2.0 - view_.x) * view_.scale + w / 2.0, (c.y + c.h / 2.0 - view_.y) * view_.scale + h / 2.0)
+            if x < 30.0 || y < 14.0 || x > w - 30.0 || y > h - 14.0 { continue }
+            let tw = v.measure_text(c.thing.name, face(SMALL, ui.FACE_MEDIUM)).ceil().to_f64() + 10.0
+            let r = (x - tw / 2.0, y - 9.0, x + tw / 2.0, y + 9.0)
+            if (taken.any { t => r.0 < t.2 + 6.0 && r.2 > t.0 - 6.0 && r.1 < t.3 + 4.0 && r.3 > t.1 - 4.0 }) { continue }
+            taken.push(r)
+            let on = one == Option.Some(i)
+            placed(mut v, c.key, r.0.to_f32(), r.1.to_f32(), tw.to_f32(), 18.0) { mut v =>
+                v.row("pill", ui.Box { w: .Fixed { pt: tw.to_f32() }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(if on { l.accent } else { ui.Color.with_alpha(board_ground(l), 0.86) }), radius: 5.0 }) }) { mut v => words(mut v, "t", c.thing.name, SMALL, ui.FACE_MEDIUM, if on { l.on_accent } else { l.ink }) }
+            }
+        }
+    }
+}
+
+/// The small picture of everything, and in it the part that is in view.
+priv fn draw_small(mut v: ui.View<Msg>, l: Look, b: Board, view_: MapView, w: f64, h: f64) {
+    let .Some(q) = b.small(w, h) else { return }
+    placed(mut v, "small", q.0.to_f32(), q.1.to_f32(), q.2.to_f32(), q.3.to_f32()) { mut v =>
+        v.decorative()
+        v.stack("panel", ui.Box { w: .Fixed { pt: q.2.to_f32() }, h: .Fixed { pt: q.3.to_f32() }, style: v.style(ui.Style { bg: .Some(l.lift), radius: l.r3 * 0.7, clip_children: true, shadow_blur: 18.0, shadow_dy: 4.0, shadow_alpha: std.num.min<f32>(0.12 * l.shade, 0.5) }) }) { mut v =>
+            v.col_rev("blocks", b.rev ^ l.mark(), ui.Box { w: .Fixed { pt: q.2.to_f32() }, h: .Fixed { pt: q.3.to_f32() } }) { mut v =>
+                let p = Patch { x: 0.0, y: 0.0, w: q.2, h: q.3, step: 1.0, rev: 0 }
+                let all: Vec<(f64, Seg)> = []
+                for c in b.g.cards { let x = 8.0 + (c.x + c.w / 2.0 - b.box.0) * q.4; let y = 8.0 + (c.y - b.box.1) * q.4; all.push(((c.w * q.4).max(1.0), Seg { ax: x, ay: y, bx: x, by: y + (c.h * q.4).max(1.0) })) }
+                ink_blocks(mut v, "ink", p, all, ui.Color.over_srgb(l.lift, l.ink, 0.22))
+            }
+            if b.pick is .Some(k) { let c: view Card = b.g.cards[k]; let (cw, ch) = ((c.w * q.4).max(3.0), (c.h * q.4).max(3.0)); placed(mut v, "one", (8.0 + (c.x - b.box.0) * q.4).to_f32(), (8.0 + (c.y - b.box.1) * q.4).to_f32(), cw.to_f32(), ch.to_f32()) { mut v => v.rect("ink", ui.Box { w: .Fixed { pt: cw.to_f32() }, h: .Fixed { pt: ch.to_f32() }, style: v.style(ui.Style { bg: .Some(l.accent) }) }) } }
+            let (vw, vh) = (w / view_.scale * q.4, h / view_.scale * q.4)
+            let (x0, y0) = ((8.0 + (view_.x - b.box.0) * q.4 - vw / 2.0).max(2.0), (8.0 + (view_.y - b.box.1) * q.4 - vh / 2.0).max(2.0))
+            let (x1, y1) = ((8.0 + (view_.x - b.box.0) * q.4 + vw / 2.0).min(q.2 - 2.0), (8.0 + (view_.y - b.box.1) * q.4 + vh / 2.0).min(q.3 - 2.0))
+            if x1 - x0 > 2.0 && y1 - y0 > 2.0 { placed(mut v, "seen", x0.to_f32(), y0.to_f32(), (x1 - x0).to_f32(), (y1 - y0).to_f32()) { mut v => v.rect("box", ui.Box { w: .Fixed { pt: (x1 - x0).to_f32() }, h: .Fixed { pt: (y1 - y0).to_f32() }, style: v.style(ui.Style { bg: .Some(ui.Color.with_alpha(l.accent, 0.16)), radius: 3.0 }) }) } }
+        }
+    }
+}
+
+/// A sentence where the diagram would be, and why.
+priv fn board_says(mut v: ui.View<Msg>, l: Look, text: str, more: str) {
+    v.col("says", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: S1 }) { mut v =>
+        words(mut v, "text", text, BODY, ui.FACE_MEDIUM, l.ink)
+        if more.len() > 0 { v.col("more-at", ui.Box { w: .Fixed { pt: 420.0 } }) { mut v => v.text_box("more", more, .Fill, .Hug, v.style(ui.Style { font: centred(BODY, ui.FACE_REGULAR), color: .Some(l.dim) })) } }
+    }
+}
+
+pub fn draw_board(mut v: ui.View<Msg>, a: App, t: Tab, f: Frame) {
+    let l: view Look = a.look
+    let b: view Board = t.board
+    let (w, h) = (f.w.to_f64(), f.grid.to_f64())
+    v.col("board", ui.Box { w: .Fixed { pt: f.w }, h: .Fill }) { mut v =>
+        let e = a.engine()
+        if !e.has_bonds() { v.stack("ground", ui.Box { w: .Fixed { pt: f.w }, h: .Fixed { pt: f.grid } }) { mut v => board_says(mut v, l, "No diagram", e.no_bonds()) } }
+        else if t.fault is .Some(x) {
+            v.stack("ground", ui.Box { w: .Fixed { pt: f.w }, h: .Fixed { pt: f.grid } }) { mut v =>
+                draw_fault(mut v, l, x, f.w, f.grid)
+                v.col("again-at", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => press(mut v, l, "again", "Try again", .Soft, .OnBoard(.Retry)) }
+            }
+        }
+        else if !b.ready { v.stack("ground", ui.Box { w: .Fixed { pt: f.w }, h: .Fixed { pt: f.grid } }) { mut v => waiting(mut v, a, t, 0.0) } }
+        else {
+            v.stack("ground", ui.Box { w: .Fixed { pt: f.w }, h: .Fixed { pt: f.grid }, style: v.style(ui.Style { clip_children: true, bg: .Some(board_ground(l)) }) }) { mut v =>
+                if b.g.cards.is_empty() { board_says(mut v, l, "No tables here", "") }
+                else if b.view is .Some(now) {
+                    let p = patch_of(b, now, w, h)
+                    let (x, y) = (p.x - now.x + w / 2.0 / now.scale, p.y - now.y + h / 2.0 / now.scale)
+                    v.stack("zoom", ui.Box { w: .Fixed { pt: f.w }, h: .Fixed { pt: f.grid }, style: v.style(ui.Style { scale: now.scale.to_f32(), anchor_x: 0.0, anchor_y: 0.0 }) }) { mut v =>
+                        placed(mut v, "shift", x.to_f32(), y.to_f32(), p.w.to_f32(), p.h.to_f32()) { mut v =>
+                            draw_patch(mut v, l, b, p, now.scale)
+                            v.stack("over", ui.Box { w: .Fixed { pt: p.w.to_f32() }, h: .Fixed { pt: p.h.to_f32() } }) { mut v => draw_lit(mut v, l, b, p, now.scale) }
+                        }
+                    }
+                    draw_names(mut v, l, b, now, w, h)
+                    draw_small(mut v, l, b, now, w, h)
+                }
+            }
+            v.on_input { move e =>
+                match e.kind {
+                    .Focus | .Blur | .Mods | .KeyUp { .. } | .Composing { .. } => .Pass
+                    .Key { key, .. } => if board_leaves(key, e.mods) { .Pass } else { .Send(.BoardIn(e)) }
+                    _ => .Send(.BoardIn(e))
+                }
+            }
+            v.describe(ui.SELECTABLE, if b.pick is .Some(k) { b.g.says(k) } else { "Diagram. ${board_count(b)}. Arrows go from table to table" })
+        }
+        board_foot(mut v, a, t, f)
+    }
+}
+
+/// Keys that are not for the diagram.
+priv fn board_leaves(key: ui.KeyIn, m: ui.Mods) -> bool {
+    if m.cmd && !m.shift && (match key { .Char { ch } => ch == 122, _ => false }) { return false }
+    m.cmd || m.ctrl || (match key { .Left | .Right | .Up | .Down | .PageUp | .PageDown | .Home | .Enter | .Space => false, _ => true })
+}
+
+priv fn board_count(b: Board) -> str {
+    let (n, m) = (b.g.cards.len(), b.g.ties.len())
+    "${grouped(n)} ${if n == 1 { "table" } else { "tables" }}, ${if m == 0 { "no foreign keys" } else { "${grouped(m)} ${if m == 1 { "link" } else { "links" }}" }}"
+}
+
+/// The line under the diagram: what is picked, or how much there is, and what can be done.
+priv fn board_foot(mut v: ui.View<Msg>, a: App, t: Tab, f: Frame) {
+    let l: view Look = a.look
+    let b: view Board = t.board
+    line_across(mut v, l, "rule")
+    v.row("foot", ui.Box { h: .Fixed { pt: FOOT - 1.0 }, align: .Center, gap: S3, pad: ui.Insets.xy(S2, 0.0) }) { mut v =>
+        if !b.ready || !a.engine().has_bonds() { return }
+        let many = a.sessions[a.here].schemas_of_plan().len() > 1
+        if many { drop_press(mut v, l, "schema", fit(mut v, if b.schema is .Some(s) { if s.len() > 0 { s.clone() } else { "Without schema" } } else { "All schemas" }, face(BODY, ui.FACE_REGULAR), 94.0), 132.0, .ShowMenu(.BoardOf)) }
+        if b.pick is .Some(k) {
+            let c: view Card = b.g.cards[k]
+            if f.w > 860.0 { v.row("name-at", ui.Box { w: .Hug, pad: ui.Insets { left: S1, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => words(mut v, "name", fit(mut v, c.thing.name, face(12.0, ui.FACE_MEDIUM), std.num.max<f32>(f.w - 760.0, 60.0)), 12.0, ui.FACE_MEDIUM, l.ink) } }
+            v.row("one-do", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v =>
+                press(mut v, l, "rows", "Rows", .Bare, .OnBoard(.Rows))
+                press(mut v, l, "structure", "Structure", .Bare, .OnBoard(.Structure))
+            }
+            choices(mut v, l, "steps", ["All", "1 step", "2 steps"], b.steps.to_u64()) { i => .OnBoard(.Steps(i.to_u8())) }
+        } else { v.row("count-at", ui.Box { w: .Hug, pad: ui.Insets { left: S1, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => words(mut v, "count", board_count(b), 12.0, ui.FACE_REGULAR, l.dim) } }
+        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+        v.row("do", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v =>
+            knob(mut v, l, "find", "Find a table ⌘F", "magnifyingglass", CONTROL, false, .OnBoard(.Find))
+            knob(mut v, l, "out", "Zoom out −", "minus", CONTROL, false, .OnBoard(.Out))
+            knob(mut v, l, "in", "Zoom in +", "plus", CONTROL, false, .OnBoard(.In))
+            knob(mut v, l, "fit", "Show everything 0", "arrow.up.left.and.arrow.down.right", CONTROL, false, .OnBoard(.Fit))
+            if b.steps == 0 { knob(mut v, l, "tidy", "Tidy up", "wand.and.stars", CONTROL, false, .OnBoard(.Tidy)) }
+            knob(mut v, l, "save", "Save or copy the diagram", "square.and.arrow.up", CONTROL, a.menu is .BoardFile, .ShowMenu(if a.menu is .BoardFile { .None } else { .BoardFile }))
+        }
+    }
+}
+
+/// The schemas that have tables, by name.
+pub fn Session.schemas_of_plan(s: Session) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in s.plan { if !out.contains(x.thing.schema.clone()) { out.push(x.thing.schema.clone()) } }
+    out.sort()
+    out
+}
+
+pub fn draw_board_menu(mut v: ui.View<Msg>, a: App, move close: Msg) {
+    if !a.has_tab() { return }
+    let l: view Look = a.look
+    let f = a.frame()
+    let b: view Board = a.sessions[a.here].tabs[a.sessions[a.here].tab].board
+    match a.menu {
+        .Board { x, y } => if b.pick is .Some(k) {
+            let c: view Card = b.g.cards[k]
+            popup(mut v, l, "menu", std.num.min<f32>(x, a.w - 230.0), std.num.min<f32>(y, a.h - 250.0), 220.0, 300.0, move close) { mut v =>
+                menu_item(mut v, l, 0, "Open rows", "↩", false, .OnBoard(.Rows))
+                menu_item(mut v, l, 1, "Open structure", "S", false, .OnBoard(.Structure))
+                if c.folds() { menu_item(mut v, l, 2, if c.open { "Fold" } else { "Show all columns" }, "Space", false, .OnBoard(.Unfold)) }
+                menu_item(mut v, l, 3, "Copy name", "", false, .OnBoard(.Name))
+                menu_rule(mut v, l, "rule")
+                menu_item(mut v, l, 4, "Only this and 1 step", "1", b.steps == 1, .OnBoard(.Steps(1)))
+                menu_item(mut v, l, 5, "Only this and 2 steps", "2", b.steps == 2, .OnBoard(.Steps(2)))
+                if b.steps > 0 { menu_item(mut v, l, 6, "All tables", "A", false, .OnBoard(.Steps(0))) }
+            }
+        }
+        .BoardFile => popup(mut v, l, "menu", a.w - 220.0 - S2, a.h - FOOT - 2.0 - 3.0 * (LINE + 1.0) - 9.0, 220.0, 120.0, move close) { mut v =>
+            menu_item(mut v, l, 0, "Save as PNG…", "", false, .OnBoard(.Png))
+            menu_item(mut v, l, 1, "Save as SVG…", "", false, .OnBoard(.Svg))
+            menu_item(mut v, l, 2, "Copy as Mermaid", "", false, .OnBoard(.Mermaid))
+        }
+        .BoardOf => {
+            let all = a.sessions[a.here].schemas_of_plan()
+            let tall = std.num.min<f32>((all.len() + 1).to_f32() * (LINE + 1.0) + 9.0, 360.0)
+            popup(mut v, l, "menu", f.x + S2, a.h - FOOT - 2.0 - tall, 220.0, tall, move close) { mut v =>
+                menu_item(mut v, l, 0, "All schemas", "", b.schema is .None, .BoardOf(.None))
+                for i in 0..std.num.min<u64>(all.len(), 500) { menu_item(mut v, l, i + 1, if all[i].len() > 0 { fit(mut v, all[i], face(BODY, ui.FACE_REGULAR), 180.0) } else { "Without schema" }, "", b.schema == Option.Some(all[i].clone()), .BoardOf(.Some(all[i].clone()))) }
+            }
+        }
+        _ => {}
+    }
+}
