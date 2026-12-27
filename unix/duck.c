@@ -2,6 +2,7 @@
 // vectors and written as text, so nothing depends on how a query casts them.
 #include "embed.h"
 #include <dlfcn.h>
+#include <inttypes.h>
 #include <stdio.h>
 
 // Only what is used here, as duckdb.h declares it. The layouts are part of its stable C interface.
@@ -100,17 +101,17 @@ static void put_date(Pack *p, int64_t days) {
     int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365, doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
     int64_t d = doy - (153 * mp + 2) / 5 + 1, m = mp < 10 ? mp + 3 : mp - 9, y = yoe + era * 400 + (m <= 2);
     char s[48];
-    if (y > 0) snprintf(s, sizeof s, "%04lld-%02lld-%02lld", y, m, d);
-    else snprintf(s, sizeof s, "%04lld-%02lld-%02lld (BC)", 1 - y, m, d);
+    if (y > 0) snprintf(s, sizeof s, "%04" PRId64 "-%02" PRId64 "-%02" PRId64, y, m, d);
+    else snprintf(s, sizeof s, "%04" PRId64 "-%02" PRId64 "-%02" PRId64 " (BC)", 1 - y, m, d);
     put(p, s);
 }
 
 static void put_clock(Pack *p, int64_t ns) {
     char s[40];
     int64_t sec = ns / 1000000000, rest = ns % 1000000000;
-    int n = snprintf(s, sizeof s, "%02lld:%02lld:%02lld", sec / 3600, sec / 60 % 60, sec % 60);
+    int n = snprintf(s, sizeof s, "%02" PRId64 ":%02" PRId64 ":%02" PRId64, sec / 3600, sec / 60 % 60, sec % 60);
     if (rest) {
-        n += snprintf(s + n, sizeof s - (size_t)n, ".%09lld", rest);
+        n += snprintf(s + n, sizeof s - (size_t)n, ".%09" PRId64, rest);
         while (s[n - 1] == '0') s[--n] = 0;
     }
     put(p, s);
@@ -286,7 +287,7 @@ static void put_type(Pack *p, Ptr type) {
     Ptr inner = NULL;
     if (t == T_DECIMAL) { snprintf(s, sizeof s, "DECIMAL(%d,%d)", dk.decimal_width(type), dk.decimal_scale(type)); put(p, s); }
     else if (t == T_LIST) { inner = dk.list_type_child_type(type); put_type(p, inner); put(p, "[]"); }
-    else if (t == T_ARRAY) { inner = dk.array_type_child_type(type); put_type(p, inner); snprintf(s, sizeof s, "[%llu]", dk.array_type_array_size(type)); put(p, s); }
+    else if (t == T_ARRAY) { inner = dk.array_type_child_type(type); put_type(p, inner); snprintf(s, sizeof s, "[%" PRIu64 "]", dk.array_type_array_size(type)); put(p, s); }
     else if (t == T_MAP) { inner = dk.map_type_key_type(type); put(p, "MAP("); put_type(p, inner); dk.destroy_logical_type(&inner); inner = dk.map_type_value_type(type); put(p, ", "); put_type(p, inner); put(p, ")"); }
     else if (t == T_SHAPE) {
         char *crs = dk.crs ? dk.crs(type) : NULL;
