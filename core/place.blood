@@ -1,0 +1,41 @@
+/// Where the app runs, as far as words and keys go. What the system does differently is behind `Shell`.
+namespace snom
+
+pub fn on_mac() -> bool { std.os.macos() }
+
+pub const MACHINE: str = if std.os.macos() { "Mac" } else { "computer" }
+/// Who refuses something, and where passwords are.
+pub const SYSTEM: str = if std.os.macos() { "macOS" } else { "The system" }
+pub const SAFE: str = if std.os.macos() { "Keychain" } else { "keyring" }
+pub const SHOW_FILE: str = if std.os.macos() { "Show in Finder" } else { "Show in folder" }
+
+/// Keys the way this system writes them, in a text that has them the Mac's way.
+pub fn keys_here(text: str) -> str { if on_mac() { text.clone() } else { keys_in_words(text) } }
+
+/// `⇧⌘F` as `Ctrl+Shift+F`.
+pub fn keys_in_words(text: str) -> str {
+    let out = text.clone()
+    for (sign, word) in [("⇧⌘", "Ctrl+Shift+"), ("⌘ ", "Ctrl+"), ("⌘", "Ctrl+"), ("⌃", "Ctrl+"), ("⌥", "Alt+"), ("⇧", "Shift+"), ("↩", "Enter"), ("⌫", "Del"), ("⇥", "Tab")] { if out.contains(sign) { out = out.replace(sign, word) } }
+    out
+}
+
+/// What was meant by keys in a text. Everywhere but on a Mac, Ctrl does the work of ⌘, and arrives as it, while
+/// some keys go with another one than they do there: a word at a time is Ctrl and an arrow.
+pub fn meant(key: ui.KeyIn, m: ui.Mods) -> (ui.KeyIn, ui.Mods) { if on_mac() { (key, m) } else { meant_by_ctrl(key, m) } }
+
+pub fn meant_by_ctrl(key: ui.KeyIn, m: ui.Mods) -> (ui.KeyIn, ui.Mods) {
+    if !m.cmd { return (key, m) }
+    match key {
+        .Left | .Right | .Backspace | .Delete => (key, ui.Mods { cmd: false, opt: true, ..m })
+        .Space | .Tab => (key, ui.Mods { cmd: false, ctrl: true, ..m })
+        .Home => (.Up, m)
+        .End => (.Down, m)
+        _ => (key, m)
+    }
+}
+
+/// Where programs come from here.
+@derive(Copy, Eq, Show)
+pub enum Packs { Brew, Apt, Dnf, Pacman, Zypper, Other }
+
+pub fn Packs.of(n: u64) -> Packs { match n { 1 => .Brew, 2 => .Apt, 3 => .Dnf, 4 => .Pacman, 5 => .Zypper, _ => .Other } }

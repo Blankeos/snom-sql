@@ -227,7 +227,7 @@ priv fn MyDb.whole_password(mut d: MyDb, salt: Vec<u8>) needs { Line } fails { F
     if m.len() < 2 || m[0] != 1 { fail if !m.is_empty() && m[0] == 255 { my_fault(m.view_of()) } else { Fault.odd("no key to seal the password with") } }
     let key = RsaKey.read(std.text.from_utf8_lossy(m.view_of()[1..]))?
     for i in 0..secret.len() { secret[i] = secret[i] ^ salt[i % salt.len()] }
-    let seed = try { std.sys.Random.bytes(20)? } catch { _ => fail Fault.lost("The Mac gave no random numbers") }
+    let seed = try { std.sys.Random.bytes(20)? } catch { _ => fail Fault.lost("The ${MACHINE} gave no random numbers") }
     d.send(key.seal(secret.view_of(), seed.view_of())?.view_of())?
 }
 

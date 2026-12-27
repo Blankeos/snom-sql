@@ -1,0 +1,21 @@
+namespace snom
+
+test "keys in the words of other systems" {
+    assert keys_in_words("⇧⌘F") == "Ctrl+Shift+F"
+    assert keys_in_words("Filter ⌘F") == "Filter Ctrl+F"
+    assert keys_in_words("⌘ click") == "Ctrl+click"
+    assert keys_in_words("⌃⇥") == "Ctrl+Tab"
+    assert keys_in_words("⌘⌫") == "Ctrl+Del"
+    assert keys_in_words("↩ to fix it") == "Enter to fix it"
+    assert keys_in_words("Close") == "Close"
+}
+
+test "Ctrl means a word where the Mac has another key for it" {
+    let ctrl = ui.Mods { cmd: true }
+    assert meant_by_ctrl(.Left, ctrl).1.opt && !meant_by_ctrl(.Left, ctrl).1.cmd
+    assert meant_by_ctrl(.Left, ui.Mods { cmd: true, shift: true }).1.shift
+    assert meant_by_ctrl(.Home, ctrl).0 is .Up
+    assert meant_by_ctrl(.Tab, ctrl).1.ctrl
+    assert meant_by_ctrl(.Char { ch: 107 }, ctrl).1.cmd
+    assert !meant_by_ctrl(.Left, ui.Mods {}).1.opt
+}

@@ -63,6 +63,7 @@ pub fn press(mut v: ui.View<Msg>, l: Look, key: str, label: str, tone: Tone, mov
 
 /// A button with words and, quieter, the keys that do the same.
 pub fn press_key(mut v: ui.View<Msg>, l: Look, key: str, label: str, keys: str, tone: Tone, move msg: Msg) {
+    let keys = keys_here(keys)
     let wide = v.measure_text(label, face(BODY, ui.FACE_MEDIUM)) + v.measure_text(keys, face(SMALL, ui.FACE_MEDIUM)) + 6.0 + S3 * 2.0
     v.stack(key, ui.Box { w: .Fixed { pt: wide.ceil() }, h: .Fixed { pt: CONTROL } }) { mut v =>
         let st = tone_style(l, tone)
@@ -83,7 +84,7 @@ pub fn knob(mut v: ui.View<Msg>, l: Look, key: str, name: str, symbol: str, side
     if on { st.bg = .Some(l.hush) }
     v.stack(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side } }) { mut v =>
         skin(mut v, l, v.scope_id().child("press"), ui.Style { radius: l.r2, bg: st.bg, hover_bg: st.hover_bg, pressed_bg: st.pressed_bg })
-        v.button_box("press", name, .Fill, .Fill, v.style(unworn()), move msg)
+        v.button_box("press", keys_here(name), .Fill, .Fill, v.style(unworn()), move msg)
         v.row("over", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.decorative()
             v.system_symbol("symbol", symbol, side * 0.6, side * 0.45, ui.FACE_MEDIUM, ui.IconTint.Color { color: if on { l.ink } else { l.dim } })
@@ -276,7 +277,7 @@ pub fn menu_item(mut v: ui.View<Msg>, l: Look, ix: u64, name: str, note: str, on
             v.row("note", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 9.0, top: 0.0, right: 9.0, bottom: 1.0 } }) { mut v =>
                 v.decorative()
                 v.spacer("lead", .Fill, .Fill)
-                words(mut v, "text", note, 12.0, ui.FACE_REGULAR, l.faint)
+                words(mut v, "text", keys_here(note), 12.0, ui.FACE_REGULAR, l.faint)
             }
         }
     }

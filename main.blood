@@ -65,6 +65,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
     }
     for c in move lanes { c.release() }
     out.release()
-    if code != 0 { std.sys.Stdio.eprintln("snom-sql: this Mac could not open a window (${code})") }
+    if code != 0 { std.sys.Stdio.eprintln("snom-sql: this ${MACHINE} could not open a window (${code})") }
     code
 }

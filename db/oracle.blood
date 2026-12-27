@@ -733,7 +733,7 @@ priv fn OraDb.login(mut d: OraDb, p: Profile, password: str) needs { Line } fail
     let verifier = d.got.verifier
     if verifier != 0x4815 && verifier != 0xB152 && verifier != 0x1B25 { fail Fault { text: "The server wants a login method this app does not know", hint: "The password was set before Oracle 11g. Setting it again fixes that.", gone: true } }
     let half = d.got.raw("AUTH_SESSKEY")
-    let random = try { std.sys.Random.bytes(half.len() + 16)? } catch { _ => fail Fault.lost("The Mac gave no random numbers") }
+    let random = try { std.sys.Random.bytes(half.len() + 16)? } catch { _ => fail Fault.lost("The ${MACHINE} gave no random numbers") }
     let ours = random.view_of()[16..].to_vec()
     let proof = ora_proof(password, verifier, d.got.raw("AUTH_VFR_DATA"), whole(d.got.word("AUTH_PBKDF2_VGEN_COUNT")) ?? 0, half, ours, d.got.raw("AUTH_PBKDF2_CSK_SALT"), whole(d.got.word("AUTH_PBKDF2_SDER_COUNT")) ?? 0)?
     let salted = random.view_of()[0..16].to_vec()

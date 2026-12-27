@@ -100,7 +100,7 @@ pub fn embed_rows(h: u64, mut got: Outcome) needs { Line } fails { Fault } {
     let known = false
     let stopped = false
     while true {
-        if Embedded.go(h) == 0 { fail Fault.lost("The Mac could not start a thread") }
+        if Embedded.go(h) == 0 { fail Fault.lost("The ${MACHINE} could not start a thread") }
         let s = loop {
             let s = Embedded.wait(h, 40)
             if s != 0 { break s }

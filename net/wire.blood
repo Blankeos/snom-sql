@@ -183,7 +183,7 @@ pub fn Wire.secure(mut w: Wire, how: Secure) needs { Line } fails { Fault } {
 priv fn Wire.secure_blood(mut w: Wire) needs { Line } fails { Fault } {
     let roots = try { tls.TrustStore.system()? } catch { e => fail tls_words(e) }
     let name = try { tls.ServerName.parse(w.host)? } catch { _ => fail Fault.lost("${w.host} is not a name a certificate can have") }
-    let raw = try { std.sys.Random.bytes(32)? } catch { _ => fail Fault.lost("The Mac gave no random numbers") }
+    let raw = try { std.sys.Random.bytes(32)? } catch { _ => fail Fault.lost("The ${MACHINE} gave no random numbers") }
     let seed: [u8; 32] = [0u8; 32]
     for i in 0..32u64 { seed[i] = raw[i] }
     let link = std.mem.replace(mut w.link, .Shut)
@@ -237,7 +237,7 @@ priv fn Wire.shake_mac(mut w: Wire, how: u64) needs { Line } fails { Fault } {
         .Plain(fd) => MacTls.open(fd.borrow().raw_fd(), w.host, how)
         _ => 0
     }
-    if handle == 0 { fail Fault.lost("The Mac could not start TLS") }
+    if handle == 0 { fail Fault.lost("The ${MACHINE} could not start TLS") }
     let link = std.mem.replace(mut w.link, .Shut)
     match move link {
         .Plain(fd) => w.hold(.Mac { fd, handle })
