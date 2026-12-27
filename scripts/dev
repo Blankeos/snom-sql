@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build build/dev quickly, printing only what went wrong.
 cd "$(dirname "$0")/.."
-PATH="$HOME/.blood/toolchains/v0.0.23:$PATH"
+PATH="$HOME/.blood/toolchains/v0.0.25:$PATH"
 mkdir -p build
 if ! out=$(blood build ${1:---dev} -o build/${2:-dev} 2>&1); then echo "$out" | grep -E "rejected|unsupported|error" | cut -c1-420 | head -30; exit 1; fi

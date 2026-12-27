@@ -19,7 +19,7 @@ A small, quick database app for the Mac. One window for 23 databases, usable wit
 
 ## Run it
 
-Needs macOS 15 and Blood 0.0.23.
+Needs macOS 15 and Blood 0.0.25.
 
 ```sh
 just build && build/snom-sql   # or: blood run

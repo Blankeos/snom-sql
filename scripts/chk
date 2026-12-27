@@ -1,6 +1,6 @@
 #!/bin/sh
 # Check and test, with only the lines that matter.
 cd "$(dirname "$0")/.."
-PATH="$HOME/.blood/toolchains/v0.0.23:$PATH"
+PATH="$HOME/.blood/toolchains/v0.0.25:$PATH"
 if ! out=$(blood check 2>&1); then echo "$out" | grep -E "rejected|unsupported|error" | cut -c1-420 | head -${1:-30}; exit 1; fi
 blood test 2>&1 | grep -vE "unprepared|^refused|^ " | tail -25 | cut -c1-600
