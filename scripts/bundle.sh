@@ -8,6 +8,7 @@ version=$(scripts/version.sh)
 app=dist/snom-sql.app
 work=$(mktemp -d); trap 'rm -r "$work"' EXIT
 mkdir -p build
+blood pkg fetch >/dev/null
 blood build --release -o build/snom-sql >"$work/log" 2>&1 || { grep -E "rejected|unsupported|error" "$work/log" | head -20; exit 1; }
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$work/icon.iconset"
 for s in 16 32 128 256 512; do
