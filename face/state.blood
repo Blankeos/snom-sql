@@ -22,10 +22,14 @@ pub struct Grid {
     keys: str = ""
     w: f32 = 600.0
     h: f32 = 400.0
+    /// How wide the numbers of the rows are, and one letter of a cell.
+    gut: f32 = GUTTER
+    letter: f32 = 7.8
 }
 
 pub const ROW: f32 = 28.0
 pub const HEAD: f32 = 32.0
+/// The least the numbers of the rows take.
 pub const GUTTER: f32 = 50.0
 
 // ---- Tabs

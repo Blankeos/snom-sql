@@ -52,12 +52,15 @@ pub fn Tab.measure(mut t: Tab, letter: f32) {
     for c in 0..n {
         let most: u64 = 0
         let shapes = t.results[t.at].rows.map_at(c)
-        for r in 0..std.num.min<u64>(t.results[t.at].rows.count(), 60) { if shapes is .Some(k) { most = std.num.max<u64>(most, t.results[t.at].rows.maps[k].says_of(r).len() + 3); continue }; most = std.num.max<u64>(most, t.results[t.at].rows.bytes(r, c).len) }
+        // The last rows say as much as the first: numbers often grow.
+        let all = t.results[t.at].rows.count()
+        for k in 0..std.num.min<u64>(all, 120) { let r = if k < 60 { k } else { all - 1 - (k - 60) }; if shapes is .Some(k) { most = std.num.max<u64>(most, t.results[t.at].rows.maps[k].says_of(r).len() + 3); continue }; most = std.num.max<u64>(most, t.results[t.at].rows.bytes(r, c).len) }
         // The head has the name, then its type in smaller letters.
         let head = t.results[t.at].rows.cols[c].name.len().to_f32() * 7.6 + std.num.min<u64>(short_type(t.results[t.at].rows.cols[c].type_name).len(), 13).to_f32() * 7.2 + 44.0
         out.push(std.num.clamp<f32>(std.num.max<f32>(most.to_f32() * letter + 20.0, head), 64.0, 320.0))
     }
     t.grid.widths = out
+    t.grid.letter = letter
 }
 
 pub fn Grid.wide(g: Grid) -> f64 { let x: f64 = 0.0; for w in g.widths { x += w.to_f64() }; x }
@@ -72,8 +75,9 @@ pub fn Grid.col_at(g: Grid, x: f64) -> u64 {
 }
 
 pub fn Grid.limit(mut g: Grid, rows: u64) {
+    g.gut = std.num.max<f32>(GUTTER, "${rows}".len().to_f32() * g.letter * 0.93 + 19.0)
     let tall = rows.to_f64() * ROW.to_f64() + 14.0
-    g.x = std.num.clamp<f64>(g.x, 0.0, std.num.max<f64>(g.wide() + 40.0 - (g.w - GUTTER).to_f64(), 0.0))
+    g.x = std.num.clamp<f64>(g.x, 0.0, std.num.max<f64>(g.wide() + 40.0 - (g.w - g.gut).to_f64(), 0.0))
     g.y = std.num.clamp<f64>(g.y, 0.0, std.num.max<f64>(tall - (g.h - HEAD).to_f64(), 0.0))
 }
 
@@ -85,7 +89,7 @@ pub fn Grid.reveal(mut g: Grid, rows: u64) {
     if g.col < g.widths.len() {
         let a = g.left_of(g.col)
         let w = g.widths[g.col].to_f64()
-        let wide = (g.w - GUTTER).to_f64()
+        let wide = (g.w - g.gut).to_f64()
         if a < g.x { g.x = a } else if a + w > g.x + wide - 8.0 { g.x = std.num.min<f64>(a, a + w + 8.0 - wide) }
     }
     g.limit(rows)
@@ -131,7 +135,7 @@ pub enum Wish { None, Write { text: str, fresh: bool }, Sort { col: u64, more: b
 /// Takes one event. Coordinates are from the grid's own top left corner.
 pub fn Tab.grid_event(mut t: Tab, e: ui.InputEvent, vim: bool) -> Wish {
     let rows = t.count()
-    let x = (e.x - GUTTER).to_f64() + t.grid.x
+    let x = (e.x - t.grid.gut).to_f64() + t.grid.x
     let row = std.num.max<f64>((e.y - HEAD).to_f64() + t.grid.y, 0.0) / ROW.to_f64()
     match e.kind {
         .Wheel { dx, dy, .. } => {
@@ -145,7 +149,7 @@ pub fn Tab.grid_event(mut t: Tab, e: ui.InputEvent, vim: bool) -> Wish {
             let tall = rows.to_f64() * ROW.to_f64() + 14.0
             let room = (t.grid.h - HEAD).to_f64()
             if e.x > t.grid.w - 12.0 && e.y > HEAD && tall > room { t.grid.hold = .BarY { from: e.y, was: t.grid.y }; return .None }
-            if e.y > t.grid.h - 12.0 && t.grid.wide() > (t.grid.w - GUTTER).to_f64() { t.grid.hold = .BarX { from: e.x, was: t.grid.x }; return .None }
+            if e.y > t.grid.h - 12.0 && t.grid.wide() > (t.grid.w - t.grid.gut).to_f64() { t.grid.hold = .BarX { from: e.x, was: t.grid.x }; return .None }
             if e.y < HEAD {
                 let edge: f64 = 0.0
                 for i in 0..t.grid.widths.len() {
@@ -156,12 +160,12 @@ pub fn Tab.grid_event(mut t: Tab, e: ui.InputEvent, vim: bool) -> Wish {
                         return .None
                     }
                 }
-                if e.x > GUTTER && x < t.grid.wide() { return .Sort { col: t.grid.col_at(x), more: e.mods.shift } }
+                if e.x > t.grid.gut && x < t.grid.wide() { return .Sort { col: t.grid.col_at(x), more: e.mods.shift } }
                 return .None
             }
             if rows == 0 || row.to_u64() >= rows { return .None }
             let r = row.to_i64()
-            if e.x < GUTTER {
+            if e.x < t.grid.gut {
                 t.grid.go(r, 0, e.mods.shift, rows)
                 t.grid.to_col = t.grid.widths.len() - 1
                 if !e.mods.shift { t.grid.to_row = t.grid.row }
@@ -198,7 +202,7 @@ pub fn Tab.grid_event(mut t: Tab, e: ui.InputEvent, vim: bool) -> Wish {
                 return t.near_end()
             }
             .BarX { from, was } => {
-                let room = (t.grid.w - GUTTER).to_f64()
+                let room = (t.grid.w - t.grid.gut).to_f64()
                 let wide = t.grid.wide() + 40.0
                 t.grid.x = was + (e.x - from).to_f64() * (wide - room) / std.num.max<f64>(room - bar_len(room, wide), 1.0)
                 t.grid.limit(rows)
@@ -333,7 +337,7 @@ pub fn draw_grid(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, h: f32) {
     let dx = (g.x - g.left_of(c0)).to_f32()
     let c1 = c0
     let run: f32 = -dx
-    while c1 < g.widths.len() && run < w - GUTTER { run += g.widths[c1]; c1 += 1 }
+    while c1 < g.widths.len() && run < w - g.gut { run += g.widths[c1]; c1 += 1 }
     let across = run + dx
     let body_h = h - HEAD
     let lines = ((body_h + dy) / ROW).ceil().to_u64()
@@ -351,7 +355,7 @@ pub fn draw_grid(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, h: f32) {
     let gut = v.style(ui.Style { font: ui.Font.aligned(size - 1.5, ui.FACE_MONO, .Right), color: .Some(l.faint), bg: .Some(l.card), pad: ui.Insets.xy(9.0, pad + 1.0), skip_text_measure: true })
     let gut_on = v.style(ui.Style { font: ui.Font.aligned(size - 1.5, ui.FACE_MONO, .Right), color: .Some(l.ink), bg: .Some(l.card), pad: ui.Insets.xy(9.0, pad + 1.0), skip_text_measure: true })
     v.stack("grid", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(ui.Style { clip_children: true, bg: .Some(l.card) }) }) { mut v =>
-        v.col("under", ui.Box { h: .Fill, pad: ui.Insets { left: GUTTER, top: HEAD, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.col("under", ui.Box { h: .Fill, pad: ui.Insets { left: g.gut, top: HEAD, right: 0.0, bottom: 0.0 } }) { mut v =>
             v.stack("window", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
                 v.row("shift-y", ui.Box { h: .Fixed { pt: tall - dy }, w: .Fixed { pt: across }, align: .End }) { mut v =>
                     v.col("shift-x", ui.Box { h: .Fixed { pt: tall }, w: .Fixed { pt: across - dx }, align: .End }) { mut v =>
@@ -405,11 +409,11 @@ pub fn draw_grid(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, h: f32) {
             }
         }
         // Row numbers
-        v.col("gutter", ui.Box { w: .Fixed { pt: GUTTER }, h: .Fill, pad: ui.Insets { left: 0.0, top: HEAD, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.col("gutter", ui.Box { w: .Fixed { pt: g.gut }, h: .Fill, pad: ui.Insets { left: 0.0, top: HEAD, right: 0.0, bottom: 0.0 } }) { mut v =>
             v.stack("window", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
                 v.row("shift", ui.Box { h: .Fixed { pt: tall - dy }, w: .Fill, align: .End }) { mut v =>
                     v.col("numbers", ui.Box { h: .Fixed { pt: tall } }) { mut v =>
-                        for r in r0..r1 { item_box(mut v, r % turn, "${r + 1}", GUTTER, ROW, if r >= sa && r <= sb { gut_on } else { gut }) }
+                        for r in r0..r1 { item_box(mut v, r % turn, "${r + 1}", g.gut, ROW, if r >= sa && r <= sb { gut_on } else { gut }) }
                     }
                 }
             }
@@ -467,7 +471,7 @@ pub fn swatch_dot(mut v: ui.View<Msg>, l: Look, s: (u32, f32), side: f32) {
 priv fn grid_head(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, c0: u64, c1: u64, ring: u64, dx: f32, across: f32) {
     let l: view Look = a.look
     v.row("head", ui.Box { h: .Fixed { pt: HEAD }, w: .Fixed { pt: w }, style: v.style(ui.Style { bg: .Some(l.card) }) }) { mut v =>
-        v.spacer("corner", .Fixed { pt: GUTTER }, .Fill)
+        v.spacer("corner", .Fixed { pt: t.grid.gut }, .Fill)
         v.stack("window", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
             v.col("shift", ui.Box { h: .Fill, w: .Fixed { pt: across - dx }, align: .End }) { mut v =>
                 v.row("names", ui.Box { h: .Fill, w: .Fixed { pt: across } }) { mut v =>
@@ -517,11 +521,11 @@ priv fn grid_bars(mut v: ui.View<Msg>, l: Look, g: Grid, rows: u64, w: f32, h: f
         v.col("bar-y", ui.Box { h: .Fill, pad: ui.Insets { left: w - 9.0, top: HEAD + at.to_f32() + 2.0, right: 0.0, bottom: 0.0 } }) { mut v => v.decorative(); v.rect("thumb", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: len.to_f32() - 4.0 }, style: st }) }
     }
     let wide = g.wide() + 40.0
-    let across = (w - GUTTER).to_f64()
+    let across = (w - g.gut).to_f64()
     if wide > across + 40.0 {
         let len = bar_len(across, wide)
         let at = (across - len) * g.x / (wide - across)
-        v.col("bar-x", ui.Box { h: .Fill, pad: ui.Insets { left: GUTTER + at.to_f32() + 2.0, top: h - 9.0, right: 0.0, bottom: 0.0 } }) { mut v => v.decorative(); v.rect("thumb", ui.Box { w: .Fixed { pt: len.to_f32() - 4.0 }, h: .Fixed { pt: 6.0 }, style: st }) }
+        v.col("bar-x", ui.Box { h: .Fill, pad: ui.Insets { left: g.gut + at.to_f32() + 2.0, top: h - 9.0, right: 0.0, bottom: 0.0 } }) { mut v => v.decorative(); v.rect("thumb", ui.Box { w: .Fixed { pt: len.to_f32() - 4.0 }, h: .Fixed { pt: 6.0 }, style: st }) }
     }
 }
 
