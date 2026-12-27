@@ -1,0 +1,19 @@
+namespace snom
+
+test "versions compare as numbers, not as text" {
+    assert is_newer("0.10.0", "0.9.0")
+    assert is_newer("0.2.0", "0.1.9")
+    assert is_newer("1.0.0", "0.99.99")
+    assert is_newer("0.2.10", "0.2.9")
+    assert !is_newer("0.2.0", "0.2.0")
+    assert !is_newer("0.1.9", "0.2.0")
+}
+
+test "what is no version is never newer" {
+    for x in ["", "v", "1", "1.2", "1.2.3.4", "1.2.x", "1..2", "-1.2.3", "1.2.3-beta", " 1.2.3", "9999999.0.0", "99999999999999999999.0.0"] { assert !is_newer(x, "0.1.0") }
+}
+
+test "the version is read from this app's own address only" {
+    assert version_at("https://github.com/Blankeos/snom-sql/releases/tag/v0.2.0") == .Some("0.2.0")
+    for x in ["", "/Blankeos/snom-sql/releases/tag/v0.2.0", "https://github.com/Blankeos/snom-sql/releases", "https://github.com/someone/snom-sql/releases/tag/v9.0.0", "https://example.com/?https://github.com/Blankeos/snom-sql/releases/tag/v9.0.0", "https://github.com/Blankeos/snom-sql/releases/tag/v9.0.0?x=1", "https://github.com/Blankeos/snom-sql/releases/tag/v9.0.0/../../x"] { assert version_at(x) is .None }
+}
