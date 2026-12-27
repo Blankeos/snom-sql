@@ -111,7 +111,13 @@ pub fn Tab.taken(t: Tab) -> Rows {
     if t.count() == 0 { return Rows {} }
     for i in c..d + 1 { cols.push(t.results[t.at].rows.cols[i].clone()) }
     let r = Rows.new(move cols)
-    for y in a..b + 1 { for x in c..d + 1 { let (k, text, _) = t.cell(y, x); if k == NULL { r.put_null() } else { r.put_str(k, text) } } }
+    let from: view Rows = t.results[t.at].rows
+    let whole = from.count()
+    let drafts = t.kind is .Table && !t.draft.is_empty()
+    for y in a..b + 1 {
+        if !drafts && y < whole { for x in c..d + 1 { r.put(from.kind(y, x), from.bytes(y, x)) }; continue }
+        for x in c..d + 1 { let (k, text, _) = t.cell(y, x); if k == NULL { r.put_null() } else { r.put_str(k, text) } }
+    }
     r
 }
 

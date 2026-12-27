@@ -27,6 +27,14 @@ test "SQL inserts quote names and values" {
     assert whole_file(.Sql, .MySql) == "INSERT INTO t (`a`, `b\"`) VALUES\n  (1, 'x, \"y\"\nz'),\n  ('NaN', NULL);\n"
 }
 
+test "tabs, other alphabets and broken bytes in TSV" {
+    let r = Rows.new([Column { name: "a" }, Column { name: "b" }, Column { name: "c" }])
+    let broken: Vec<u8> = [65u8, 255u8]
+    r.put_str(TEXT, "日本語 🎉"); r.put_str(TEXT, "one\ttwo"); r.put(TEXT, broken.view_of())
+    let body = file_rows(.Tsv, r, 0, 1, true, .Postgres, "t")
+    assert std.text.from_utf8_lossy(body.view_of()) == "日本語 🎉\t\"one\ttwo\"\tA\u{fffd}\n"
+}
+
 test "semicolons, a byte order mark and Windows lines" {
     let r = read_csv("\u{feff}a;b\r\n1;\"\"\r\n;2\r\n")
     assert r.count() == 2 && r.cols[0].name == "a" && !r.is_null(0, 1) && r.is_null(1, 0) && r.cell(1, 1) == "2"

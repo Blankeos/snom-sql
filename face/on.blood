@@ -443,10 +443,13 @@ pub fn App.copy_cells(mut a: App, f: Option<Format>) {
     let rows = t.taken()
     let table = if t.kind is .Table { t.thing.name.clone() } else { "rows" }
     if form is .GeoJson && not_geojson(rows, a.engine()) is .Some(bad) { a.tell("${bad.text}. ${bad.hint}", true); return }
-    let all = file_head(form, rows)
-    if f is .None { all = std.bytes.Bytes.new() }
-    all.push_bytes(file_rows(form, rows, 0, rows.count(), true, a.engine(), table).view_of())
-    all.push_str(file_tail(form))
+    let body = file_rows(form, rows, 0, rows.count(), true, a.engine(), table)
+    let all = if f is .None { move body } else {
+        let x = file_head(form, rows)
+        x.push_bytes(body.view_of())
+        x.push_str(file_tail(form))
+        x
+    }
     a.need(.Copy { text: std.text.from_utf8_lossy(all.view_of()) })
     a.tell("${grouped(rows.count())} ${if rows.count() == 1 { "row" } else { "rows" }} copied", false)
 }
