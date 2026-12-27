@@ -152,7 +152,7 @@ pub fn plain_text_kind(e: Engine) -> Kind {
 
 /// A name for the file of a backup: the database and the day.
 pub fn backup_name(p: Profile, k: Kind, today: u64) -> str {
-    let base = if p.engine.traits().file { stem_of(p.path) } else if p.database.len() > 0 { p.database.clone() } else { p.label() }
+    let base = if p.engine.traits().file { stem_of(p.path) } else if p.engine is .Redis { "${p.label()} ${if p.database.len() > 0 { p.database.clone() } else { "0" }}" } else if p.database.len() > 0 { p.database.clone() } else { p.label() }
     if cut_last(base, "/") is .Some((_, own)) { base = own }
     let out = std.bytes.Bytes.new()
     for i in 0..base.len() { let c = base.byte(i); out.push_byte(if c < 32 || c == '/' || c == ':' || c == '\\' { '-' } else { c }) }
