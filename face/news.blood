@@ -153,11 +153,9 @@ priv fn App.hear_page(mut a: App, at: u64, to: Ticket, ask: Ask, move got: Outco
     a.sessions[at].tabs[i].fault = .None
     if ask.offset > 0 {
         a.sessions[at].tabs[i].adding = false
-        let had = a.sessions[at].tabs[i].results[0].rows.count()
         // Rows not saved yet sit below the last loaded one, so nothing of the draft moves.
+        // This takes over whether there is still more.
         a.sessions[at].tabs[i].results[0].rows.append(got.rows)
-        a.sessions[at].tabs[i].results[0].rows.more = got.rows.more
-        let _ = had
         return
     }
     let k = shape_key(shape.thing)

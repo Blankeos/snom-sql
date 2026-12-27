@@ -128,7 +128,7 @@ priv fn unpack(b: [u8], mut rows: Rows) {
         let n = b[i + 1].to_u64() | (b[i + 2].to_u64() << 8) | (b[i + 3].to_u64() << 16) | (b[i + 4].to_u64() << 24)
         i += 5
         if kind == NULL { rows.put_null() } else if kind == BYTES { rows.put_bytes(b[i..i + n]) } else {
-            let own = rows.cols[rows.kinds.len() % rows.cols.len()].kind
+            let own = rows.cols[rows.cells() % rows.cols.len()].kind
             rows.put(if kind == TEXT && own != NUMBER && own != BYTES { own } else { kind }, b[i..i + n])
         }
         i += n

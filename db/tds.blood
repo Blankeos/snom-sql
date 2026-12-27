@@ -547,9 +547,7 @@ pub fn tds_put(c: TdsCol, b: [u8], mut rows: Rows) fails { Fault } {
         0x24 => rows.put_str(TEXT, guid_text(b))
         0xA5 | 0xAD | 0x22 | 0xF0 => rows.put_bytes(b)
         0xE7 | 0xEF | 0x63 | 0xF1 => {
-            push_utf16(mut rows.text, b)
-            rows.ends.push(rows.text.len())
-            rows.kinds.push(TEXT)
+            rows.put_with(TEXT) { mut out => push_utf16(mut out, b) }
         }
         _ => rows.put_str(TEXT, from_code_page(b, c.page))
     }
