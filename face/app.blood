@@ -220,6 +220,8 @@ pub fn App.stop_tab(mut a: App, i: u64) {
     let s = a.sessions[a.here].lanes
     let lane = if a.sessions[a.here].tabs[i].kind is .Query && a.sessions[a.here].second { s + 1 } else { s }
     a.need(.Stop { lane })
+    // An export is always on the first lane, whatever is in view.
+    if a.sessions[a.here].exporting && lane != s { a.need(.Stop { lane: s }) }
 }
 
 /// Opens a table, or goes to it when it is open already.

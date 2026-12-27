@@ -89,6 +89,7 @@ pub fn App.hear_note(mut a: App, move n: Note) {
             a.reload_tab(at, i)
         }
         .Failed { to, what, fault } => {
+            if what == "export" { a.sessions[at].exporting = false }
             if to is .Some(t) {
                 if t.tab == 0 { a.tell(fault.text, true); return }
                 let .Some(i) = a.tab_of(at, t) else { return }
@@ -102,9 +103,10 @@ pub fn App.hear_note(mut a: App, move n: Note) {
             } else if fault.text != "Stopped" {
                 a.tell(match what { "list" => "The tables could not be listed. ${fault.text}", "import" => "Nothing was imported. ${fault.text}", "export" => "Not exported. ${fault.text}", _ => fault.text.clone() }, true)
                 if what == "list" { a.sessions[at].listed = true }
-            }
+            } else if what == "export" { a.tell("Export stopped. No file was made.", false) }
         }
         .Told { text, path } => {
+            a.sessions[at].exporting = false
             a.tell(text, false)
             a.toast_path = path.clone()
             if path.len() > 0 { a.toast_until = a.now + 8_000_000_000 }
