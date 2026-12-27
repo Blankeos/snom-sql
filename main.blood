@@ -24,6 +24,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
     if first == "--probe" && args.len() >= 2 { return provide { Plain } { probe(args[1]) } }
     if first == "--query" && args.len() >= 3 { return provide { Plain } { query(args[1], args[2], 100) } }
     if first == "--look" && args.len() >= 2 { return provide { Plain } { look(args[1], if args.len() > 2 { args[2] } else { "" }) } }
+    if first == "--diagram" && args.len() >= 3 { return provide { Plain } { diagram_once(args[1], args[2], if args.len() > 3 { args[3] } else { "" }) } }
     // Asks an agent (a command) or an API (an address, with its key in SNOM_ASK_KEY) without a window.
     if first == "--ask" && args.len() >= 3 { return provide { Plain, Agent } { ask_once(args[1], args[2], if args.len() > 3 { args[3] } else { "" }) } }
     // Backs up a whole database to a file, or restores one, without a window.

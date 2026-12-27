@@ -1,0 +1,36 @@
+/// Draws the diagram of a database without a window: `--diagram URL FILE [SCHEMA]`. The end of the file's name says
+/// what it will be: `.svg`, `.png`, or `.mmd` and `.md` for Mermaid.
+namespace snom
+
+priv fn since(from: u64) -> str needs { std.sys.Clock } {
+    let us = (std.sys.Clock.now() - from) / 1000
+    "${us / 1000}.${us % 1000 / 100} ms"
+}
+
+priv fn tell(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") ?? () }
+
+pub fn diagram_once(url: str, file: str, schema: str) -> u8 needs { Line, Stop, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let .Some(p) = read_url(url) else { std.sys.Stdio.eprintln("That is not a URL this app knows"); return 1 }
+    if !p.profile.engine.has_bonds() { std.sys.Stdio.eprintln(p.profile.engine.no_bonds()); return 1 }
+    let shapes = try {
+        let d = Db.open(p.profile, p.password)?
+        errdefer d.close()
+        let from = std.sys.Clock.now()
+        let things = d.things()?
+        let all = d.plan(things)?
+        tell("${all.len()} tables read in ${since(from)}")
+        d.close()
+        all
+    } catch { f => { std.sys.Stdio.eprintln("${f.text}\n${f.hint}"); return 1 } }
+    let from = std.sys.Clock.now()
+    let g = graph_of(shapes, if schema.len() > 0 { .Some(schema.clone()) } else { .None }, Set.new())
+    let read = since(from)
+    from = std.sys.Clock.now()
+    let plan = arrange(g)
+    let placed = since(from)
+    from = std.sys.Clock.now()
+    let r = lay_out(mut g, plan)
+    tell("${g.cards.len()} cards and ${g.ties.len()} links: sorted out in $read, placed in $placed, linked in ${since(from)}")
+    let text = if file.ends_with(".svg") { g.svg(r, Inks {}) } else { g.mermaid() }
+    try { std.sys.write_text(whole_path(file), text)?; 0 } catch { _ => { std.sys.Stdio.eprintln("Could not write $file"); 1 } }
+}
