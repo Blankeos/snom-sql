@@ -1,0 +1,113 @@
+/// Remembers how a diagram was laid out, so that it opens as it was left even when tables came or went since.
+///
+/// Everything is kept by the names of the tables, since their places in a list change with every new one.
+namespace snom
+
+@derive(Eq, Show, std.Json)
+pub struct ShelfNote { cols: Vec<Vec<str>> = [], starts: Vec<u64> = [], loose: u64 = 0 }
+
+/// Where somebody dragged a card.
+@derive(Eq, Show, std.Json)
+pub struct SpotNote { table: str, x: f64, y: f64 }
+
+@derive(Eq, Show, std.Json)
+pub struct BoardNote {
+    conn: u64
+    /// The database, and the schema when it shows only one.
+    base: str = ""
+    schema: Option<str> = .None
+    shelves: Vec<ShelfNote> = []
+    moved: Vec<SpotNote> = []
+    /// The tables whose cards are unfolded.
+    open: Vec<str> = []
+}
+
+/// The arrangement, and what was dragged and unfolded, in names.
+pub fn note_board(conn: u64, base: str, schema: Option<str>, g: Graph, plan: Plan) -> BoardNote {
+    let out = BoardNote { conn, base: base.clone(), schema: schema.clone() }
+    for s in plan.shelves {
+        let one = ShelfNote { starts: s.starts.clone(), loose: s.loose }
+        for c in s.cols { let names: Vec<str> = []; for i in c { names.push(g.cards[i].key.clone()) }; one.cols.push(names) }
+        out.shelves.push(one)
+    }
+    for c in g.cards {
+        if c.moved { out.moved.push(SpotNote { table: c.key.clone(), x: c.x, y: c.y }) }
+        if c.open { out.open.push(c.key.clone()) }
+    }
+    out
+}
+
+/// The arrangement as it was, with the tables that are gone taken out and the new ones put next to what they are linked
+/// to. `.None` when so little of it is left that starting over is better.
+pub fn plan_again(note: BoardNote, mut g: Graph) -> Option<Plan> {
+    let at: Map<str, u64> = Map.new()
+    for i in 0..g.cards.len() { let _ = at.insert(g.cards[i].key.clone(), i) }
+    let there: Vec<bool> = Vec.filled(g.cards.len(), false)
+    let known: u64 = 0
+    let p = Plan {}
+    for s in note.shelves {
+        let one = Shelf {}
+        for c in 0..s.cols.len() {
+            let col: Vec<u64> = []
+            for name in s.cols[c] { if at.get_cloned(name) is .Some(i) { if !there[i] { there[i] = true; known += 1; col.push(i) } } }
+            if s.starts.contains(c) && !one.starts.contains(one.cols.len()) { one.starts.push(one.cols.len()) }
+            if c < s.loose { one.loose = one.cols.len() + (if col.is_empty() { 0 } else { 1 }) }
+            // An empty column would only be a gap.
+            if !col.is_empty() { one.cols.push(col) }
+        }
+        one.starts.retain { k => k < one.cols.len() }
+        if !one.cols.is_empty() { p.shelves.push(one) }
+    }
+    if known * 2 < g.cards.len() || known == 0 { return .None }
+    // What is new goes below the first table it is linked to, and may bring others along.
+    let more = true
+    while more {
+        more = false
+        for t in g.ties {
+            if there[t.from] == there[t.to] { continue }
+            let (new, old) = if there[t.from] { (t.to, t.from) } else { (t.from, t.to) }
+            p.put_below(old, new)
+            there[new] = true
+            more = true
+        }
+    }
+    for i in 0..g.cards.len() { if !there[i] { p.put_loose(i) } }
+    for m in note.moved { if at.get_cloned(m.table) is .Some(i) { if m.x.is_finite() && m.y.is_finite() { g.cards[i].moved = true; g.cards[i].x = m.x; g.cards[i].y = m.y } } }
+    .Some(p)
+}
+
+priv fn Plan.put_below(mut p: Plan, old: u64, new: u64) {
+    for s in 0..p.shelves.len() { for c in 0..p.shelves[s].cols.len() { for k in 0..p.shelves[s].cols[c].len() {
+        if p.shelves[s].cols[c][k] != old { continue }
+        let col: Vec<u64> = p.shelves[s].cols[c].view_of()[0..k + 1].to_vec()
+        col.push(new)
+        for i in p.shelves[s].cols[c].view_of()[k + 1..p.shelves[s].cols[c].len()] { col.push(i) }
+        p.shelves[s].cols[c] = col
+        // A column with links in it is no longer one of the tables without.
+        if c >= p.shelves[s].loose { p.shelves[s].loose = c + 1 }
+        return
+    } } }
+}
+
+/// Under the shortest of the columns for tables without links, or in one of its own.
+priv fn Plan.put_loose(mut p: Plan, i: u64) {
+    let best: Option<(u64, u64)> = .None
+    for s in 0..p.shelves.len() { for c in p.shelves[s].loose..p.shelves[s].cols.len() {
+        if best is .Some(b) { if p.shelves[b.0].cols[b.1].len() <= p.shelves[s].cols[c].len() { continue } }
+        best = .Some((s, c))
+    } }
+    if best is .Some(b) { p.shelves[b.0].cols[b.1].push(i); return }
+    if p.shelves.is_empty() { p.shelves.push(Shelf {}) }
+    p.shelves[0].cols.push([i])
+}
+
+/// Cards that were dragged stay clear of the others, which may have grown since.
+pub fn Graph.part(mut g: Graph) -> bool {
+    let any = false
+    for i in 0..g.cards.len() {
+        if !g.cards[i].moved { continue }
+        let (x, y) = free_place(g, i)
+        if x != g.cards[i].x || y != g.cards[i].y { g.cards[i].x = x; g.cards[i].y = y; any = true }
+    }
+    any
+}

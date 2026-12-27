@@ -37,7 +37,11 @@ pub struct Kept { id: u64, name: str, sql: str, conn: u64 = 0 }
 
 /// A tab as it was when the connection was last used.
 @derive(Eq, Show, std.Json)
-pub struct TabNote { sql: str = "", title: str = "", table: Option<Thing> = .None, kept: u64 = 0 }
+pub struct TabNote { sql: str = "", title: str = "", table: Option<Thing> = .None, kept: u64 = 0, board: Option<BoardOf> = .None }
+
+/// What a diagram is of: one schema, or everything.
+@derive(Eq, Show, std.Json)
+pub struct BoardOf { schema: Option<str> = .None }
 
 @derive(Eq, Show, std.Json)
 pub struct Desk { conn: u64, tabs: Vec<TabNote>, at: u64 = 0 }
@@ -49,6 +53,8 @@ pub struct Store {
     kept: Vec<Kept> = []
     past: Vec<Past> = []
     desks: Vec<Desk> = []
+    /// How the diagrams were left.
+    boards: Vec<BoardNote> = []
     /// Marks of the backups made here, so that others can be told apart.
     made: Vec<str> = []
 }
@@ -75,6 +81,8 @@ pub fn Store.open(folder: str) -> Store needs { std.sys.Fs } {
     s.kept = try { std.json.decode(text)? } catch { std.json.Bad { .. } => { put_aside(folder, "queries.json", text); [] } }
     text = read_file(folder, "tabs.json")
     s.desks = try { std.json.decode(text)? } catch { std.json.Bad { .. } => [] }
+    text = read_file(folder, "diagrams.json")
+    s.boards = try { std.json.decode(text)? } catch { std.json.Bad { .. } => [] }
     text = read_file(folder, "backups.json")
     s.made = try { std.json.decode(text)? } catch { std.json.Bad { .. } => [] }
     for line in read_file(folder, "history.jsonl").split("\n") {
@@ -94,11 +102,21 @@ pub fn Store.save_settings(s: Store) needs { std.sys.Fs } { write_file(s.folder,
 pub fn Store.save_profiles(s: Store) needs { std.sys.Fs } { write_file(s.folder, "connections.json", std.json.encode(s.profiles)) }
 pub fn Store.save_kept(s: Store) needs { std.sys.Fs } { write_file(s.folder, "queries.json", std.json.encode(s.kept)) }
 pub fn Store.save_desks(s: Store) needs { std.sys.Fs } { write_file(s.folder, "tabs.json", std.json.encode(s.desks)) }
+pub fn Store.save_boards(s: Store) needs { std.sys.Fs } { write_file(s.folder, "diagrams.json", std.json.encode(s.boards)) }
 pub fn Store.save_made(s: Store) needs { std.sys.Fs } { write_file(s.folder, "backups.json", std.json.encode(s.made)) }
 pub fn Store.save_past(s: Store) needs { std.sys.Fs } {
     let out: Vec<str> = []
     for p in s.past { out.push(std.json.encode(p)) }
     write_file(s.folder, "history.jsonl", std.text.join(out, "\n"))
+}
+
+/// Remembers how a diagram was left, the latest last, and forgets the oldest when there are too many.
+pub fn Store.keep_board(mut s: Store, move n: BoardNote) -> bool {
+    if (s.boards.any { b => b == n }) { return false }
+    s.boards.retain { b => !(b.conn == n.conn && b.base == n.base && b.schema == n.schema) }
+    if s.boards.len() >= 60 { s.boards = s.boards.view_of()[s.boards.len() - 59..].to_vec() }
+    s.boards.push(n)
+    true
 }
 
 /// Remembers a backup that was made here.

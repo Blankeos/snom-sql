@@ -71,8 +71,9 @@ pub fn lay_out(mut g: Graph, plan: Plan) -> Routes {
     let ch = Channels { gutter: gutters, gap: gaps, aisle: next, count: next + plan.shelves.len() + 1 }
     let kept: Vec<(f64, f64)> = []
     for c in g.cards { kept.push((c.x, c.y)) }
-    // As wide as the widest in the column, so that every column has straight sides.
-    for s in plan.shelves { for c in s.cols { let w: f64 = 0.0; for i in c { if !g.cards[i].moved { w = w.max(g.cards[i].w) } }; for i in c { if !g.cards[i].moved { g.cards[i].w = w } } } }
+    // As wide as the widest in the column, so that every column has straight sides. A card that was dragged away still
+    // counts, or the others would move over as soon as it left.
+    for s in plan.shelves { for c in s.cols { let w: f64 = 0.0; for i in c { w = w.max(g.cards[i].w) }; for i in c { if !g.cards[i].moved { g.cards[i].w = w } } } }
     let m = Measures.of(plan)
     m.across(plan, g, ch, [])
     m.down(plan, g, ch, [])
