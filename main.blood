@@ -40,6 +40,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
         match args[i] {
             "--home" => if more { start.home = args[i + 1].clone(); i += 1 }
             "--watch" => if more { start.watch = args[i + 1].clone(); i += 1 }
+            "--newer" => if more { start.newer = args[i + 1].clone(); i += 1 }
+            "--brewed" => start.brewed = true
             "--size" => if more { if cut_at(args[i + 1], "x") is .Some((w, h)) { start.w = (std.num.parse_f64(w) ?? 1180.0).to_f32(); start.h = (std.num.parse_f64(h) ?? 760.0).to_f32(); start.sized = true }; i += 1 }
             "--press" => if more { start.script = steps_of(try { std.sys.Fs.read_text(args[i + 1])? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }); i += 1 }
             _ => if !args[i].starts_with("-") { start.open.push(args[i].clone()) }

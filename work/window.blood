@@ -15,6 +15,9 @@ pub struct Start {
     h: f32 = 760.0
     /// The size was asked for, so it goes before the one the window was left at.
     sized: bool = false
+    /// Whom a script asks for the latest version, and whether to act as if Homebrew installed the app.
+    newer: str = ""
+    brewed: bool = false
 }
 
 /// One step of a script: `key cmd+k`, `type text`, `click 40,200`, `wait 300`, `shot name`, `idle`.
@@ -175,11 +178,17 @@ priv fn serve(mut a: App, mut sh: ui.Window, mut d: Dirty, mut vault: Vault, lan
     go_on
 }
 
+/// Whether Homebrew keeps this app.
+priv fn is_brewed() -> bool needs { std.sys.Fs } {
+    for p in ["/opt/homebrew/Caskroom/snom-sql", "/usr/local/Caskroom/snom-sql"] { if std.sys.Fs.exists(p) ?? false { return true } }
+    false
+}
+
 /// What the menu's numbers mean.
 priv fn menu_msg(n: u64) -> Msg {
     match n {
         1 => .Do(.Settings), 2 => .Do(.NewQuery), 3 => .Do(.NewConnection), 4 => .Do(.Import), 5 => .Do(.Export), 6 => .Do(.CloseTab), 7 => .Do(.Disconnect), 8 => .Do(.Backup), 9 => .Do(.Restore)
-        10 => .Pal(.Some(.Commands)), 11 => .Pal(.Some(.Tables)), 12 => .Do(.History), 13 => .Do(.SideBar), 14 => .Do(.Details), 15 => .Do(.Reload), 16 => .Do(.Shade), 20 => .Do(.Keys)
+        10 => .Pal(.Some(.Commands)), 11 => .Pal(.Some(.Tables)), 12 => .Do(.History), 13 => .Do(.SideBar), 14 => .Do(.Details), 15 => .Do(.Reload), 16 => .Do(.Shade), 17 => .Do(.Newest), 20 => .Do(.Keys)
         _ => .None
     }
 }
@@ -200,7 +209,7 @@ priv fn App.awaits(a: App) -> bool {
     if a.sheet is .Helper { form } { if form.trying || a.agents is .None { return true } }
     if a.asking is .Some(x) { if x.at is .Reading | .Waiting { return true } }
     for s in a.sessions { if s.link is .Opening || !s.listed && s.link is .Up { return true }; for t in s.tabs { if t.running || t.adding { return true } } }
-    if a.peeking { return true }
+    if a.peeking || a.newer.asking { return true }
     if a.copying is .Some(c) { if c.at is .Works || c.at is .Choose && c.tool is .None && c.fault is .None { return true } }
     a.toast_until > a.now + 60 * SECOND
 }
@@ -226,6 +235,8 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
     let a = App.new(move store, dark, if letter > 0.3 { letter } else { 0.6 })
     a.wardrobe_in(themes_text(folder))
     a.dress()
+    a.newer.from = if watching { start.newer.clone() } else { GITHUB.clone() }
+    a.newer.brewed = if watching { start.brewed } else { is_brewed() }
     let vault = Vault { real: !watching }
     if start.home.len() > 0 { Shell.secret_room(start.home) }
     let d = Dirty {}
@@ -350,6 +361,7 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
             let sys = if watching { a.dark } else { Shell.system_dark() != 0 }
             if sys != a.dark { a.dark = sys; a.need(.Shade); touched = true }
             a.wardrobe_in(themes_text(a.store.folder))
+            a.newer_tick()
             if !a.needs.is_empty() { touched = true }
         }
         if !serve(mut a, mut sh, mut d, mut vault, lanes, watching) { break }
@@ -428,6 +440,7 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
 /// One line about where things stand, for scripts that check the app.
 pub fn App.report(a: App) -> str {
     let copy = if a.copying is .Some(c) { " copy=${c.at} into=${c.into} path=${c.path}${if c.fault is .Some(f) { " copy_fault=${f.text}" } else { "" }}${if c.end is .Some(e) { if e.fault is .Some(f) { " copy_error=${f.text}" } else { " copied=${e.bytes}" } } else { "" }}" } else { "" }
+    if a.newer_shown().len() > 0 { copy.push(" newer=${a.newer_shown()}") }
     if !a.working() { return "home connections=${a.store.profiles.len()}${copy} toast=${a.toast}" }
     let s: view Session = a.sessions[a.here]
     let head = "${if a.pal is .Some(p) { "palette=${p.text}@${p.at} " } else { "" }}${s.profile.engine.name()} up=${s.link is .Up} things=${s.things.len()} tabs=${s.tabs.len()}"

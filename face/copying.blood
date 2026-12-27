@@ -610,10 +610,13 @@ priv fn copy_foot(mut v: ui.View<Msg>, a: App, c: Copying) {
     }
 }
 
+/// Whether a copy works while its sheet is put away.
+pub fn App.copy_waits(a: App) -> bool { if a.copying is .Some(c) { c.at is .Works && !(a.sheet is .Copy) } else { false } }
+
 /// A copy that was put away while it works. A click brings it back.
 pub fn draw_copy_corner(mut v: ui.View<Msg>, a: App) {
     let .Some(c) = a.copying else { return }
-    if !(c.at is .Works) || a.sheet is .Copy { return }
+    if !a.copy_waits() { return }
     let l: view Look = a.look
     let name = fit(mut v, "${if c.restore { "Restoring ${stem_of(c.into)}" } else { "Backing up ${c.name()}" }}", face(12.0, ui.FACE_MEDIUM), 180.0)
     v.col("corner", ui.Box { h: .Fill, align: .End, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: S3, bottom: FOOT + S2 }, style: v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 6.0 }) }) { mut v =>

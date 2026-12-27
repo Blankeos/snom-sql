@@ -1,0 +1,90 @@
+/// The notice that there is a newer version. The app only says so. Updating is up to the person.
+namespace snom
+
+@derive(Copy, Eq, Show)
+pub enum NewerMsg { Look, Read, Get, Skip }
+
+pub struct Newer {
+    /// Who is asked. Nobody, when a script plays, unless it names somebody.
+    from: str = ""
+    asking: bool = false
+    /// Somebody asked for it, so they get an answer either way.
+    loud: bool = false
+    /// Homebrew installed the app, so Homebrew updates it.
+    brewed: bool = false
+}
+
+pub const BREW_WORDS: str = "brew upgrade --cask snom-sql"
+priv const DAY_S: u64 = 86400
+priv const HOUR_S: u64 = 3600
+
+/// Asks once a day, some seconds after the start, unless that is turned off.
+pub fn App.newer_tick(mut a: App) {
+    let s: view Settings = a.store.settings
+    // A clock that was wrong once must not put it off for years.
+    let due = a.today >= s.newer_at || s.newer_at > a.today + 2 * DAY_S
+    if s.newer && due && a.now > 3 * SECOND { a.newer_ask(false) }
+}
+
+priv fn App.newer_ask(mut a: App, loud: bool) {
+    if a.newer.from.len() == 0 { return }
+    if loud { a.newer.loud = true }
+    if a.newer.asking { return }
+    a.newer.asking = true
+    a.job(NEWER_LANE, .Newest { from: a.newer.from.clone() })
+}
+
+/// `reached` says whether anybody answered.
+pub fn App.newer_hear(mut a: App, version: Option<str>, reached: bool) {
+    let loud = a.newer.loud
+    a.newer.asking = false
+    a.newer.loud = false
+    a.store.settings.newer_at = a.today + (if reached { DAY_S } else { HOUR_S })
+    if version is .Some(v) { a.store.settings.newest = v.clone(); if loud { a.store.settings.skipped = "" } }
+    a.need(.SaveSettings)
+    if !loud { return }
+    a.toast = ""
+    if !reached { a.tell("GitHub could not be reached", true) }
+    else if version is .None { a.tell("GitHub did not say which version is the latest", true) }
+    else if !is_newer(a.store.settings.newest, APP_VERSION) { a.tell("${APP_VERSION} is the latest version", false) }
+}
+
+/// The version to tell about. Empty when there is none, or when it was put away.
+pub fn App.newer_shown(a: App) -> str {
+    let s: view Settings = a.store.settings
+    if is_newer(s.newest, APP_VERSION) && s.newest != s.skipped { s.newest.clone() } else { "" }
+}
+
+pub fn App.newer_msg(mut a: App, m: NewerMsg) {
+    // Only digits get into an address, whatever is in the settings file.
+    let page = if read_version(a.store.settings.newest) is .Some(v) { "${RELEASES}/tag/v${v.0}.${v.1}.${v.2}" } else { RELEASES.clone() }
+    match m {
+        .Look => { if !a.newer.asking { a.tell("Asking GitHub…", false) }; a.newer_ask(true) }
+        .Read | .Get => a.need(.OpenUrl { url: page })
+        .Skip => { a.store.settings.skipped = a.store.settings.newest.clone(); a.need(.SaveSettings) }
+    }
+}
+
+/// A small card in the corner, above a copy that works there.
+pub fn draw_newer(mut v: ui.View<Msg>, a: App) {
+    let version = a.newer_shown()
+    if version.len() == 0 { return }
+    let l: view Look = a.look
+    let low = FOOT + S2 + (if a.copy_waits() { 46.0 + S2 } else { 0.0 })
+    v.col("newer", ui.Box { h: .Fill, align: .End, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: S3, bottom: low }, style: v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 6.0 }) }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed { pt: 264.0 }, gap: S2, pad: ui.Insets { left: S3, top: S2, right: S2, bottom: S2 }, style: v.style(ui.Style { bg: .Some(l.lift), radius: l.r3 * 0.7, squircle: true, shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: std.num.min<f32>(0.18 * l.shade, 0.5), overlay: true, blocks_input: true }) }) { mut v =>
+            v.row("top", ui.Box { align: .Center }) { mut v =>
+                words_fill(mut v, "name", "snom-sql ${version} is out", BODY, ui.FACE_MEDIUM, l.ink)
+                knob(mut v, l, "skip", "Skip this version", "xmark", 24.0, false, .Newer(.Skip))
+            }
+            if a.newer.brewed { v.row("brew", ui.Box { align: .Center }) { mut v =>
+                v.text_box("words", BREW_WORDS, .Fill, .Hug, v.style(ui.Style { font: mono(12.0), color: .Some(l.dim) }))
+                knob(mut v, l, "copy", "Copy", "doc.on.doc", 24.0, false, .CopyText(BREW_WORDS.clone()))
+            } }
+            v.row("do", ui.Box { gap: S1 }) { mut v =>
+                if !a.newer.brewed { press(mut v, l, "get", "Download", .Soft, .Newer(.Get)) }
+                press(mut v, l, "read", "What's new", if a.newer.brewed { .Soft } else { .Bare }, .Newer(.Read))
+            }
+        }
+    }
+}

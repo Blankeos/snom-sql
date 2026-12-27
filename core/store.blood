@@ -22,6 +22,11 @@ pub struct Settings {
     history: bool = true
     next_id: u64 = 1
     helper: Helper = Helper {}
+    /// Ask GitHub once a day for the latest version: when to ask next, what it said, and which one was put away.
+    newer: bool = true
+    newer_at: u64 = 0
+    newest: str = ""
+    skipped: str = ""
 }
 
 @derive(Eq, Show, std.Json)

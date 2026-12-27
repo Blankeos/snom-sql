@@ -162,7 +162,7 @@ pub struct Offer { name: str, note: str = "", keys: str = "", act: Act, also: st
 
 @derive(Eq, Show)
 pub enum Act {
-    None, NewQuery, NewConnection, Home, Settings, Keys, History, Tables, Export, Import, Backup, Restore, Reload, SideBar, Details, Vim, Shade, System, Themes, NewTheme, AddRow, Filter, Show { side: Side }, CloseTab, Disconnect, Run, RunAll, Save, Format, Ask, Helper
+    None, NewQuery, NewConnection, Home, Settings, Keys, History, Tables, Export, Import, Backup, Restore, Reload, SideBar, Details, Vim, Shade, System, Themes, NewTheme, Newest, AddRow, Filter, Show { side: Side }, CloseTab, Disconnect, Run, RunAll, Save, Format, Ask, Helper
     Look { id: str }, Open { ix: u64 }, Structure { ix: u64 }, Past { ix: u64 }, Kept { id: u64 }, Connect { id: u64 }, Session { ix: u64 }, Database { name: str }
 }
 
@@ -226,7 +226,7 @@ pub enum Msg {
     GridIn(ui.InputEvent), EditIn(ui.InputEvent), SideIn(ui.InputEvent), ValueIn(ui.InputEvent), MapIn(ui.InputEvent), OnMap(MapMsg)
     Split(f32), SideDrag(f32), Hold(Option<f32>), PalAt(u64)
     // Everywhere
-    Do(Act), Ask(AskMsg), Back(CopyMsg), BackUp(u64), OpenPage(str), Fix, Escape, Enter, CloseMenu, Zoom, SaveKey, FindKey, Tab(i64), Url(str)
+    Do(Act), Ask(AskMsg), Back(CopyMsg), Newer(NewerMsg), BackUp(u64), OpenPage(str), Fix, Escape, Enter, CloseMenu, Zoom, SaveKey, FindKey, Tab(i64), Url(str)
     Pal(Option<Hunt>), PalText(str), PalMove(i64), PalPick(u64)
     ShowMenu(Menu), Toasted, CopyText(str)
     // Home and the form
@@ -246,7 +246,7 @@ pub enum Msg {
 }
 
 @derive(Eq, Show)
-pub enum Pref { Shade(Shade), Theme(str), Vim, Size(f64), Limit(u64), Guard, History, ClearHistory }
+pub enum Pref { Shade(Shade), Theme(str), Vim, Size(f64), Limit(u64), Guard, History, ClearHistory, Newer }
 
 pub struct App {
     store: Store
@@ -293,6 +293,7 @@ pub struct App {
     wish: u64 = 0
     /// When it quits even if a copy has not stopped yet. 0 when nobody asked to quit.
     leaving: u64 = 0
+    newer: Newer = Newer {}
     /// Seconds the clock on the wall is ahead of UTC.
     zone: i64 = 0
     ask_turn: u64 = 0

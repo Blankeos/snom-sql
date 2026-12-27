@@ -21,6 +21,8 @@ pub enum Job {
     /// Only for the lane that asks. It never opens a connection.
     Errand { errand: Errand }
     FindAgents
+    /// Asks who is at `from` for the latest version.
+    Newest { from: str }
     /// Writes the bytes of a cell, given as `0x` and hex, to a file.
     Keep { raw: Vec<u8>, path: str }
     /// Only for the lane that draws.
@@ -52,6 +54,7 @@ pub enum News {
     Said { to: Ticket, text: str, doing: str }
     Answered { to: Ticket, text: str, name: str, tools: u64, fault: Option<Fault> }
     Agents { found: Vec<u64> }
+    Newest { version: Option<str>, reached: bool }
     /// The shapes in rows that are on their way too.
     Chart { to: Ticket, chore: Chore }
     Drawn { drawn: Drawn }
@@ -81,6 +84,11 @@ pub fn lane(id: u64, jobs: std.sync.Channel<Job>, out: std.sync.Channel<Note>) n
         if job is .Close { seat.shut(); continue }
         if job is .Errand { errand } { provide { Stop.On(id), Way.Direct } { run_errand(id, errand, out) }; continue }
         if job is .Keep { raw, path } { keep_bytes(id, raw, path, out); continue }
+        if job is .Newest { from } {
+            let (version, reached): (Option<str>, bool) = provide { Stop.On(id), Way.Direct } { try { (latest_version(from)?, true) } catch { _ => (.None, false) } }
+            send_news(out, id, .Newest { version, reached })
+            continue
+        }
         if job is .FindAgents { send_news(out, id, .Agents { found: find_agents() }); continue }
         if job is .FindTools { names } { let found: Vec<(str, Vec<Tool>)> = []; for n in names { found.push((n.clone(), find_tools(n))) }; send_news(out, id, .Tools { found }); continue }
         if job is .Peek { path, chosen } { send_news(out, id, .Peeked { path: path.clone(), head: peek_file(path), size: file_size(path), mark: file_mark(path), chosen }); continue }

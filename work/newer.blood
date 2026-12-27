@@ -1,0 +1,17 @@
+/// Asks GitHub which release is the latest. Nothing goes along with the question.
+namespace snom
+
+pub const GITHUB: str = "https://github.com"
+
+/// The latest version, or nothing when the answer names none. Fails when nobody answers.
+///
+/// `releases/latest` leads to the release itself, so the address it gives is all there is to read.
+pub fn latest_version(from: str) -> Option<str> needs { Line } fails { Fault } {
+    let .Some(b) = read_base(from) else { return .None }
+    let web = Web.open(b.host, b.port, if b.safe { .Check } else { .Off })?
+    defer web.close()
+    web.patience(10000)
+    let head = web.ask("HEAD", "/Blankeos/snom-sql/releases/latest", [], "")?
+    if head.status < 300 || head.status > 399 { return .None }
+    version_at(head.field("Location"))
+}

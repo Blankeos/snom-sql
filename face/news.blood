@@ -3,6 +3,7 @@ namespace snom
 
 pub fn App.hear_note(mut a: App, move n: Note) {
     if n.lane == ASK_LANE { a.hear_ask(move n.news); return }
+    if n.news is .Newest { version, reached } { a.newer_hear(version, reached); return }
     if n.lane == PAINT_LANE { a.hear_drawn(move n.news); return }
     if n.lane == LANES { a.hear_test(move n.news); return }
     if n.lane == COPY_LANE || n.news is .Copying { .. } | .CopyHeld { .. } | .Copied { .. } { let _ = a.hear_copy(n.news); return }
@@ -117,7 +118,7 @@ pub fn App.hear_note(mut a: App, move n: Note) {
         .Progress { text } => { a.tell(text, false) }
         .Chart { to, chore } => if a.tab_of(at, to) is .Some(_) { a.job(PAINT_LANE, .Paint { chore }) }
         .Drawn { .. } => {}
-        .Said { .. } | .Answered { .. } | .Agents { .. } | .Tools { .. } | .Copying { .. } | .CopyHeld { .. } | .Copied { .. } | .Peeked { .. } => {}
+        .Said { .. } | .Answered { .. } | .Agents { .. } | .Newest { .. } | .Tools { .. } | .Copying { .. } | .CopyHeld { .. } | .Copied { .. } | .Peeked { .. } => {}
     }
 }
 

@@ -146,6 +146,7 @@ pub fn App.hear_msg(mut a: App, msg: Msg) {
             if n < all.len() { a.act(all[n].act) }
         }
         .ShowMenu(m) => a.menu = m.clone()
+        .Newer(m) => a.newer_msg(m)
         .Toasted => { if a.toast_path.len() > 0 { a.need(.Reveal { path: a.toast_path.clone() }) }; a.toast = "" }
         .CopyText(t) => { a.need(.Copy { text: t.clone() }); a.tell("Copied", false) }
         .HomeText(t) => { a.home_text = t.clone(); a.home_at = 0 }
@@ -873,6 +874,8 @@ pub fn App.set_pref(mut a: App, p: Pref) {
         .Limit(n) => a.store.settings.limit = n
         .Guard => a.store.settings.guard = !a.store.settings.guard
         .History => a.store.settings.history = !a.store.settings.history
+        // Turned off, it also forgets what it heard.
+        .Newer => { a.store.settings.newer = !a.store.settings.newer; a.store.settings.newest = ""; a.store.settings.newer_at = 0 }
         .ClearHistory => { a.store.past = []; a.need(.SavePast); a.tell("History cleared", false) }
     }
     if p is .Size(_) { for s in 0..a.sessions.len() { for i in 0..a.sessions[s].tabs.len() { a.sessions[s].tabs[i].measure(a.letter()) } } }
