@@ -35,6 +35,39 @@ The connection form says so too.
 | Amazon Redshift | nothing | Speaks PostgreSQL's protocol, with its own catalog queries. |
 | Greengage | PostgreSQL 9.4, which version 6 is built on | |
 
+## Shapes
+
+| Kept as | Read and edited on | Good to know |
+| --- | --- | --- |
+| PostGIS `geometry`, `geography` | PostGIS on 17.12 | Also in CockroachDB, not tried there. |
+| MySQL spatial types | 8.4.13 | Its latitude first order is handled. |
+| MariaDB spatial types | 11.8 | |
+| GeoPackage | a file made here, with an index | Its index stays right after an edit. |
+| SpatiaLite | a file made by SpatiaLite | Checked by SpatiaLite after an edit. |
+| DuckDB `GEOMETRY` | 2.0.1 | The older `spatial` type, from before 1.5, is not read. Cast it with `ST_AsWKB`. |
+| ClickHouse `Point` to `MultiPolygon` | 26.12 | They name no system, so they are drawn on a plain grid. |
+| MongoDB GeoJSON | 8 | |
+| SurrealDB `geometry` | 3 | |
+| GeoJSON or WKT in text and JSON | all of the above | |
+| SQL Server `geometry`, `geography` | **sample bytes only** | Curves are named, not drawn. |
+
+Redis positions, Oracle's `SDO_GEOMETRY` and Snowflake's `GEOGRAPHY` are not drawn, except where a query returns them as GeoJSON or WKT.
+
+WGS 84 (4326), Web Mercator (3857) and the UTM zones (32601 to 32660, 32701 to 32760) are put on the map. Every other system is drawn on a plain grid that says which one it is. A map holds up to 3,000,000 points, and says how many rows it drew and what became of the others.
+
+## Other values
+
+| | |
+| --- | --- |
+| JSON, arrays, rows, `hstore` | A tree that folds |
+| Vectors | How many, their length and range, and a line |
+| PNG, JPEG, GIF, WebP | The picture. Up to 64 megapixels |
+| Other bytes | Hex. Both can be saved to a file |
+| Enums | A list to pick from |
+| Ranges, `tsvector`, XML, version 7 UUIDs, colours | In words, one to a line, or with a sample |
+
+Fields of a PostgreSQL row have numbers instead of names. Times with a zone are shown as the server sends them.
+
 ## URLs
 
 `postgres://`, `mysql://`, `mongodb://` and the like work as other tools write them. `?sslmode=` and its relatives set the encryption. A path opens a file.

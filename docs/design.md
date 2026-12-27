@@ -19,6 +19,8 @@
 - `face/` is the window.
 - `mac/` is the thin part of macOS that Blood has no door for. Linux or Windows would need their own copy of it. Neither has been built yet.
 
+Shapes from every database become one type, `Geo` in `core/geo.blood`. `core/earth.blood` knows the systems of coordinates, `core/atlas.blood` gathers the shapes of a result, and `core/paint.blood` draws them into a picture on a thread of its own. The window moves that picture while the next one is made, and nothing is ever fetched. `core/closer.blood` does the same for the other values: it reads the beginning, with limits, away from drawing.
+
 Each connection has two lanes, so a slow query never blocks browsing.
 
 ## How it looks
@@ -31,7 +33,7 @@ Each connection has two lanes, so a slow query never blocks browsing.
 
 ## Trying things
 
-- `scripts/demo 1280x800 [Light|Dark|System] [theme]` opens a window of that size on a made-up shop, with its own settings.
+- `scripts/demo 1280x800 [Light|Dark|System] [theme]` opens a window of that size on a made-up shop and made-up places, with its own settings.
 
 - `--probe URL` runs one driver through everything it claims. An engine counts as done when that passes on a real server. What was not tried on one is marked in the connection form and in [databases.md](databases.md).
 - `scripts/play STEPS SHOTS [URL or file]` plays keys and clicks off screen and saves pictures. It uses a settings folder of its own and never touches the Keychain. Between `film on` and `film off` it saves sixty pictures for every second, one for each step.
@@ -48,7 +50,7 @@ A release build on an Apple M6, December 2026:
 | Idle | about 0.1 % of one core |
 | Scrolling a result of 1,000,000 rows | 1.6 ms a picture, 3.7 ms at the 99th percentile |
 | Memory with those rows held | 320 MB |
-| The app on disk | 7.4 MB |
+| The app on disk | 8.2 MB, 0.5 MB of it coast |
 
 ## Safety
 
