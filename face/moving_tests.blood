@@ -1,0 +1,40 @@
+namespace snom
+
+test "a thumb gets longer inwards and never leaves its track" {
+    for i in 0..11u64 {
+        let p = i.to_f32() * 0.1
+        for hold in [0.0f32, 0.5, 1.0] {
+            for over in [0.0f32, 1.0] {
+                let r = thumb_at(p, over, hold)
+                assert r.x >= 2.0 && r.x + r.w <= TRACK_W - 2.0 + 0.001
+                assert (r.y + r.h * 0.5 - TRACK_H * 0.5).abs() < 0.001
+            }
+        }
+    }
+    let (rest, held) = (thumb_at(1.0, 1.0, 0.0), thumb_at(1.0, 1.0, 1.0))
+    assert held.w > rest.w && held.h < rest.h && (held.x + held.w - rest.x - rest.w).abs() < 0.001
+    assert thumb_at(0.0, 1.0, 1.0).x == thumb_at(0.0, 0.0, 0.0).x
+}
+
+test "a shaking hand clicks, a drag past the middle flips, and a drag back does not" {
+    assert drawn_to(false, 1.5, .None) is .None
+    assert flips(false, .None, true) && !flips(false, .None, false)
+    let .Some(far) = drawn_to(false, 40.0, .None) else { assert false; return }
+    assert far == 1.0 && flips(false, .Some(far), false) && !flips(true, .Some(far), true)
+    // Once it is a drag it stays one, also back where it began.
+    let back = drawn_to(false, 0.5, .Some(far))
+    assert back is .Some(p) && p < 0.5 && !flips(false, back, true)
+    assert drawn_to(true, -40.0, .None) == Option.Some(0.0f32) && flips(true, .Some(0.0), true)
+}
+
+test "a switch shows which way it is in every theme" {
+    for t in themes() {
+        for dark in [false, true] {
+            let l = t.wear(dark)
+            assert contrast(l.on_off, l.off) >= 3.0
+            assert contrast(l.on_accent, l.accent) >= 3.0
+            assert contrast(l.off, l.lift) >= 1.5
+            assert contrast(l.accent, l.lift) >= 3.0
+        }
+    }
+}

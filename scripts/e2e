@@ -191,6 +191,30 @@ def asks_an_agent():
     assert "customer_id" in log and "example.com" not in log and str(d.path) not in log, "more was sent than names"
 
 
+def switches():
+    """A click, a drag and a key each flip a switch once, and a drag taken back does not."""
+    d = Desk("switches")
+    vim = lambda: json.loads((d.home / "settings.json").read_text())["vim"]
+    x, y = 838, 499
+    for steps, want in [([f"down {x},{y}", f"up {x},{y}"], True),
+                        ([f"down {x},{y}", f"move {x - 8},{y}", f"move {x - 30},{y}", f"up {x - 30},{y}"], False),
+                        ([f"down {x},{y}", f"move {x + 20},{y}", f"move {x},{y}", f"up {x},{y}"], False),
+                        ([f"down {x - 300},{y}", f"up {x - 300},{y}", "key space"], False),
+                        ([f"down {x},{y}", f"up {x},{y + 200}"], False)]:
+        d.play("key cmd+,", "wait 80", *steps, "wait 80", "shot after", "wait 1200")
+        assert vim() == want, (steps, vim())
+
+
+def long_list():
+    """The list of tables scrolls with the pointer on one of them."""
+    d = Desk("long")
+    with sqlite3.connect(d.path) as db:
+        for i in range(60):
+            db.execute(f"create table part_{i:02}(id int)")
+    said = d.play("roll 100,300 0,560", "wait 60", "down 100,300", "up 100,300", "idle", "wait 60", "say")
+    assert "tab=part_" in said[0] and int(said[0].split("tab=part_")[1][:2]) > 15, said
+
+
 def closed_port():
     said = Desk("closed").play("say", open=["postgres://me@127.0.0.1:9/shop"])
     assert "up=false" in said[0] and "Nothing is listening" in said[0], said
@@ -214,7 +238,7 @@ def try_one(case):
 
 
 cases = [edit_waits, edit_saves, edit_undone, delete_row, failed_batch, drop_asks, drop_agreed, wide_delete_asks, production_asks, read_only,
-         paging, mistakes, several, imports, exports, structure, comes_back, keeps_no_password, asks_an_agent, closed_port, broken_file]
+         paging, mistakes, several, imports, exports, structure, comes_back, keeps_no_password, asks_an_agent, switches, long_list, closed_port, broken_file]
 if len(sys.argv) > 1:
     cases = [c for c in cases if c.__name__ in sys.argv[1:]]
 with ThreadPoolExecutor(4) as pool:
