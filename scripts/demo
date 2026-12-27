@@ -1,0 +1,40 @@
+#!/bin/sh
+# Opens the app on a made-up shop, in a settings folder of its own: scripts/demo [WIDTHxHEIGHT] [Light|Dark|System] [theme] [more for the app…]
+# Themes: plain, ink, fjord, moss, dusk, plum, own/mint. To play keys and clicks in the window: … --press STEPS
+# Everything it makes is in /tmp/snom-sql-demo and is made again each time, so nothing done in a demo lasts.
+set -e
+cd "$(dirname "$0")/.."
+size=${1:-1280x800}; shade=${2:-System}; theme=${3:-plain}
+[ $# -gt 3 ] && shift 3 || set --
+bin=${SNOM_BIN:-dist/snom-sql.app/Contents/MacOS/snom-sql}
+[ -x "$bin" ] || bin=build/snom-sql
+[ -x "$bin" ] || { echo "Build it first: scripts/bundle.sh"; exit 1; }
+d=/tmp/snom-sql-demo
+mkdir -p "$d/themes"
+rm -f "$d"/shop.db* "$d/tabs.json" "$d/history.jsonl"
+sqlite3 "$d/shop.db" <scripts/sample.sql
+cat >"$d/settings.json" <<J
+{"shade": "$shade", "theme": "$theme", "next_id": 20}
+J
+cat >"$d/connections.json" <<J
+[{"engine": "Sqlite", "name": "Shop", "path": "$d/shop.db", "stage": "Dev", "id": 1},
+ {"engine": "Postgres", "name": "Orders", "host": "db.example.com", "port": 5432, "user": "app", "database": "orders", "stage": "Production", "read_only": true, "id": 2},
+ {"engine": "ClickHouse", "name": "Events", "host": "events.example.com", "port": 8123, "user": "default", "database": "default", "stage": "Staging", "id": 3},
+ {"engine": "Mongo", "name": "Catalogue", "host": "docs.example.com", "port": 27017, "database": "shop", "id": 4},
+ {"engine": "Redis", "name": "Cache", "host": "cache.example.com", "port": 6379, "database": "0", "id": 5}]
+J
+cat >"$d/themes/mint.txt" <<'T'
+name: Mint
+corners: round
+
+light
+  background: #F7FCFA
+  text: #10231D
+  accent: #0B7A5C
+
+dark
+  background: #0F1A17
+  text: #E4F2ED
+  accent: #6FE0BC
+T
+exec "$bin" --home "$d" --size "$size" "$@"
