@@ -125,7 +125,7 @@ pub fn App.offers(a: App) -> Vec<Offer> {
                 if !(side is .Structure) { all.push(Offer { name: "Show structure", act: .Show { side: .Structure } }) }
                 if !(side is .Sql) { all.push(Offer { name: "Show SQL", act: .Show { side: .Sql } }) }
             }
-            all.push(Offer { name: "Back up ${a.engine().name()} database", act: .Backup })
+            all.push(Offer { name: "Back up database", act: .Backup, also: "dump export database" })
             all.push(Offer { name: "Reload", keys: "⌘R", act: .Reload })
             all.push(Offer { name: "Show or hide row details", keys: "⌘I", act: .Details })
             all.push(Offer { name: "Show or hide the sidebar", keys: "⌘B", act: .SideBar })
@@ -134,7 +134,7 @@ pub fn App.offers(a: App) -> Vec<Offer> {
         }
         for i in 0..a.sessions.len() { if !on || i != a.here { all.push(Offer { name: a.sessions[i].profile.label(), note: "open connection", act: .Session { ix: i } }) } }
         for c in a.store.profiles { if !(a.sessions.any { x => x.profile.id == c.id }) { all.push(Offer { name: c.label(), note: "connect", act: .Connect { id: c.id } }) } }
-        all.push(Offer { name: "Restore a backup", act: .Restore })
+        all.push(Offer { name: "Restore a backup", act: .Restore, also: "load dump import database" })
         all.push(Offer { name: "New connection", keys: "⌘N", act: .NewConnection })
         if on { all.push(Offer { name: "All connections", act: .Home }); all.push(Offer { name: "Disconnect", act: .Disconnect }) }
         all.push(Offer { name: if a.store.settings.vim { "Turn vim keys off" } else { "Turn vim keys on" }, act: .Vim })
@@ -148,7 +148,7 @@ pub fn App.offers(a: App) -> Vec<Offer> {
     }
     if find.len() == 0 { return all }
     let found: Vec<(u64, u64)> = []
-    for i in 0..all.len() { let m = match_score(all[i].name, find); if m > 0 { found.push((m, i)) } }
+    for i in 0..all.len() { let m = std.num.max<u64>(match_score(all[i].name, find), if all[i].also.len() > 0 { match_score(all[i].also, find) } else { 0 }); if m > 0 { found.push((m, i)) } }
     found.sort_by { x, y => if x.0 > y.0 { .Less } else if x.0 < y.0 { .Greater } else if x.1 < y.1 { .Less } else { .Greater } }
     let out: Vec<Offer> = []
     for f in found { if out.len() >= 200 { break }; out.push(all[f.1].clone()) }

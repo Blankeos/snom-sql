@@ -487,6 +487,7 @@ pub fn tool_fault(tool: str, said: str, code: u64) -> Fault {
     let low = std.text.ascii_lower_str(said).clone()
     let f = Fault { text: if best.len() > 0 { best } else if code >= 512 { "${tool} was ended by the system" } else { "${tool} failed with code ${code & 255}" } }
     if low.contains("no space left") || low.contains("errcode: 28") || low.contains("errno 28") || low.contains("errno: 28") || low.contains("disk is full") || low.contains("disk full") { f.text = "The disk is full"; f.hint = "Make some room, or save to another disk." }
+    else if low.contains("could not read from input file") || low.contains("unexpected end of file") || low.contains("unexpected eof") { f.text = "The file is cut short or damaged"; f.hint = "Use another copy of it, or make the backup again." }
     else if low.contains("server version mismatch") { f.text = "${tool} is too old for this server"; f.hint = "brew upgrade libpq"; f.code = "old" }
     else if low.contains("mysql_native_password' cannot be loaded") { f.hint = "brew install mysql-client@8.4"; f.code = "old" }
     else if low.contains("password authentication failed") || low.contains("access denied for user") || low.contains("authentication failed") || low.contains("login failed for user") || low.contains("user name and password are not defined") || low.contains("wrongpass") || low.contains("noauth") { f.hint = "The server did not accept the user or the password." }

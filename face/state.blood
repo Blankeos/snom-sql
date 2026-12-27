@@ -157,7 +157,7 @@ pub struct Palette { hunt: Hunt = .Commands, text: str = "", at: u64 = 0, sy: f6
 
 /// A line of the palette and what it does.
 @derive(Eq, Show)
-pub struct Offer { name: str, note: str = "", keys: str = "", act: Act }
+pub struct Offer { name: str, note: str = "", keys: str = "", act: Act, also: str = "" }
 
 @derive(Eq, Show)
 pub enum Act {
