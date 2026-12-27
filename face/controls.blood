@@ -53,17 +53,21 @@ pub fn tone_style(l: Look, tone: Tone) -> ui.Style {
 
 /// A button with words on it.
 pub fn press(mut v: ui.View<Msg>, l: Look, key: str, label: str, tone: Tone, move msg: Msg) {
-    let id = v.scope_id().child(key)
-    let st = ui.Style { font: centred(BODY, ui.FACE_MEDIUM), radius: l.r2, pad: ui.Insets.xy(S3, 5.5), focus_for: id, ..tone_style(l, tone) }
-    v.button_box(key, label, .Hug, .Fixed { pt: CONTROL }, v.style(st), move msg)
+    let wide = v.measure_text(label, face(BODY, ui.FACE_MEDIUM)).ceil() + S3 * 2.0
+    v.stack(key, ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: CONTROL } }) { mut v =>
+        let st = tone_style(l, tone)
+        skin(mut v, l, v.scope_id().child("press"), ui.Style { radius: l.r2, bg: st.bg, hover_bg: st.hover_bg, pressed_bg: st.pressed_bg })
+        v.button_box("press", label, .Fill, .Fill, v.style(ui.Style { font: centred(BODY, ui.FACE_MEDIUM), pad: ui.Insets.xy(0.0, 5.5), color: st.color, hover_color: st.hover_color, ..unworn() }), move msg)
+    }
 }
 
 /// A button with words and, quieter, the keys that do the same.
 pub fn press_key(mut v: ui.View<Msg>, l: Look, key: str, label: str, keys: str, tone: Tone, move msg: Msg) {
     let wide = v.measure_text(label, face(BODY, ui.FACE_MEDIUM)) + v.measure_text(keys, face(SMALL, ui.FACE_MEDIUM)) + 6.0 + S3 * 2.0
     v.stack(key, ui.Box { w: .Fixed { pt: wide.ceil() }, h: .Fixed { pt: CONTROL } }) { mut v =>
-        let id = v.scope_id().child("press")
-        v.button_box("press", label, .Fill, .Fill, v.style(ui.Style { radius: l.r2, pad: ui.Insets.zero(), font: face(0.0, 0), focus_for: id, ..tone_style(l, tone) }), move msg)
+        let st = tone_style(l, tone)
+        skin(mut v, l, v.scope_id().child("press"), ui.Style { radius: l.r2, bg: st.bg, hover_bg: st.hover_bg, pressed_bg: st.pressed_bg })
+        v.button_box("press", label, .Fill, .Fill, v.style(unworn()), move msg)
         let ink = match tone { .Main => l.on_accent, .Danger => l.on_bad, .Soft => l.ink, .Bare => l.dim }
         v.row("over", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
             v.decorative()
@@ -75,12 +79,11 @@ pub fn press_key(mut v: ui.View<Msg>, l: Look, key: str, label: str, keys: str, 
 
 /// A button with a symbol on it. `name` is what it says to a screen reader.
 pub fn knob(mut v: ui.View<Msg>, l: Look, key: str, name: str, symbol: str, side: f32, on: bool, move msg: Msg) {
-    let base = tone_style(l, .Bare)
-    if on { base.bg = .Some(l.hush) }
+    let st = tone_style(l, .Bare)
+    if on { st.bg = .Some(l.hush) }
     v.stack(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side } }) { mut v =>
-        let id = v.scope_id().child("press")
-        let st = v.style(ui.Style { font: ui.Font.sized(0.0, 0), radius: l.r2, pad: ui.Insets.zero(), focus_for: id, ..base })
-        v.button_box("press", name, .Fill, .Fill, st, move msg)
+        skin(mut v, l, v.scope_id().child("press"), ui.Style { radius: l.r2, bg: st.bg, hover_bg: st.hover_bg, pressed_bg: st.pressed_bg })
+        v.button_box("press", name, .Fill, .Fill, v.style(unworn()), move msg)
         v.row("over", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.decorative()
             v.system_symbol("symbol", symbol, side * 0.6, side * 0.45, ui.FACE_MEDIUM, ui.IconTint.Color { color: if on { l.ink } else { l.dim } })
@@ -97,8 +100,8 @@ pub fn glyph(mut v: ui.View<Msg>, key: str, symbol: str, size: f32, color: ui.Co
 /// The look of a field to type in. An empty one shows its hint, which is quieter than a value.
 pub fn field_style(l: Look, value: str) -> ui.Style {
     ui.Style {
-        bg: .Some(l.hush), hover_bg: .Some(l.hush), color: .Some(if value.len() == 0 { l.faint } else { l.ink }), caret_ink: .Some(l.accent), radius: l.r2, pad: ui.Insets.xy(10.0, 5.5), font: face(BODY, ui.FACE_REGULAR),
-        border_w: 1.0, border: .Some(ui.Color.clear()),
+        bg: .Some(l.hush), hover_bg: .Some(l.pick), pressed_bg: .Some(l.hush), color: .Some(if value.len() == 0 { l.faint } else { l.ink }), caret_ink: .Some(l.accent), radius: l.r2, pad: ui.Insets.xy(10.0, 5.5), font: face(BODY, ui.FACE_REGULAR),
+        border_w: 1.0, border: .Some(ui.Color.clear()), pressed_border: .Some(l.faint),
     }
 }
 
@@ -154,37 +157,62 @@ pub fn badge(mut v: ui.View<Msg>, l: Look, key: str, e: Engine, side: f32) {
 
 /// A few choices next to each other. One is on.
 pub fn choices(mut v: ui.View<Msg>, l: Look, key: str, labels: [str], at: u64, pick: |u64| -> Msg) {
-    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: CONTROL }, gap: 2.0 }) { mut v =>
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: CONTROL } }) { mut v =>
+        let list = "${v.scope_id()}"
         for i in 0..labels.len() {
             let on = i == at
-            v.stack_ix(i, ui.Box { w: .Hug, h: .Fill }) { mut v =>
+            // The room between two belongs to the first, so the pointer never falls between them.
+            let gap: f32 = if i + 1 < labels.len() { 2.0 } else { 0.0 }
+            v.stack_ix(i, ui.Box { w: .Fixed { pt: v.measure_text(labels[i], face(BODY, ui.FACE_MEDIUM)).ceil() + 20.0 + gap }, h: .Fill }) { mut v =>
                 let id = v.scope_id().child("item")
-                let st = ui.Style {
-                    font: centred(BODY, ui.FACE_MEDIUM), radius: l.r2, pad: ui.Insets.xy(10.0, 5.5), focus_for: id, animate: true,
-                    bg: .Some(if on { l.pick } else { ui.Color.clear() }), hover_bg: .Some(if on { l.pick } else { l.hush }), color: .Some(if on { l.ink } else { l.dim }), hover_color: .Some(l.ink),
-                }
-                v.button_box("item", labels[i], .Hug, .Fill, v.style(st), pick(i))
+                let room = ui.Insets { left: 0.0, top: 0.0, right: gap, bottom: 0.0 }
+                under(mut v, l, list, on, v.is_hovered(id), l.r2, room)
+                let lit = v.spring("lit", if on || v.is_hovered(id) { 1.0 } else { 0.0 }, QUICK)
+                v.row("ring", ui.Box { h: .Fill, pad: room }) { mut v => v.rect("shape", ui.Box { h: .Fill, style: v.style(ui.Style { radius: l.r2, focus_for: id }) }); v.decorative() }
+                v.button_box("item", labels[i], .Fill, .Fill, v.style(ui.Style { font: centred(BODY, ui.FACE_MEDIUM), pad: ui.Insets { left: 0.0, top: 5.5, right: gap, bottom: 5.5 }, color: .Some(ui.Color.over_srgb(l.dim, l.ink, lit)), ..unworn() }), pick(i))
                 v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
             }
         }
     }
 }
 
-/// A switch with its name.
+/// A switch with its name. All of the line can be pressed, and the thumb can be drawn across.
 pub fn switch_row(mut v: ui.View<Msg>, l: Look, key: str, name: str, hint: str, on: bool, move msg: Msg) {
-    v.row(key, ui.Box { min_h: 30.0, align: .Center, gap: 12.0 }) { mut v =>
-        v.col("text", ui.Box { gap: 2.0 }) { mut v =>
-            words_fill(mut v, "name", name, BODY, ui.FACE_REGULAR, l.ink)
-            if hint.len() > 0 { words_fill(mut v, "hint", hint, 12.0, ui.FACE_REGULAR, l.dim) }
+    let tall: f32 = if hint.len() > 0 { 31.0 } else { 30.0 }
+    v.stack(key, ui.Box { h: .Fixed { pt: tall } }) { mut v =>
+        let id = v.scope_id().child("press")
+        let over = v.is_hovered(id)
+        let held = l.hand.down == id
+        let to: Option<f32> = if held { l.hand.at } else { .None }
+        let lit = v.spring("lit", if on { 1.0 } else { 0.0 }, QUICK)
+        let near = v.spring("near", if over || held { 1.0 } else { 0.0 }, QUICK)
+        let grip = v.spring("grip", if held { 1.0 } else { 0.0 }, QUICK)
+        // Under the hand it is where the hand is. Let go, it springs home from there.
+        let along = v.spring("along", to ?? (if on { 1.0 } else { 0.0 }), if to is .Some(_) { motion.Token { enter: motion.Spring { duration: 0.02, bounce: 0.0 }, exit: motion.Spring { duration: 0.02, bounce: 0.0 } } } else { EASY })
+        v.button_box("press", name, .Fill, .Fill, v.style(unworn()), msg.clone())
+        v.describe_switch(on)
+        v.on_drag { e =>
+            let at = drawn_to(on, e.dx, to)
+            match e.kind {
+                .Start => .None
+                .Move => if at is .Some(_) { .Some(.Hold(at)) } else { .None }
+                .End => if flips(on, at, e.x >= e.rect.x && e.y >= e.rect.y && e.x <= e.rect.x + e.rect.w && e.y <= e.rect.y + e.rect.h) { .Some(msg.clone()) } else { .None }
+                .Cancel => .Some(.Hold(.None))
+            }
         }
-        let id = v.scope_id().child("track").child("press")
-        v.stack("track", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 20.0 } }) { mut v =>
-            let st = v.style(ui.Style { font: ui.Font.sized(0.0, 0), radius: 10.0, bg: .Some(if on { l.accent } else { l.held }), pad: ui.Insets.zero(), animate: true, focus_for: id })
-            v.button_box("press", name, .Fill, .Fill, st, move msg)
-            v.describe_switch(on)
-            v.row("over", ui.Box { h: .Fill, pad: ui.Insets { left: if on { 16.0 } else { 2.0 }, top: 2.0, right: 0.0, bottom: 0.0 }, style: v.style(ui.Style { animate: true }) }) { mut v =>
-                v.decorative()
-                v.rect("thumb", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: v.style(ui.Style { bg: .Some(if on { l.on_accent } else if l.dark { l.ink } else { l.card }), radius: 8.0, shadow_blur: 2.0, shadow_dy: 1.0, shadow_alpha: 0.2 }) })
+        v.row("over", ui.Box { h: .Fill, align: .Center, gap: 12.0 }) { mut v =>
+            v.decorative()
+            v.col("text", ui.Box { gap: 2.0 }) { mut v =>
+                words_fill(mut v, "name", name, BODY, ui.FACE_REGULAR, l.ink)
+                if hint.len() > 0 { words_fill(mut v, "hint", hint, 12.0, ui.FACE_REGULAR, l.dim) }
+            }
+            let round = std.num.min<f32>(l.r2 / 7.0, 1.0)
+            let fill = ui.Color.over_srgb(ui.Color.over_srgb(l.off, l.ink, 0.10 * near), ui.Color.over_srgb(l.accent, l.on_accent, 0.08 * near), lit)
+            v.stack("track", ui.Box { w: .Fixed { pt: TRACK_W }, h: .Fixed { pt: TRACK_H }, style: v.style(ui.Style { bg: .Some(fill), radius: TRACK_H * 0.5 * round, focus_for: id }) }) { mut v =>
+                let r = thumb_at(along, near, grip)
+                v.row("at", ui.Box { h: .Fill, pad: ui.Insets { left: r.x, top: r.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    v.rect("thumb", ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h }, style: v.style(ui.Style { bg: .Some(ui.Color.over_srgb(l.on_off, l.on_accent, lit)), radius: r.h * 0.5 * round, shadow_blur: 2.0, shadow_dy: 1.0, shadow_alpha: 0.2 }) })
+                }
             }
         }
     }
@@ -217,13 +245,13 @@ pub fn over_keys(mut v: ui.View<Msg>) {
 
 /// A list that floats at a place in the window.
 pub fn popup(mut v: ui.View<Msg>, l: Look, key: str, x: f32, y: f32, width: f32, max_h: f32, move close: Msg, body: |mut ui.View<Msg>| -> ()) {
-    v.stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+    v.stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true, fade_exit: true }) }) { mut v =>
         over_keys(mut v)
         v.rect("away", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
         v.on_click(move close)
         v.decorative()
         v.col("frame", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
-            v.scroll("panel", ui.Box { w: .Fixed { pt: width }, h: .Hug, max_h, gap: 1.0, style: v.style(float_style(l)) }) { mut v => body(mut v) }
+            v.scroll("panel", ui.Box { w: .Fixed { pt: width }, h: .Hug, max_h, style: v.style(float_style(l)) }) { mut v => body(mut v) }
         }
     }
 }
@@ -231,19 +259,21 @@ pub fn popup(mut v: ui.View<Msg>, l: Look, key: str, x: f32, y: f32, width: f32,
 pub fn float_style(l: Look) -> ui.Style {
     ui.Style {
         pad: ui.Insets.all(5.0), radius: l.r3 * 0.8, squircle: true, bg: .Some(l.lift),
-        shadow_blur: 28.0, shadow_dy: 8.0, shadow_alpha: std.num.min<f32>(0.18 * l.shade, 0.6), overlay: true, blocks_input: true, clip_children: true,
+        shadow_blur: 28.0, shadow_dy: 8.0, shadow_alpha: std.num.min<f32>(0.18 * l.shade, 0.6), overlay: true, blocks_input: true, clip_children: true, enter_dy: -4.0, fade_enter: true,
     }
 }
 
 /// One line of a list that can be chosen: a name and a quieter note at its right.
 pub fn menu_item(mut v: ui.View<Msg>, l: Look, ix: u64, name: str, note: str, on: bool, move msg: Msg) {
-    v.stack_ix(ix, ui.Box { h: .Fixed { pt: LINE } }) { mut v =>
+    let list = "${v.scope_id()}"
+    // The point between two lines belongs to the first, so the pointer never falls between them.
+    v.stack_ix(ix, ui.Box { h: .Fixed { pt: LINE + 1.0 } }) { mut v =>
         let id = v.scope_id().child("item")
-        let st = ui.Style { font: face(BODY, ui.FACE_REGULAR), pad: ui.Insets.xy(9.0, 5.5), radius: l.r2, bg: .Some(if on { l.pick } else { ui.Color.clear() }), hover_bg: .Some(if on { l.pick } else { l.hush }), color: .Some(l.ink), focus_for: id }
-        v.button_box("item", name, .Fill, .Fill, v.style(st), move msg)
+        under(mut v, l, list, on, v.is_hovered(id), l.r2, ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 1.0 })
+        v.button_box("item", name, .Fill, .Fill, v.style(ui.Style { font: face(BODY, ui.FACE_REGULAR), pad: ui.Insets { left: 9.0, top: 5.5, right: 9.0, bottom: 6.5 }, radius: l.r2, color: .Some(l.ink), focus_for: id, ..unworn() }), move msg)
         v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
         if note.len() > 0 {
-            v.row("note", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+            v.row("note", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 9.0, top: 0.0, right: 9.0, bottom: 1.0 } }) { mut v =>
                 v.decorative()
                 v.spacer("lead", .Fill, .Fill)
                 words(mut v, "text", note, 12.0, ui.FACE_REGULAR, l.faint)

@@ -134,7 +134,7 @@ pub fn draw_helper(mut v: ui.View<Msg>, a: App, f: HelperForm) {
                 if a.agents is .Some(found) {
                     if found.is_empty() { words_fill(mut v, "none", "None of the usual ones are on this Mac.", BODY, ui.FACE_REGULAR, l.faint) }
                     let all = agents()
-                    v.col("list", ui.Box { gap: 1.0 }) { mut v => for i in found { menu_item(mut v, l, i, all[i].name, all[i].command, all[i].command == h.command, .Ask(.Agent(i))) } }
+                    v.col("list", ui.Box {}) { mut v => for i in found { menu_item(mut v, l, i, all[i].name, all[i].command, all[i].command == h.command, .Ask(.Agent(i))) } }
                 } else { words_fill(mut v, "none", "Looking for agents…", BODY, ui.FACE_REGULAR, l.faint) }
                 labelled(mut v, l, "command", "Command") { mut v => input(mut v, l, "field", "my-agent --acp", h.command, |move t| -> Msg { .Ask(.Command(t)) }) }
                 labelled(mut v, l, "model", "Model") { mut v => input(mut v, l, "field", "The agent's own choice", h.model, |move t| -> Msg { .Ask(.Model(t)) }) }

@@ -1,0 +1,63 @@
+/// How things move: quick springs that leave from wherever something is, and one highlight for a whole list.
+/// The ideas are those of Fluid Functionalism (see docs/credits.md).
+namespace snom
+
+/// Bigger things move slower. Someone who asked for less motion sees them arrive at once.
+pub const QUICK: motion.Token = motion.Token { enter: motion.Spring { duration: 0.10, bounce: 0.0 }, exit: motion.Spring { duration: 0.10, bounce: 0.0 } }
+pub const EASY: motion.Token = motion.Token { enter: motion.Spring { duration: 0.18, bounce: 0.0 }, exit: motion.Spring { duration: 0.18, bounce: 0.0 } }
+
+/// The track of a switch, and its thumb at rest with the room around it.
+pub const TRACK_W: f32 = 34.0
+pub const TRACK_H: f32 = 20.0
+pub const THUMB: f32 = 16.0
+priv const RIM: f32 = 2.0
+/// How much longer the thumb is while it is held, how much longer it already is under the pointer, and how much flatter it gets.
+priv const HELD_LONG: f32 = 4.0
+priv const OVER_LONG: f32 = 2.0
+priv const HELD_FLAT: f32 = 4.0
+/// How far a hand may shake before a click is a drag.
+priv const SHAKE: f32 = 2.0
+
+/// Where a thumb is that has come `along` its way, from 0 to 1. It gets longer inwards: the outer end stays where it is.
+pub fn thumb_at(along: f32, over: f32, held: f32) -> ui.Rect {
+    let p = std.num.clamp<f32>(along, 0.0, 1.0)
+    let long = OVER_LONG * over * (1.0 - held) + HELD_LONG * held
+    let flat = HELD_FLAT * held
+    ui.Rect.new(RIM + (TRACK_W - THUMB - RIM * 2.0 - long) * p, RIM + flat * 0.5, THUMB + long, THUMB - flat)
+}
+
+/// How far along a switch is that was `on` when the pointer took it and has moved by `dx`, or none while it is still a click.
+pub fn drawn_to(on: bool, dx: f32, before: Option<f32>) -> Option<f32> {
+    if before is .None && dx.abs() < SHAKE { return .None }
+    let from: f32 = if on { 1.0 } else { 0.0 }
+    .Some(std.num.clamp<f32>(from + dx / (TRACK_W - THUMB - RIM * 2.0 - HELD_LONG), 0.0, 1.0))
+}
+
+/// Whether letting go flips the switch: a click on it does, and so does a drag past the middle.
+pub fn flips(on: bool, at: Option<f32>, inside: bool) -> bool { if at is .Some(p) { (p > 0.5) != on } else { inside } }
+
+/// The one fill of a list, under the line it belongs to. When another line has it next, it travels there.
+pub fn glider(mut v: ui.View<Msg>, list: str, part: str, fill: ui.Color, radius: f32, pace: motion.Token, room: ui.Insets) {
+    v.row(part, ui.Box { h: .Fill, pad: room }) { mut v =>
+        v.decorative()
+        v.rect("fill", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(fill), radius, fade_enter: true, fade_exit: true, transition: .Curve(pace.enter) }) })
+        v.shared("${list} ${part}")
+    }
+}
+
+/// The fills under a line of the list called `list`: what is chosen has its own, and the pointer's never covers that.
+pub fn under(mut v: ui.View<Msg>, l: Look, list: str, on: bool, over: bool, radius: f32, room: ui.Insets) {
+    if on { glider(mut v, list, "on", l.pick, radius, EASY, room) } else if over { glider(mut v, list, "over", l.hush, radius, QUICK, room) }
+}
+
+/// What a button wears. The button itself is only its words and what it answers to, over a `skin`.
+pub fn unworn() -> ui.Style { ui.Style { font: face(0.0, 0), bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() } }
+
+/// The surface of the button called `id`, which gives by a point all around while it is held. The ring of the keyboard goes around it.
+pub fn skin(mut v: ui.View<Msg>, l: Look, id: ui.Id, st: ui.Style) {
+    let give = v.spring("give", if l.hand.down == id { 1.0 } else { 0.0 }, QUICK)
+    v.row("skin", ui.Box { h: .Fill, pad: ui.Insets.all(give) }) { mut v =>
+        v.decorative()
+        v.rect("fill", ui.Box { h: .Fill, style: v.style(ui.Style { inherit_hover: true, focus_for: id, ..st }) })
+    }
+}
