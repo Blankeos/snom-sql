@@ -1,0 +1,75 @@
+namespace snom
+
+priv fn pixel(s: Picture, x: u64, y: u64) -> (u8, u8, u8) { let i = (y * s.w + x) * 4; (s.rgba[i], s.rgba[i + 1], s.rgba[i + 2]) }
+
+test "the outline of the world unpacks to what was packed" {
+    let l = Land.open()
+    assert l.rings.len() == 5275 && l.xy.len() == 161184 * 2 && l.ponds.len() == 453 && l.lakes.len() == 32292 * 2
+    // Iloilo is on land, the middle of the Atlantic is not, and Lake Victoria is a lake.
+    let a = Atlas { col: 0 }
+    let look = ground_at(l, a, 122.45, 10.85)
+    assert look == (10u8, 20u8, 30u8)
+    assert ground_at(l, a, -33.3, 31.3) == (255u8, 255u8, 255u8)
+    assert ground_at(l, a, 33.1, -1.2) == (255u8, 255u8, 255u8)
+}
+
+/// The colour of a place on an empty map.
+priv fn ground_at(l: Land, a: Atlas, lon: f64, lat: f64) -> (u8, u8, u8) {
+    let (x, y) = world_place(lon, lat)
+    let c = Canvas { view: MapView { x, y, scale: 40000.0 }, w: 41, h: 41, sea: 0xFFFFFF, land: 0x0A141E, grid: 0xFF0000 }
+    let s = Picture.new(41, 41)
+    paint_map(mut s, l, a, c)
+    pixel(s, 20, 20)
+}
+
+test "areas fill, holes stay open, and edges are smooth" {
+    let s = Picture.new(40, 40)
+    s.wash(0)
+    let ring: Vec<(f64, f64)> = [(10.0, 10.0), (30.0, 10.0), (30.0, 30.0), (10.0, 30.0)]
+    for i in 0..4u64 { let (a, b) = (ring[i], ring[(i + 1) % 4]); s.side(a.0, a.1, b.0, b.1) }
+    s.fill(0xFFFFFF, 256)
+    assert pixel(s, 9, 20) == (0u8, 0u8, 0u8) && pixel(s, 10, 20).0 > 250 && pixel(s, 29, 29).0 > 250 && pixel(s, 30, 20) == (0u8, 0u8, 0u8)
+    // Half a pixel is half as bright, and a shape far larger than the picture fills it all.
+    s.wash(0)
+    s.side(-1.0e9, -1.0e9, 20.5, -1.0e9)
+    s.side(20.5, -1.0e9, 20.5, 1.0e9)
+    s.side(20.5, 1.0e9, -1.0e9, 1.0e9)
+    s.side(-1.0e9, 1.0e9, -1.0e9, -1.0e9)
+    s.fill(0xFFFFFF, 256)
+    assert pixel(s, 0, 0).0 > 250 && pixel(s, 19, 39).0 > 250 && pixel(s, 21, 5).0 == 0
+    let half = pixel(s, 20, 20).0
+    assert half > 120 && half < 136
+}
+
+test "a click finds what is under it" {
+    let a = Atlas { col: 0 }
+    a.add(7, read_wkt("POLYGON((0 0,10 0,10 10,0 10,0 0),(4 4,6 4,6 6,4 6,4 4))")?)
+    a.add(8, read_wkt("POLYGON((1 1,3 1,3 3,1 3,1 1))")?)
+    a.add(9, read_wkt("LINESTRING(20 0,30 0)")?)
+    a.add(10, read_wkt("POINT(5 5)")?)
+    assert a.hit(8.0, -8.0, 0.2) == .Some(7) && a.hit(2.0, -2.0, 0.2) == .Some(8) && a.hit(25.0, 0.1, 0.2) == .Some(9)
+    assert a.hit(5.0, -5.1, 0.2) == .Some(10) && a.hit(5.5, -5.5, 0.2) is .None && a.hit(50.0, 50.0, 0.2) is .None
+}
+
+test "strange shapes and views never stop the painter" {
+    let a = Atlas { col: 0 }
+    a.add(0, read_wkt("LINESTRING(-1e300 -1e300,1e300 1e300)")?)
+    a.add(1, read_wkt("POLYGON((0 0,1e200 0,1e200 1e200,0 0))")?)
+    a.add(2, read_wkt("POINT(1e-300 0)")?)
+    let l = Land {}
+    for scale in [1.0e-300f64, 1.0, 1.0e12] {
+        let s = Picture.new(50, 30)
+        paint_map(mut s, l, a, Canvas { view: MapView { x: 0.0, y: 0.0, scale }.kept(50.0, 30.0, true), w: 50, h: 30, picked: .Some(1) })
+    }
+    let v = view_of_box(a.bounds() ?? (0.0, 0.0, 0.0, 0.0), 50.0, 30.0, true)
+    assert v.scale > 0.0 && grid_lines(v, 50.0, 30.0, true).len() < 90
+}
+
+test "round numbers on the grid" {
+    let (x, y) = world_place(122.56, 10.72)
+    let says: Vec<str> = []
+    for l in grid_lines(MapView { x, y, scale: 512.0 * 128.0 }, 600.0, 400.0, false) { says.push(l.says.clone()) }
+    assert says.any({ s => s == "122° E" }) && says.any({ s => s == "11° N" })
+    let (wide, word) = scale_mark(MapView { x, y, scale: 512.0 * 128.0 })
+    assert word == "50 km" && wide > 60.0 && wide < 160.0
+}
