@@ -1285,7 +1285,7 @@ pub fn Db.ora_things(mut d: Db) -> Vec<Thing> needs { Line } fails { Fault } {
 }
 
 /// The type of a column, from the system views.
-priv const ORA_TYPE: str = "CASE WHEN c.data_type IN ('VARCHAR2', 'CHAR') THEN c.data_type || '(' || CASE c.char_used WHEN 'C' THEN c.char_length || ' CHAR' ELSE TO_CHAR(c.data_length) END || ')' WHEN c.data_type IN ('NVARCHAR2', 'NCHAR') THEN c.data_type || '(' || c.char_length || ')' WHEN c.data_type = 'RAW' THEN 'RAW(' || c.data_length || ')' WHEN c.data_type = 'FLOAT' THEN 'FLOAT(' || c.data_precision || ')' WHEN c.data_type = 'NUMBER' AND c.data_scale IS NOT NULL AND c.data_precision IS NULL THEN 'NUMBER(*,' || c.data_scale || ')' WHEN c.data_type = 'NUMBER' AND c.data_precision IS NOT NULL THEN 'NUMBER(' || c.data_precision || CASE WHEN c.data_scale <> 0 THEN ',' || c.data_scale END || ')' ELSE c.data_type END"
+pub const ORA_TYPE: str = "CASE WHEN c.data_type IN ('VARCHAR2', 'CHAR') THEN c.data_type || '(' || CASE c.char_used WHEN 'C' THEN c.char_length || ' CHAR' ELSE TO_CHAR(c.data_length) END || ')' WHEN c.data_type IN ('NVARCHAR2', 'NCHAR') THEN c.data_type || '(' || c.char_length || ')' WHEN c.data_type = 'RAW' THEN 'RAW(' || c.data_length || ')' WHEN c.data_type = 'FLOAT' THEN 'FLOAT(' || c.data_precision || ')' WHEN c.data_type = 'NUMBER' AND c.data_scale IS NOT NULL AND c.data_precision IS NULL THEN 'NUMBER(*,' || c.data_scale || ')' WHEN c.data_type = 'NUMBER' AND c.data_precision IS NOT NULL THEN 'NUMBER(' || c.data_precision || CASE WHEN c.data_scale <> 0 THEN ',' || c.data_scale END || ')' ELSE c.data_type END"
 
 pub fn Db.ora_shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault } {
     let s = Shape { thing: t.clone() }
