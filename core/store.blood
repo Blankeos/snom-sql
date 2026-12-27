@@ -44,6 +44,8 @@ pub struct Store {
     kept: Vec<Kept> = []
     past: Vec<Past> = []
     desks: Vec<Desk> = []
+    /// Marks of the backups made here, so that others can be told apart.
+    made: Vec<str> = []
 }
 
 priv const PAST_KEPT: u64 = 3000
@@ -68,6 +70,8 @@ pub fn Store.open(folder: str) -> Store needs { std.sys.Fs } {
     s.kept = try { std.json.decode(text)? } catch { std.json.Bad { .. } => { put_aside(folder, "queries.json", text); [] } }
     text = read_file(folder, "tabs.json")
     s.desks = try { std.json.decode(text)? } catch { std.json.Bad { .. } => [] }
+    text = read_file(folder, "backups.json")
+    s.made = try { std.json.decode(text)? } catch { std.json.Bad { .. } => [] }
     for line in read_file(folder, "history.jsonl").split("\n") {
         if line.len() == 0 { continue }
         let one: Option<Past> = try { .Some(std.json.decode(line)?) } catch { std.json.Bad { .. } => .None }
@@ -85,10 +89,18 @@ pub fn Store.save_settings(s: Store) needs { std.sys.Fs } { write_file(s.folder,
 pub fn Store.save_profiles(s: Store) needs { std.sys.Fs } { write_file(s.folder, "connections.json", std.json.encode(s.profiles)) }
 pub fn Store.save_kept(s: Store) needs { std.sys.Fs } { write_file(s.folder, "queries.json", std.json.encode(s.kept)) }
 pub fn Store.save_desks(s: Store) needs { std.sys.Fs } { write_file(s.folder, "tabs.json", std.json.encode(s.desks)) }
+pub fn Store.save_made(s: Store) needs { std.sys.Fs } { write_file(s.folder, "backups.json", std.json.encode(s.made)) }
 pub fn Store.save_past(s: Store) needs { std.sys.Fs } {
     let out: Vec<str> = []
     for p in s.past { out.push(std.json.encode(p)) }
     write_file(s.folder, "history.jsonl", std.text.join(out, "\n"))
+}
+
+/// Remembers a backup that was made here.
+pub fn Store.made_one(mut s: Store, mark: str) {
+    if s.made.contains(mark.clone()) { return }
+    if s.made.len() >= 1000 { s.made = s.made.view_of()[s.made.len() - 999..].to_vec() }
+    s.made.push(mark.clone())
 }
 
 /// Whether a statement carries a password in its text. Those are not remembered.

@@ -25,6 +25,12 @@ pub enum Job {
     Keep { raw: Vec<u8>, path: str }
     /// Only for the lane that draws.
     Paint { chore: Chore }
+    /// Looks for a database's own programs.
+    FindTools { names: Vec<str> }
+    /// Looks at what a file is. `chosen` says it was picked to be restored.
+    Peek { path: str, chosen: bool }
+    /// Backs up or restores a whole database. `sure` says that what is there may be replaced.
+    Copy { ask: CopyAsk, tool: str, sure: bool }
     Close
 }
 
@@ -49,14 +55,20 @@ pub enum News {
     /// The shapes in rows that are on their way too.
     Chart { to: Ticket, chore: Chore }
     Drawn { drawn: Drawn }
+    Tools { found: Vec<(str, Vec<Tool>)> }
+    Copying { step: CopyStep }
+    /// A restore waits, because the database has things in it.
+    CopyHeld { holds: u64 }
+    Copied { end: CopyEnd }
+    Peeked { path: str, head: FileHead, size: u64, mark: str, chosen: bool }
 }
 
 pub struct Note { lane: u64, news: News }
 
 /// What one lane keeps while its connection lives.
-priv struct Seat { profile: Option<Profile> = .None, password: str = "", asks: str = "", hop: Vec<Hop> = [], db: Vec<Db> = [] }
+pub struct Seat { profile: Option<Profile> = .None, password: str = "", asks: str = "", hop: Vec<Hop> = [], db: Vec<Db> = [] }
 
-pub bundle Tools = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, MacTls, Embedded, SqliteLib, DuckLib, Ssh, Agent }
+pub bundle Tools = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, MacTls, Embedded, SqliteLib, DuckLib, Ssh, Agent, Programs }
 
 /// Serves jobs until told to close.
 pub fn lane(id: u64, jobs: std.sync.Channel<Job>, out: std.sync.Channel<Note>) needs { Tools } {
@@ -70,13 +82,16 @@ pub fn lane(id: u64, jobs: std.sync.Channel<Job>, out: std.sync.Channel<Note>) n
         if job is .Errand { errand } { provide { Stop.On(id), Way.Direct } { run_errand(id, errand, out) }; continue }
         if job is .Keep { raw, path } { keep_bytes(id, raw, path, out); continue }
         if job is .FindAgents { send_news(out, id, .Agents { found: find_agents() }); continue }
+        if job is .FindTools { names } { let found: Vec<(str, Vec<Tool>)> = []; for n in names { found.push((n.clone(), find_tools(n))) }; send_news(out, id, .Tools { found }); continue }
+        if job is .Peek { path, chosen } { send_news(out, id, .Peeked { path: path.clone(), head: peek_file(path), size: file_size(path), mark: file_mark(path), chosen }); continue }
+        if job is .Copy { ask, tool, sure } { provide { Stop.On(id) } { seat.carry(id, ask, tool, sure, out) }; continue }
         provide { Stop.On(id) } { seat.take(id, job, out) }
     }
     provide { Stop.Never, Way.Direct } { for d in move seat.db { d.close() } }
     for h in move seat.hop { Ssh.stop(h.h) }
 }
 
-priv fn Seat.shut(mut s: Seat) needs { Tools } {
+pub fn Seat.shut(mut s: Seat) needs { Tools } {
     provide { Stop.Never, Way.Direct } { for d in move std.mem.take(mut s.db) { d.close() } }
     for h in move std.mem.take(mut s.hop) { Ssh.stop(h.h) }
 }
@@ -84,7 +99,7 @@ priv fn Seat.shut(mut s: Seat) needs { Tools } {
 pub fn send_news(out: std.sync.Channel<Note>, lane: u64, move news: News) { let _ = out.send(Note { lane, news }) }
 
 /// Connects when there is no connection, through ssh when the profile says so.
-priv fn Seat.ready(mut s: Seat) needs { Tools, Stop } fails { Fault } {
+pub fn Seat.ready(mut s: Seat) needs { Tools, Stop } fails { Fault } {
     if !s.db.is_empty() { return }
     let .Some(p) = s.profile else { fail Fault.lost("Not connected") }
     if p.tunnel.on && !p.engine.traits().file {

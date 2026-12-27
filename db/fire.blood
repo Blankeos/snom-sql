@@ -98,6 +98,9 @@ pub fn FireDb.close(move d: FireDb) needs { Line } {
 }
 
 /// Names are kept in capitals unless they were quoted.
+/// Deletes the database this is connected to.
+pub fn FireDb.drop_all(mut d: FireDb) needs { Line } fails { Fault } { let _ = d.ask(81, [d.db])? }
+
 priv fn fire_user(name: str) -> str {
     let n = if name.len() > 0 { name.clone() } else { "SYSDBA" }
     if n.len() > 2 && n.starts_with("\"") && n.ends_with("\"") { return "${n[1..n.len() - 1]}" }

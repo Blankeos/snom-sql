@@ -1,0 +1,12 @@
+db.people.insertMany([{_id:1,name:'Ünïcödé 🐘 \'"$x',big:Long('9223372036854775807'),d:NumberDecimal('1234567890.123456789012345678901234'),b:BinData(0,'AP8nCg=='),ts:new Date(0),r:/a.b/i,n:null,l:[1,[2,{a:NumberInt(3)}]]},{_id:2,name:null,f:NaN,i:-Infinity,t:Timestamp(5,1),u:UUID('00000000-0000-0000-0000-000000000001')}]);
+db.people.insertMany([...Array(1500).keys()].map(i=>({_id:i+3,name:'n'+i})));
+db.people.createIndex({name:1},{name:'low',partialFilterExpression:{_id:{$gt:5}}});
+db.people.createIndex({name:'text'});
+db.createCollection('capped one',{capped:true,size:4096,max:10});
+db.getCollection('capped one').insertOne({_id:1});
+db.createCollection('strict',{validator:{$jsonSchema:{required:['a']}}});
+db.getCollection('-odd *x').insertOne({_id:1,'a b':1});
+db.createCollection('empty_one');
+db.createCollection('times',{timeseries:{timeField:'t',metaField:'m'}});
+db.times.insertMany([{_id:1,t:new Date(1000),m:1,v:2},{_id:2,t:new Date(2000),m:1,v:3}]);
+db.createView('v','people',[{$match:{_id:{$lt:10}}}]);

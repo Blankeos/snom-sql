@@ -1,0 +1,591 @@
+/// Backing up and restoring whole databases, on a lane of its own so the rest of the app stays free. Either
+/// one of the database's own programs does it, watched from here, or the app's own connection does.
+namespace snom
+
+pub shareable extern service Programs {
+    fn find(name: [u8], mut out: [u8]) -> u64 = "snom_tool_find"
+    fn start(words: [u8], env: [u8], folder: [u8], from: [u8], to: [u8]) -> u64 = "snom_tool_start"
+    fn poll(h: u64) -> u64 = "snom_tool_poll"
+    fn at(h: u64) -> u64 = "snom_tool_at"
+    fn said(h: u64) -> u64 = "snom_tool_said"
+    fn log(h: u64, mut out: [u8]) -> u64 = "snom_tool_log"
+    fn end(h: u64) = "snom_tool_end"
+    fn peek(path: [u8], mut out: [u8]) -> u64 = "snom_tool_peek"
+    fn room(mut out: [u8]) -> u64 = "snom_tool_room"
+    fn clear(path: [u8]) = "snom_tool_clear"
+}
+
+/// How far a copy is.
+@derive(Eq, Show)
+pub struct CopyStep {
+    /// The table being copied.
+    now: str = ""
+    /// Tables begun, of how many. 0 when that is not known.
+    done: u64 = 0
+    total: u64 = 0
+    /// Bytes written, or read, and of how many when that is known.
+    bytes: u64 = 0
+    size: u64 = 0
+    /// The last of what the program printed.
+    log: str = ""
+    /// The command that runs, without its password.
+    command: str = ""
+}
+
+/// How a copy ended.
+@derive(Eq, Show)
+pub struct CopyEnd { restore: bool, path: str, into: str = "", bytes: u64 = 0, rows: u64 = 0, took_ns: u64 = 0, note: str = "", fault: Option<Fault> = .None, log: str = "", mark: str = "" }
+
+/// Tells the window how it goes, no more than ten times a second.
+pub struct Teller { lane: u64, step: CopyStep = CopyStep {}, note: str = "", rows: u64 = 0, last: u64 = 0, began: u64 = 0 }
+
+pub fn Teller.tell(mut t: Teller, out: std.sync.Channel<Note>, now: bool) needs { std.sys.Clock } {
+    let at = std.sys.Clock.now()
+    if !now && at < t.last + 100_000_000 { return }
+    t.last = at
+    // Some programs name more things than there are tables.
+    if t.step.total > 0 && t.step.done > t.step.total { t.step.done = t.step.total }
+    send_news(out, t.lane, .Copying { step: t.step.clone() })
+}
+
+/// The next table begins.
+pub fn Teller.next(mut t: Teller, out: std.sync.Channel<Note>, name: str) needs { std.sys.Clock } { t.step.now = name.clone(); t.step.done += 1; t.tell(out, false) }
+
+/// An answer in a buffer of C's, as text.
+priv fn text_from(n: u64, b: Vec<u8>) -> str { std.text.from_utf8_lossy(b.view_of()[0..std.num.min<u64>(n, b.len())]) }
+
+/// Words for C, each ended by a zero byte.
+priv fn zeros(words: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for w in words { let b: [u8] = w; for c in b { if c != 0 { out.push(c) } }; out.push(0) }
+    out
+}
+
+/// The first bytes of a file, read as what it is.
+pub fn peek_file(path: str) -> FileHead needs { Programs } {
+    let b: Vec<u8> = Vec.filled(HEAD_MOST, 0u8)
+    let n = { let into: [u8] = b.slice_mut(0, HEAD_MOST); Programs.peek(path, mut into) }
+    if n < 2 { return FileHead {} }
+    read_file_head(b.view_of()[1..n], b[0] == 1)
+}
+
+/// What tells one file from another: how long it is, and a sum of its beginning and its end.
+pub fn file_mark(path: str) -> str needs { std.sys.Fs } {
+    let size = file_size(path)
+    let b = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        let _ = std.sys.Fs.read_at(fd, 0, 65536, mut b) ?? 0
+        let _ = std.sys.Fs.read_at(fd, if size > 65536 { size - 65536 } else { 0 }, 65536, mut b) ?? 0
+        std.sys.Fs.close(move fd)?
+    } catch { std.sys.IoError { .. } => return "" }
+    "${size}-${std.enc.hex_str(std.crypto.sha256(b.view_of()))}"
+}
+
+/// Runs a small program to its end and gives back what it printed.
+priv fn hear_tool(words: Vec<str>, wait_ms: u64) -> str needs { Programs, std.sys.Clock } {
+    let h = Programs.start(zeros(words).view_of(), "", "/", "", "")
+    if h == 0 { return "" }
+    let until = std.sys.Clock.now() + wait_ms * 1_000_000
+    while Programs.poll(h) == 0 && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(5)) }
+    let b: Vec<u8> = Vec.filled(4096, 0u8)
+    let n = { let into: [u8] = b.slice_mut(0, 4096); Programs.log(h, mut into) }
+    Programs.end(h)
+    text_from(n, b)
+}
+
+/// Every copy of a program on this Mac, with its version.
+pub fn find_tools(name: str) -> Vec<Tool> needs { Programs, std.sys.Clock } {
+    let out: Vec<Tool> = []
+    if name.len() == 0 { return out }
+    let b: Vec<u8> = Vec.filled(16384, 0u8)
+    let n = { let into: [u8] = b.slice_mut(0, 16384); Programs.find(name, mut into) }
+    for path in text_from(n, b).split("\n") {
+        if path.len() == 0 { continue }
+        let said = hear_tool([path.clone(), match name { "gbak" => "-z", "sqlpackage" => "/version", _ => "--version" }], 30000)
+        let v = version_of(said)
+        // A program that cannot even say its version is broken, or something else.
+        if v.len() == 0 { continue }
+        let (major, minor) = numbers_of(v)
+        out.push(Tool { path: path.clone(), version: v, major, minor })
+    }
+    out
+}
+
+/// Writes a new file that nobody else can read.
+priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    let r: Option<std.sys.IoError> = try { std.sys.Fs.write_all(fd, bytes_of(text).view_of())?; .None } catch { e => .Some(e) }
+    std.sys.Fs.close(move fd)?
+    if r is .Some(e) { fail e }
+}
+
+/// Runs a program to its end, telling how it goes. Fails with its own reason.
+priv fn run_tool(r: Run, name: str, room: str, watch: str, out: std.sync.Channel<Note>, mut t: Teller) needs { Tools, Stop } fails { Fault } {
+    for f in r.files { try { write_private(std.path.join(room, f.0), f.1)? } catch { std.sys.IoError { .. } => fail Fault.of("The private file for the password could not be written") } }
+    let word = std.enc.hex_str((try { std.sys.Random.bytes(12)? } catch { _ => fail Fault.of("No random numbers") }).view_of())
+    // Looking a file over is not what somebody asked for.
+    if name != "gzip" && t.step.now != "Reading it back" { t.step.command = r.shown() }
+    let words: Vec<str> = [r.tool.clone()]
+    for a in r.args { words.push(a.replace("{room}", room).replace("{word}", word)) }
+    let env: Vec<str> = []
+    for e in r.env { env.push("${e.0}=${e.1.replace("{room}", room)}") }
+    if r.input.len() > 0 { t.step.size = file_size(r.input) }
+    let h = Programs.start(zeros(words).view_of(), zeros(env).view_of(), if r.folder.len() > 0 { r.folder } else { room }, r.input, r.output)
+    if h == 0 { fail Fault { text: "${name} could not be started", hint: if r.output.len() > 0 { "Is the folder there, and may you write to it? ${r.folder}" } else { r.tool.clone() } } }
+    defer Programs.end(h)
+    let seen: u64 = 0
+    let tail = ""
+    let b: Vec<u8> = Vec.filled(65536, 0u8)
+    loop {
+        let code = Programs.poll(h)
+        let said = Programs.said(h)
+        if said > seen {
+            let n = { let into: [u8] = b.slice_mut(0, 65536); Programs.log(h, mut into) }
+            let fresh = std.num.min<u64>(said - seen, n)
+            seen = said
+            let text = "${tail}${std.text.from_utf8_lossy(b.view_of()[n - fresh..n])}"
+            t.step.log = std.text.from_utf8_lossy(b.view_of()[n - std.num.min<u64>(n, 6000)..n])
+            let lines = text.split("\n")
+            for i in 0..lines.len() {
+                if i + 1 == lines.len() && code == 0 { break }
+                let s = step_of(lines[i])
+                if s.len() > 0 && s != t.step.now { t.step.now = s; t.step.done += 1 }
+            }
+            tail = if code == 0 && !lines.is_empty() { "${lines[lines.len() - 1]}" } else { "" }
+        }
+        if r.input.len() > 0 { t.step.bytes = Programs.at(h) } else if watch.len() > 0 { t.step.bytes = file_size(watch) }
+        if code != 0 {
+            t.tell(out, true)
+            if code == 256 { return }
+            let n = { let into: [u8] = b.slice_mut(0, 65536); Programs.log(h, mut into) }
+            fail tool_fault(name, text_from(n, b), code)
+        }
+        if Stop.asked() { fail Fault { text: "Stopped" } }
+        t.tell(out, false)
+        std.sys.Clock.sleep(std.time.millis(40))
+    }
+}
+
+pub fn file_size(path: str) -> u64 needs { std.sys.Fs } {
+    let s = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return 0 }
+    s.len
+}
+
+priv fn folder_of(path: str) -> str { if cut_last(path, "/") is .Some((a, _)) && a.len() > 0 { a.clone() } else { "/" } }
+
+priv fn write_fault(e: std.sys.IoError, folder: str) -> Fault {
+    match e.kind {
+        .Denied => Fault { text: "This folder cannot be written to", hint: folder.clone() }
+        .NotFound => Fault { text: "This folder is not there", hint: folder.clone() }
+        .Other { code } => if code == std.os.ENOSPC { Fault { text: "The disk is full", hint: "Make some room, or save to another disk." } } else if code == std.os.EROFS { Fault { text: "This disk cannot be written to", hint: folder.clone() } } else { Fault { text: "The file could not be written (${code})", hint: folder.clone() } }
+        _ => Fault { text: "The file could not be written", hint: folder.clone() }
+    }
+}
+
+/// Does one backup or restore, and says how it ended. Whatever happens, what is unfinished goes.
+pub fn Seat.carry(mut s: Seat, id: u64, ask: CopyAsk, tool: str, sure: bool, out: std.sync.Channel<Note>) needs { Tools, Stop } {
+    let t = Teller { lane: id, began: std.sys.Clock.now() }
+    let end = CopyEnd { restore: ask.restore, path: ask.path.clone(), into: ask.into.clone() }
+    let room_b: Vec<u8> = Vec.filled(1024, 0u8)
+    let n = { let into: [u8] = room_b.slice_mut(0, 1024); Programs.room(mut into) }
+    let room = text_from(n, room_b)
+    if n == 0 { end.fault = .Some(Fault.of("A private folder could not be made")); send_news(out, id, .Copied { end }); return }
+    let held = false
+    try { if ask.restore { held = s.restore(ask, tool, sure, room, out, mut t, mut end)? } else { s.backup(ask, tool, room, out, mut t, mut end)? } } catch { f => end.fault = .Some(f) }
+    Programs.clear(room)
+    if held { return }
+    end.took_ns = std.sys.Clock.now() - t.began
+    end.log = t.step.log.clone()
+    end.rows = t.rows
+    if t.note.len() > 0 { end.note = t.note.clone() }
+    send_news(out, id, .Copied { end })
+}
+
+pub fn Seat.door(s: Seat) -> Door fails { Fault } {
+    let .Some(p) = s.profile else { fail Fault.lost("Not connected") }
+    Door { profile: p.clone(), password: s.password.clone(), hop: if s.hop.is_empty() { 0 } else { s.hop[0].port } }
+}
+
+pub fn Seat.backup(mut s: Seat, ask: CopyAsk, tool: str, room: str, out: std.sync.Channel<Note>, mut t: Teller, mut end: CopyEnd) needs { Tools, Stop } fails { Fault } {
+    let folder = folder_of(ask.path)
+    let part = ".snom-${std.enc.hex_str((try { std.sys.Random.bytes(6)? } catch { _ => fail Fault.of("No random numbers") }).view_of())}.part${if ask.kind is .Bacpac { ".bacpac" } else { "" }}"
+    let file = std.path.join(folder, part)
+    // Trying first gives a better reason than a program would.
+    let fd = try { std.sys.Fs.open(file, .CreateNew)? } catch { e => fail write_fault(e, folder) }
+    std.sys.Fs.close(move fd) ?? ()
+    std.sys.Fs.remove(file) ?? ()
+    let done = false
+    defer { if !done { std.sys.Fs.remove(file) ?? () } }
+    // DuckDB writes a second file next to it while it works.
+    defer { std.sys.Fs.remove("${file}.wal") ?? () }
+    let .Some(p) = s.profile else { fail Fault.lost("Not connected") }
+    let own = tool.len() == 0
+    if own || !p.engine.traits().file { s.ready()? }
+    if own {
+        let port: u16 = if s.hop.is_empty() { 0 } else { s.hop[0].port }
+        provide { Way.Tunnel(port) } { s.db[0].copy_out(ask, file, out, mut t)? }
+    } else {
+        let d = s.door()?
+        d.profile.path = full_path(d.profile.path)
+        if p.engine is .Postgres && !ask.tables.is_empty() && !(ask.part is .Rows) { let port = d.hop; provide { Way.Tunnel(port) } { s.db[0].pg_loose(ask)? } }
+        t.step.total = ask.rest.len()
+        if !p.engine.traits().file && !(p.engine is .Redis | .Firebird) {
+            let port = d.hop
+            let things = provide { Way.Tunnel(port) } { s.db[0].things() ?? [] }
+            t.step.total = 0
+            for x in things { if x.sort is .Table | .Collection && !(ask.rest.any { r => r.name == x.name && r.schema == x.schema }) { t.step.total += 1 } }
+        } else { t.step.total = 0 }
+        try { run_tool(plan_run(d, ask, tool, folder, part)?, std.path.file_name(tool) ?? tool.clone(), room, file, out, mut t)? }
+        // Not every program says that the disk was the reason.
+        catch { f => { if f.text != "Stopped" { has_room(folder)? }; fail f } }
+        if ask.kind is .LiteText && ask.part is .Both { lite_whole(file)? }
+        if ask.kind is .LiteText && !(ask.part is .Rows) {
+            // Some numbers it writes it cannot read again, so this is the only way to know. An empty name is a database that is thrown away.
+            t.step.now = "Reading it back"
+            t.tell(out, true)
+            try { run_tool(Run { tool: tool.clone(), folder: folder.clone(), input: file.clone(), args: ["-batch", "-bail", "-safe", "-init", "/dev/null", ""] }, "sqlite3", room, "", out, mut t)? }
+            catch { f => fail Fault { text: "SQLite cannot read back the text it wrote", hint: "${f.text}\nChoose the SQLite file format instead. That one holds everything." } }
+        }
+    }
+    if Stop.asked() { fail Fault { text: "Stopped" } }
+    // A program can end well with half a file, for one when the disk was full. So the file itself is asked.
+    t.step.now = "Checking the file"
+    t.tell(out, true)
+    let look = CopyAsk { path: file.clone(), head: peek_file(file), kind: ask.kind }
+    if look.head.kind != ask.kind { has_room(folder)?; fail Fault { text: "The file is not whole", hint: "The program ended well but wrote something else." } }
+    whole_text(look)?
+    if ask.kind is .Archive { try { whole_archive(file, room, out, mut t)? } catch { f => { has_room(folder)?; fail f } } }
+    let size = file_size(file)
+    if size == 0 { fail Fault { text: "Nothing was written", hint: "The program ended well but left no file." } }
+    try { std.sys.Fs.rename(file, ask.path)? } catch { e => fail write_fault(e, folder) }
+    done = true
+    end.bytes = size
+    end.mark = file_mark(ask.path)
+}
+
+/// `sqlite3` ends well even when it had to give up. Its last line says which it was.
+priv fn lite_whole(file: str) needs { std.sys.Fs } fails { Fault } {
+    if !last_words(file).trim().ends_with("COMMIT;") { fail Fault { text: "SQLite could not read the whole database", hint: "It may be damaged. The command sqlite3 has .recover for that." } }
+}
+
+/// The end of a file.
+priv fn last_words(file: str) -> str needs { std.sys.Fs } {
+    let size = file_size(file)
+    let last = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Fs.open(file, .Read)?
+        let _ = std.sys.Fs.read_at(fd, if size > 400 { size - 400 } else { 0 }, 400, mut last) ?? 0
+        std.sys.Fs.close(move fd)?
+    } catch { std.sys.IoError { .. } => return "" }
+    std.text.from_utf8_lossy(last.view_of())
+}
+
+/// These programs end their text with a line that says so. Without it the file is only a part.
+priv fn whole_text(ask: CopyAsk) needs { std.sys.Fs } fails { Fault } {
+    if ask.head.ends.len() > 0 && !last_words(ask.path).contains(ask.head.ends) { fail Fault { text: "This file stops early", hint: "Its last line is missing, so it is only a part of a backup." } }
+}
+
+/// A file with only rows needs tables to put them in.
+priv fn needs_tables(f: Fault, e: Engine) -> Fault {
+    let low = std.text.ascii_lower_str(f.text).clone()
+    if !(low.contains("no such table") || low.contains("doesn't exist") || low.contains("does not exist")) { return f.clone() }
+    let more = if e.traits().file { "If the file only holds rows, run it with sqlite3 on a file that has the tables." } else { "If the file only holds rows, restore it into a database that has the tables." }
+    Fault { hint: "${f.hint}${if f.hint.len() > 0 { "\n" } else { "" }}${more}", ..f.clone() }
+}
+
+/// Fails when a folder's disk has less than a megabyte left.
+priv fn has_room(folder: str) needs { std.sys.Fs } fails { Fault } {
+    let file = std.path.join(folder, ".snom-room.part")
+    let r: Option<Fault> = try {
+        let s = Sink.open(file)?
+        let some: Vec<u8> = Vec.filled(1_000_000, 0u8)
+        let w: Option<Fault> = try { s.put(some.view_of())?; s.flush()?; .None } catch { f => .Some(f) }
+        s.close()
+        w
+    } catch { f => .Some(f) }
+    std.sys.Fs.remove(file) ?? ()
+    if r is .Some(f) { fail f }
+}
+
+/// A packed file ends with a sum of everything in it.
+priv fn whole_archive(file: str, room: str, out: std.sync.Channel<Note>, mut t: Teller) needs { Tools, Stop } fails { Fault } {
+    run_tool(Run { tool: "/usr/bin/gzip", args: ["-t"], input: file.clone() }, "gzip", room, "", out, mut t) catch { f => fail Fault { text: if f.text == "Stopped" { f.text.clone() } else { "This file stops early" }, hint: if f.text == "Stopped" { "" } else { "It is only a part of a backup." } } }
+}
+
+/// DuckDB opens a file that is cut short, and only fails when it reads what is missing. Its head says how long it is.
+priv fn whole_duck(file: str) needs { std.sys.Fs } fails { Fault } {
+    let b = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Fs.open(file, .Read)?
+        let _ = std.sys.Fs.read_at(fd, 0, 12288, mut b) ?? 0
+        std.sys.Fs.close(move fd)?
+    } catch { std.sys.IoError { .. } => return }
+    if file_size(file) < duck_size(b.view_of()) { fail Fault { text: "This file stops early", hint: "It is only a part of a database." } }
+}
+
+/// A table that points at one that is left out could not be restored, so that is said before it is too late.
+priv fn Db.pg_loose(mut d: Db, ask: CopyAsk) needs { Line } fails { Fault } {
+    let r = d.run("SELECT a.nspname, x.relname, b.nspname, y.relname FROM pg_constraint c JOIN pg_class x ON x.oid = c.conrelid JOIN pg_namespace a ON a.oid = x.relnamespace JOIN pg_class y ON y.oid = c.confrelid JOIN pg_namespace b ON b.oid = y.relnamespace WHERE c.contype = 'f' AND x.oid <> y.oid", [], 0)?
+    let names: Vec<str> = []
+    let first = ""
+    for i in 0..r.rows.count() {
+        let (schema, name, to_schema, to) = (r.rows.cell(i, 0), r.rows.cell(i, 1), r.rows.cell(i, 2), r.rows.cell(i, 3))
+        if !(ask.tables.any { x => x.schema == schema && x.name == name }) || (ask.tables.any { x => x.schema == to_schema && x.name == to }) || names.contains(to.clone()) { continue }
+        if first.len() == 0 { first = name.clone() }
+        names.push(to.clone())
+    }
+    if !names.is_empty() { fail Fault { text: "${first} points at ${std.text.join(names, ", ")}", hint: "Choose ${if names.len() == 1 { "that table" } else { "those tables" }} too. Without ${if names.len() == 1 { "it" } else { "them" }} the backup could not be restored." } }
+}
+
+// ---- Restoring
+
+/// How many things a database holds. None when there is no such database.
+pub fn Seat.holds(mut s: Seat, into: str) -> Option<u64> needs { Tools, Stop } fails { Fault } {
+    let .Some(p) = s.profile else { fail Fault.lost("Not connected") }
+    let port: u16 = if s.hop.is_empty() { 0 } else { s.hop[0].port }
+    provide { Way.Tunnel(port) } {
+        let all = s.db[0].databases()?
+        // Redis always has its databases, and only the keys count.
+        if p.engine is .Redis { return .Some(s.db[0].redis_keys(into)?) }
+        if p.engine is .Oracle { return .Some(whole(s.db[0].word("SELECT count(*) FROM user_objects")?) ?? 0) }
+        // The one that is connected to is there, whether it is listed or not.
+        if p.engine.traits().databases && into != p.database && !all.contains(into.clone()) { return .None }
+        if into == p.database || !p.engine.traits().databases { return .Some(s.db[0].things()?.len()) }
+        let q = p.clone()
+        q.database = into.clone()
+        let d = Db.open(q, s.password)?
+        let n = try { d.things()?.len() } catch { f => { d.close(); fail f } }
+        d.close()
+        .Some(n)
+    }
+}
+
+/// True when it waits for somebody to say that what is there may go.
+pub fn Seat.restore(mut s: Seat, ask: CopyAsk, tool: str, sure: bool, room: str, out: std.sync.Channel<Note>, mut t: Teller, mut end: CopyEnd) -> bool needs { Tools, Stop } fails { Fault } {
+    let .Some(p) = s.profile else { fail Fault.lost("Not connected") }
+    if p.read_only { fail Fault.of("This connection is read-only") }
+    if !(std.sys.Fs.exists(ask.path) ?? false) { fail Fault { text: "The file is not there any more", hint: ask.path.clone() } }
+    let e = p.engine
+    if ask.head.kind is .PgText | .MyText && ask.head.picks { fail Fault { text: "This file picks its own database", hint: "It was made with --create or --databases, so it would write there and not into ${ask.into}. Run it with ${ask.kind.tool(e, true)} yourself, or make a backup without that." } }
+    whole_text(ask)?
+    if ask.kind is .Archive && ask.head.packed { t.step.now = "Checking the file"; whole_archive(ask.path, room, out, mut t)?; t.step = CopyStep {} }
+    if ask.kind is .DuckFile { whole_duck(ask.path)? }
+    if ask.kind is .PgText { t.step.now = "Checking the file"; pg_text_ok(ask, out, mut t)?; t.step = CopyStep {} }
+    if ask.kind is .MyText { t.step.now = "Checking the file"; my_text_ok(ask, out, mut t)?; t.step = CopyStep {} }
+    let own = tool.len() == 0
+    let name = std.path.file_name(tool) ?? tool.clone()
+    // A database that is a file becomes a new file.
+    if e.traits().file {
+        if std.sys.Fs.exists(ask.into) ?? false { fail Fault { text: "There is a file with that name already", hint: ask.into.clone() } }
+        let folder = folder_of(ask.into)
+        let part = ".snom-${std.enc.hex_str((try { std.sys.Random.bytes(6)? } catch { _ => fail Fault.of("No random numbers") }).view_of())}.part"
+        let file = std.path.join(folder, part)
+        let fd = try { std.sys.Fs.open(file, .CreateNew)? } catch { x => fail write_fault(x, folder) }
+        std.sys.Fs.close(move fd) ?? ()
+        std.sys.Fs.remove(file) ?? ()
+        let done = false
+        defer { if !done { std.sys.Fs.remove(file) ?? () }; for more in ["-wal", "-shm", "-journal", ".wal"] { std.sys.Fs.remove("${file}${more}") ?? () } }
+        if own { copy_file(ask.path, file, out, mut t)?; duck_opens(file)? }
+        else { try { run_tool(plan_run(Door { profile: p.clone() }, ask, tool, folder, part)?, name, room, file, out, mut t)? } catch { f => fail needs_tables(f, e) } }
+        if Stop.asked() { fail Fault { text: "Stopped" } }
+        try { std.sys.Fs.rename(file, ask.into)? } catch { x => fail write_fault(x, folder) }
+        done = true
+        end.bytes = file_size(ask.into)
+        return false
+    }
+    s.ready()?
+    let fire = e is .Firebird
+    // An account holds the tables of many. Only the file's own matter there, and those are looked at later.
+    let there: Option<u64> = if fire { .None } else if e is .Dynamo { .Some(0) } else { s.holds(ask.into)? }
+    if fire && s.fire_there(ask.into) { fail Fault { text: "There is a database at that place already", hint: ask.into.clone() } }
+    let full = ask.clone()
+    if there is .Some(n) && n > 0 {
+        if !ask.kind.replaces() { fail Fault { text: "${ask.into} already holds ${n} ${if n == 1 { "thing" } else { "things" }}", hint: if e.traits().databases { "This kind of file needs an empty database. Give it another name." } else { "This kind of file needs an empty one. Connect to that, then restore." } } }
+        if !sure { send_news(out, t.lane, .CopyHeld { holds: n }); return true }
+        full = CopyAsk { over: true, ..ask.clone() }
+    }
+    let made = false
+    let port: u16 = if s.hop.is_empty() { 0 } else { s.hop[0].port }
+    if there is .None { provide { Way.Tunnel(port) } { made = s.db[0].make_database(ask.into)? } }
+    try {
+        if own { s.pour(full, port, out, mut t)? }
+        else {
+            let d = s.door()?
+            if ask.kind is .PgDump { t.step.total = pg_list(d, full, tool, room, out, mut t)? }
+            run_tool(plan_run(d, full, tool, room, "")?, name, room, "", out, mut t)?
+        }
+        if Stop.asked() { fail Fault { text: "Stopped" } }
+    } catch {
+        g => {
+            let f = needs_tables(g, e)
+            // What was made for this goes again. It was empty a moment ago and nobody else knows of it.
+            let left = there is .None && !f.text.contains("already exists") && !(try { provide { Stop.Never, Way.Tunnel(port) } { if fire { s.fire_drop(ask.into)? } else { s.fresh_db()?; s.db[0].drop_database(ask.into, made)? } } } catch { Fault { .. } => false })
+            if left { f.hint = "${f.hint}${if f.hint.len() > 0 { "\n" } else { "" }}${ask.into} may be left half filled." }
+            else if own && !(e is .Dynamo) && there is .Some(_) && f.text != "Stopped" { f.hint = "${f.hint}${if f.hint.len() > 0 { "\n" } else { "" }}Some of it may be restored already." }
+            else if there is .Some(n) && n > 0 && !(ask.kind is .PgDump) { f.hint = "${f.hint}${if f.hint.len() > 0 { "\n" } else { "" }}Some of ${ask.into} may be replaced already." }
+            fail f
+        }
+    }
+    end.bytes = file_size(ask.path)
+    false
+}
+
+/// Whether a Firebird server has a database at a path.
+priv fn Seat.fire_there(mut s: Seat, into: str) -> bool needs { Tools, Stop } {
+    let .Some(p) = s.profile else { return false }
+    let q = p.clone()
+    q.database = into.clone()
+    let port: u16 = if s.hop.is_empty() { 0 } else { s.hop[0].port }
+    try { provide { Way.Tunnel(port) } { let d = Db.open(q, s.password)?; d.close() }; true } catch { Fault { .. } => false }
+}
+
+/// A database that a restore left half filled goes, from inside itself.
+priv fn Seat.fire_drop(mut s: Seat, into: str) -> bool needs { Tools, Stop, Way } fails { Fault } {
+    let .Some(p) = s.profile else { return false }
+    let q = p.clone()
+    q.database = into.clone()
+    let d = Db.open(q, s.password)?
+    let wrong: Option<Fault> = try { d.fire[0].drop_all()?; .None } catch { f => .Some(f) }
+    d.close()
+    if wrong is .Some(f) { fail f }
+    true
+}
+
+/// Restores over the app's own connection, to the database that is to be filled.
+priv fn Seat.pour(mut s: Seat, ask: CopyAsk, port: u16, out: std.sync.Channel<Note>, mut t: Teller) needs { Tools, Stop } fails { Fault } {
+    let .Some(p) = s.profile else { fail Fault.lost("Not connected") }
+    // A keyspace is made by the file itself.
+    if ask.into == p.database || !p.engine.traits().databases || ask.kind is .CqlText { provide { Way.Tunnel(port) } { s.db[0].copy_in(ask, out, mut t)? }; return }
+    let q = p.clone()
+    q.database = ask.into.clone()
+    provide { Way.Tunnel(port) } {
+        let d = Db.open(q, s.password)?
+        let wrong: Option<Fault> = try { d.copy_in(ask, out, mut t)?; .None } catch { f => .Some(f) }
+        d.close()
+        if wrong is .Some(f) { fail f }
+    }
+}
+
+/// The connection may have broken while a program ran, or been stopped, so tidying up gets a new one.
+pub fn Seat.fresh_db(mut s: Seat) needs { Tools, Stop } fails { Fault } {
+    provide { Stop.Never, Way.Direct } { for d in move std.mem.take(mut s.db) { d.close() } }
+    s.ready()?
+}
+
+/// Tables named in an archive. When it only holds chosen ones their schemas are made first.
+priv fn pg_list(d: Door, ask: CopyAsk, tool: str, room: str, out: std.sync.Channel<Note>, mut t: Teller) -> u64 needs { Tools, Stop } fails { Fault } {
+    let to = std.path.join(room, "list")
+    run_tool(Run { tool: tool.clone(), args: ["--list", ask.path.clone()], output: to.clone() }, "pg_restore", room, "", out, mut t)?
+    let text = try { std.sys.Fs.read_text(to)? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    let n: u64 = 0
+    for l in text.split("\n") { if l.contains(" TABLE DATA ") { n += 1 } }
+    let _ = d
+    n
+}
+
+priv fn copy_file(from: str, to: str, out: std.sync.Channel<Note>, mut t: Teller) needs { Tools, Stop } fails { Fault } {
+    t.step.size = file_size(from)
+    let a = try { std.sys.Fs.open(from, .Read)? } catch { e => fail Fault { text: Fault.from_io(e).text } }
+    defer { std.sys.Fs.close(move a) ?? () }
+    let b = try { std.sys.Fs.open(to, .CreateNew)? } catch { e => fail write_fault(e, folder_of(to)) }
+    defer { std.sys.Fs.close(move b) ?? () }
+    let part = std.bytes.Bytes.new()
+    while true {
+        if Stop.asked() { fail Fault { text: "Stopped" } }
+        part.clear()
+        let n = try { std.sys.Fs.read_at(a, t.step.bytes, 4_194_304, mut part)? } catch { e => fail Fault { text: Fault.from_io(e).text } }
+        if n == 0 { break }
+        try { std.sys.Fs.write_all(b, part.view_of())? } catch { e => fail write_fault(e, folder_of(to)) }
+        t.step.bytes += n
+        t.tell(out, false)
+    }
+}
+
+priv fn duck_opens(file: str) needs { Tools, Stop } fails { Fault } {
+    let p = Profile.fresh(.DuckDb)
+    p.path = file.clone()
+    p.read_only = true
+    provide { Way.Direct } { let d = Db.open(p, "")?; d.close() }
+}
+
+// ---- Files that are run as text
+
+/// Reads a file line by line, in pieces, without holding more than one.
+priv fn each_line(path: str, out: std.sync.Channel<Note>, mut t: Teller, look: |[u8], u64| -> bool) needs { Tools, Stop } fails { Fault } {
+    t.step.size = file_size(path)
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { e => fail Fault { text: Fault.from_io(e).text } }
+    defer { std.sys.Fs.close(move fd) ?? () }
+    let hold = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while true {
+        if Stop.asked() { fail Fault { text: "Stopped" } }
+        let n = try { std.sys.Fs.read_at(fd, at, 4_194_304, mut hold)? } catch { e => fail Fault { text: Fault.from_io(e).text } }
+        at += n
+        t.step.bytes = at
+        t.tell(out, false)
+        let b = hold.view_of()
+        let from: u64 = 0
+        let base = at - b.len()
+        for i in 0..b.len() { if b[i] == '\n' { if !look(b[from..i], base + from) { return }; from = i + 1 } }
+        if n == 0 { if from < b.len() { let _ = look(b[from..], base + from) }; return }
+        // Only the beginning of a very long line matters.
+        let rest = b[from..].to_vec()
+        hold.clear()
+        hold.push_bytes(rest.view_of())
+    }
+}
+
+/// `psql` has commands of its own that start programs on this Mac. A dump locks them with `\restrict`, but
+/// anybody can write a file that unlocks them again, so that is looked for. Files without the lock get one.
+priv fn pg_text_ok(ask: CopyAsk, out: std.sync.Channel<Note>, mut t: Teller) needs { Tools, Stop } fails { Fault } {
+    if ask.head.key.len() == 0 { return }
+    let lock = bytes_of("\\restrict ${ask.head.key}")
+    let open = bytes_of("\\unrestrict ${ask.head.key}")
+    let (locked, opened, bad) = (false, false, false)
+    each_line(ask.path, out, mut t) { line, _ =>
+        let blank = line.len() == 0 || line.len() >= 2 && line[0] == '-' && line[1] == '-'
+        if !locked { if line == lock.view_of() { locked = true } else if !blank { bad = true } }
+        else if !opened { if line == open.view_of() { opened = true } }
+        else if !blank { bad = true }
+        !bad
+    }?
+    if bad { fail Fault { text: "This file could run programs on this Mac", hint: "It has something outside the part that pg_dump locks. Look at it before you do anything with it." } }
+}
+
+/// A file made with `--databases` goes to the databases it names, whatever was chosen here.
+priv fn my_text_ok(ask: CopyAsk, out: std.sync.Channel<Note>, mut t: Teller) needs { Tools, Stop } fails { Fault } {
+    let (use, make) = (bytes_of("USE "), bytes_of("CREATE DATABASE"))
+    let bad = false
+    each_line(ask.path, out, mut t) { line, _ =>
+        if line.len() > 4 && line[0..4] == use.view_of() || line.len() > 15 && line[0..15] == make.view_of() { bad = true }
+        !bad
+    }?
+    if bad { fail Fault { text: "This file picks its own database", hint: "It was made with --databases, so it would write there and not into ${ask.into}." } }
+}
+
+// ---- Databases on a server
+
+/// Makes an empty database. False when the restore itself makes it.
+priv fn Db.make_database(mut d: Db, name: str) -> bool needs { Line } fails { Fault } {
+    let e = d.engine
+    match e {
+        .Postgres => { let _ = d.run("CREATE DATABASE ${e.ident(name)} TEMPLATE template0", [], 0)?; true }
+        .Cockroach | .MySql | .MariaDb | .TiDb | .ClickHouse => { let _ = d.run("CREATE DATABASE ${e.ident(name)}", [], 0)?; true }
+        .Surreal => { let (space, base) = cut_at(name, "/") ?? (name.clone(), name.clone()); let _ = d.run("DEFINE NAMESPACE IF NOT EXISTS ${e.ident(space)}", [], 0)?; let _ = d.run("USE NS ${e.ident(space)}", [], 0)?; let _ = d.run("DEFINE DATABASE ${e.ident(base)}", [], 0)?; true }
+        _ => false
+    }
+}
+
+/// Takes away what a restore made and could not finish. False when that did not work.
+priv fn Db.drop_database(mut d: Db, name: str, made: bool) -> bool needs { Line } fails { Fault } {
+    let e = d.engine
+    if e is .Surreal { if made { let (space, base) = cut_at(name, "/") ?? (name.clone(), name.clone()); let _ = d.run("USE NS ${e.ident(space)}", [], 0)?; let _ = d.run("REMOVE DATABASE ${e.ident(base)}", [], 0)? }; return made }
+    if made { let _ = d.run("DROP DATABASE ${e.ident(name)}", [], 0)?; return true }
+    match e {
+        .SqlServer => { let _ = d.run("DROP DATABASE IF EXISTS ${e.ident(name)}", [], 0)?; true }
+        .Cassandra | .Scylla => { let _ = d.run("DROP KEYSPACE IF EXISTS ${e.ident(name)}", [], 0)?; true }
+        .Mongo => { let _ = d.run("use ${name}", [], 0)?; let _ = d.run("db.dropDatabase()", [], 0)?; true }
+        _ => false
+    }
+}

@@ -48,6 +48,47 @@ priv fn SurrealDb.fields(d: SurrealDb) -> Vec<(str, str)> {
     out
 }
 
+/// Asks for the whole database as text. It comes with `more`.
+pub fn SurrealDb.export(mut d: SurrealDb, tables: Vec<str>, records: bool) needs { Line } fails { Fault } {
+    let body = "{\"records\":${records}"
+    if !tables.is_empty() { body.push(",\"tables\":["); for i in 0..tables.len() { if i > 0 { body.push(",") }; push_json_text(mut body, tables[i]) }; body.push("]") }
+    body.push("}")
+    let fields = d.fields()
+    fields.retain { f => f.0 != "Accept" && f.0 != "Content-Type" }
+    fields.push(("Accept", "application/octet-stream"))
+    fields.push(("Content-Type", "application/json"))
+    let h = d.web.ask("POST", "/export", fields, body)?
+    if h.status != 200 { fail surreal_refused(d.web.all()?.view_of(), h.status) }
+}
+
+pub fn SurrealDb.more(mut d: SurrealDb, mut out: std.bytes.Bytes) -> bool needs { Line } fails { Fault } { d.web.more(mut out)? }
+
+pub fn SurrealDb.import_begin(mut d: SurrealDb, size: u64) needs { Line } fails { Fault } {
+    let fields = d.fields()
+    fields.retain { f => f.0 != "Accept" }
+    fields.push(("Accept", "application/json"))
+    d.web.begin("POST", "/import", fields, size)?
+}
+
+pub fn SurrealDb.import_push(mut d: SurrealDb, piece: [u8]) needs { Line } fails { Fault } { d.web.push(piece)? }
+
+/// The first statement that failed fails the whole.
+pub fn SurrealDb.import_end(mut d: SurrealDb) needs { Line } fails { Fault } {
+    d.web.patience(0)
+    let h = d.web.answer()?
+    let b = d.web.all()?
+    if h.status != 200 { fail surreal_refused(b.view_of(), h.status) }
+    let v = try { std.json.Value.parse_bytes(b.view_of())? } catch { _ => return }
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) && json_word(x, "status") == "ERR" { fail Fault.of(json_word(x, "result")) } }
+}
+
+priv fn surreal_refused(b: [u8], status: u64) -> Fault {
+    let text = std.text.from_utf8_lossy(b)
+    let v = try { std.json.Value.parse(text)? } catch { _ => return Fault { text: "The server answered with ${status}", hint: text } }
+    let why = json_word(v, "information")
+    Fault { text: if why.len() > 0 { why } else { "The server answered with ${status}" }, hint: json_word(v, "description") }
+}
+
 /// `USE NS a DB b`. Leaves out what it does not say.
 pub fn surreal_use(sql: str) -> (Option<str>, Option<str>) {
     let space: Option<str> = .None

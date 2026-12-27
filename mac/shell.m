@@ -85,6 +85,7 @@ static NSWindow *window(void) {
     return nil;
 }
 
+uint64_t snom_zone(void) { return (uint64_t)(NSTimeZone.localTimeZone.secondsFromGMT + 86400); }
 uint64_t snom_reduce_motion(void) { return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion; }
 
 // The appearance the person chose for the whole Mac, whatever this window wears.
@@ -267,6 +268,9 @@ void snom_menu_setup(void) {
     [file addItem:NSMenuItem.separatorItem];
     own(file, @"Import…", 4, @"", 0);
     own(file, @"Export…", 5, @"e", cmd | shift);
+    [file addItem:NSMenuItem.separatorItem];
+    own(file, @"Back Up…", 8, @"", 0);
+    own(file, @"Restore…", 9, @"", 0);
     [file addItem:NSMenuItem.separatorItem];
     own(file, @"Close Tab", 6, @"w", cmd);
     own(file, @"Disconnect", 7, @"", 0);

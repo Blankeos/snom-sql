@@ -1,0 +1,1055 @@
+/// Databases whose own programs cannot do this from here are copied over the app's own connection: as text in
+/// their own language where that keeps everything, and in their own binary form where it does not.
+namespace snom
+
+// ---- The file
+
+/// A file that is written in pieces.
+pub struct Sink { priv fd: std.os.Fd, buf: std.bytes.Bytes, bytes: u64 = 0 }
+
+pub fn Sink.open(path: str) -> Sink needs { std.sys.Fs } fails { Fault } {
+    let fd = try { std.sys.Fs.open(path, .CreateNew)? } catch { e => fail file_fault(e) }
+    Sink { fd, buf: std.bytes.Bytes.new() }
+}
+
+pub fn file_fault(e: std.sys.IoError) -> Fault {
+    match e.kind {
+        .Other { code } => if code == std.os.ENOSPC { Fault { text: "The disk is full", hint: "Make some room, or save to another disk." } } else { Fault.of("The file could not be written (${code})") }
+        _ => Fault.of("The file could not be written")
+    }
+}
+
+pub fn Sink.put(mut s: Sink, text: [u8]) needs { std.sys.Fs } fails { Fault } {
+    s.buf.push_bytes(text)
+    if s.buf.len() > 1_000_000 { s.flush()? }
+}
+
+pub fn Sink.flush(mut s: Sink) needs { std.sys.Fs } fails { Fault } {
+    try { std.sys.Fs.write_all(s.fd, s.buf.view_of())? } catch { e => fail file_fault(e) }
+    s.bytes += s.buf.len()
+    s.buf.clear()
+}
+
+pub fn Sink.close(move s: Sink) needs { std.sys.Fs } { std.sys.Fs.close(move s.fd) ?? () }
+
+/// A file that is read in pieces.
+pub struct Source { priv fd: std.os.Fd, at: u64 = 0, size: u64 = 0 }
+
+pub fn Source.open(path: str) -> Source needs { std.sys.Fs } fails { Fault } {
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { e => fail Fault { text: Fault.from_io(e).text } }
+    let s = Source { fd }
+    s.size = std.sys.Fs.size(s.fd) ?? 0
+    s
+}
+
+/// Adds the next piece, of at most `most` bytes. 0 at the end.
+pub fn Source.more(mut s: Source, most: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Fault } {
+    let n = try { std.sys.Fs.read_at(s.fd, s.at, most, mut into)? } catch { _ => fail Fault.of("The file could not be read") }
+    s.at += n
+    n
+}
+
+pub fn Source.close(move s: Source) needs { std.sys.Fs } { std.sys.Fs.close(move s.fd) ?? () }
+
+/// The next statements of a text, as many as a piece of it holds. `hold` keeps what is not whole yet.
+pub fn Source.statements(mut s: Source, mut hold: std.bytes.Bytes, e: Engine) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    while true {
+        let n = s.more(1_000_000, mut hold)?
+        // A cut at the end of a line never goes through a letter.
+        let b = hold.view_of()
+        let end = b.len()
+        if n > 0 { while end > 0 && b[end - 1] != '\n' { end -= 1 } }
+        let text = std.text.from_utf8_lossy(b[0..end])
+        let all = statements(text, e)
+        if n == 0 && all.is_empty() { return [] }
+        let out: Vec<str> = []
+        let done: u64 = 0
+        for i in 0..all.len() {
+            // The last one may go on in the next piece.
+            if i + 1 == all.len() && n > 0 { break }
+            out.push(text[all[i].at..all[i].end].clone())
+            done = all[i].end
+            if done < text.len() && text.byte(done) == ';' { done += 1 }
+        }
+        let rest = b[done..].to_vec()
+        hold.clear()
+        hold.push_bytes(rest.view_of())
+        if !out.is_empty() || n == 0 { return out }
+    }
+    []
+}
+
+/// Whether a table is part of this copy.
+priv fn CopyAsk.has(a: CopyAsk, schema: str, name: str) -> bool { a.tables.is_empty() || (a.tables.any { t => t.name == name && (t.schema == schema || t.schema.len() == 0) }) }
+
+/// Replaces the database's own name in front of its tables, so a copy can live under another one. CockroachDB
+/// also writes the schema, and only with both is it surely a database and not a table.
+pub fn rename_base(sql: str, from: str, to: str, e: Engine) -> str {
+    if from == to || from.len() == 0 { return "${sql}" }
+    let out = std.bytes.Bytes.new()
+    let all = lex(sql, e)
+    for i in 0..all.len() {
+        let p = all[i]
+        let t = std.text.from_utf8_lossy(sql[p.at..p.end])
+        let name = p.part is .Name | .Word | .Keyword && (t == from || p.part is .Name && t == e.ident(from))
+        let next = i + 1 < all.len() && sql[all[i + 1].at..all[i + 1].end] == "." && (!(e is .Cockroach) || i + 3 < all.len() && sql[all[i + 3].at..all[i + 3].end] == ".")
+        let keyspace = if i >= 2 { let w = "${sql[all[i - 2].at..all[i - 2].end]}"; std.text.eq_ignore_ascii_case(w, "keyspace") } else { false }
+        if name && (next || keyspace) && !(i > 0 && sql[all[i - 1].at..all[i - 1].end] == ".") { out.push_str(e.ident(to)) } else { out.push_str(t) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn Db.copy_out(mut d: Db, ask: CopyAsk, file: str, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+    if ask.kind is .DuckFile { d.duck_out(file, out, mut t)?; return }
+    let s = Sink.open(file)?
+    let wrong: Option<Fault> = try {
+        match ask.kind {
+            .LiteText => d.lite_out(ask, mut s, out, mut t)?
+            .CockText => d.cock_out(ask, mut s, out, mut t)?
+            .CqlText => d.cql_out(ask, mut s, out, mut t)?
+            .ClickTar => d.click_out(ask, mut s, out, mut t)?
+            .RedisText => d.redis_out(mut s, out, mut t)?
+            .Surql => d.surreal_out(ask, mut s, out, mut t)?
+            .DynamoText => d.dynamo_out(ask, mut s, out, mut t)?
+            .OracleDump => d.ora_out(ask, mut s, out, mut t)?
+            _ => fail Fault.of("${d.engine.name()} cannot be backed up from here")
+        }
+        s.flush()?
+        .None
+    } catch { f => .Some(f) }
+    s.close()
+    if wrong is .Some(f) { fail f }
+}
+
+pub fn Db.copy_in(mut d: Db, ask: CopyAsk, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+    let s = Source.open(ask.path)?
+    t.step.size = s.size
+    let wrong: Option<Fault> = try {
+        match ask.kind {
+            .LiteText | .CockText => d.text_in(ask.head.base, mut s, out, mut t)?
+            .CqlText => d.cql_in(ask, mut s, out, mut t)?
+            .ClickTar => d.click_in(ask, mut s, out, mut t)?
+            .RedisText => d.redis_in(mut s, out, mut t)?
+            .Surql => d.surreal_in(mut s, out, mut t)?
+            .DynamoText => d.dynamo_in(mut s, out, mut t)?
+            .OracleDump => d.ora_in(ask, mut s, out, mut t)?
+            _ => fail Fault.of("${d.engine.name()} cannot be restored from here")
+        }
+        .None
+    } catch { f => .Some(f) }
+    s.close()
+    if wrong is .Some(f) { fail f }
+}
+
+priv fn stop_here() needs { Stop } fails { Fault } { if Stop.asked() { fail Fault { text: "Stopped" } } }
+
+priv fn Teller.wrote(mut t: Teller, s: Sink, out: std.sync.Channel<Note>) needs { std.sys.Clock } { t.step.bytes = s.bytes + s.buf.len(); t.tell(out, false) }
+
+/// Runs a text statement by statement.
+priv fn Db.text_in(mut d: Db, base: str, mut s: Source, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+    let hold = std.bytes.Bytes.new()
+    while true {
+        let all = s.statements(mut hold, d.engine)?
+        if all.is_empty() { break }
+        if !d.hrana.is_empty() {
+            let some = ""
+            for x in all {
+                let w = first_word(x)
+                // The whole goes in pieces, so the file's own transaction is left out.
+                if w == "begin" || w == "commit" { continue }
+                some.push(x); some.push(";\n")
+                if some.len() > 200_000 { d.hrana[0].many("BEGIN;\n${some}COMMIT;")?; some = ""; stop_here()? }
+            }
+            if some.len() > 0 { d.hrana[0].many("BEGIN;\n${some}COMMIT;")? }
+        } else {
+            for x in all {
+                // Rows are never touched, only what makes things.
+                let sql = if d.engine is .Cockroach && !x.starts_with("INSERT ") { rename_base(x, base, d.home, d.engine) } else { x.clone() }
+                let _ = d.run(sql, [], 0)?
+                stop_here()?
+            }
+        }
+        t.step.bytes = s.at
+        t.tell(out, false)
+    }
+}
+
+// ---- libSQL
+
+/// The same text that `sqlite3` writes with `.dump`, so either can read it.
+priv fn Db.lite_out(mut d: Db, ask: CopyAsk, mut s: Sink, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+    let e = d.engine
+    s.put("PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\n")?
+    let all = d.run("SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT LIKE 'libsql\\_%' ESCAPE '\\' AND name NOT LIKE '\\_litestream\\_%' ESCAPE '\\' ORDER BY rowid", [], 0)?
+    let shadow: Vec<str> = []
+    for i in 0..all.rows.count() { if std.text.ascii_lower_str(all.rows.cell(i, 3)).starts_with("create virtual") { fail Fault { text: "${all.rows.cell(i, 1)} is a virtual table", hint: "Those cannot be copied from here. Run turso db shell NAME .dump, or leave it out." } } }
+    for i in 0..all.rows.count() { if all.rows.cell(i, 0) == "table" && ask.has("", all.rows.cell(i, 1)) { shadow.push(all.rows.cell(i, 1)) } }
+    t.step.total = shadow.len()
+    for i in 0..all.rows.count() { if all.rows.cell(i, 0) == "table" && !(ask.part is .Rows) && ask.has("", all.rows.cell(i, 1)) { s.put("${all.rows.cell(i, 3)};\n")? } }
+    if !(ask.part is .Structure) {
+        for name in shadow {
+            t.next(out, name)
+            // Generated columns fill themselves in.
+            let c = d.run("SELECT name FROM pragma_table_xinfo(${e.literal(name)}) WHERE hidden = 0 ORDER BY cid", [], 0)?
+            let cols: Vec<str> = []
+            let reads: Vec<str> = []
+            for i in 0..c.rows.count() { cols.push(e.ident(c.rows.cell(i, 0))); reads.push("quote(${e.ident(c.rows.cell(i, 0))})") }
+            let by_row = try { let _ = d.run("SELECT rowid FROM ${e.ident(name)} LIMIT 1", [], 1)?; true } catch { f => { if f.gone { fail f }; false } }
+            let last = ""
+            let skip: u64 = 0
+            while true {
+                stop_here()?
+                let r = if by_row { d.run("SELECT rowid, ${std.text.join(reads, ", ")} FROM ${e.ident(name)}${if last.len() > 0 { " WHERE rowid > ${last}" } else { "" }} ORDER BY rowid LIMIT 500", [], 0)? }
+                    else { d.run("SELECT 0, ${std.text.join(reads, ", ")} FROM ${e.ident(name)} LIMIT 500 OFFSET ${skip}", [], 0)? }
+                let n = r.rows.count()
+                for i in 0..n {
+                    s.put("INSERT INTO ${e.ident(name)}(${std.text.join(cols, ",")}) VALUES(")?
+                    for k in 1..r.rows.width() { if k > 1 { s.put(",")? }; s.put(r.rows.bytes(i, k))? }
+                    s.put(");\n")?
+                }
+                t.rows += n
+                t.wrote(s, out)
+                if n < 500 { break }
+                if by_row { last = r.rows.cell(n - 1, 0) } else { skip += n }
+            }
+        }
+        // Where numbers that fill themselves in go on.
+        let seq = try { d.run("SELECT name, seq FROM sqlite_sequence", [], 0)?.rows } catch { f => { if f.gone { fail f }; Rows {} } }
+        for i in 0..seq.count() { if ask.has("", seq.cell(i, 0)) { s.put("DELETE FROM sqlite_sequence WHERE name = ${e.literal(seq.cell(i, 0))};\nINSERT INTO sqlite_sequence VALUES(${e.literal(seq.cell(i, 0))},${seq.cell(i, 1)});\n")? } }
+    }
+    if !(ask.part is .Rows) {
+        for i in 0..all.rows.count() { if all.rows.cell(i, 0) != "table" && (ask.tables.is_empty() || all.rows.cell(i, 0) != "view" && ask.has("", all.rows.cell(i, 2)) || (ask.tables.any { x => x.name == all.rows.cell(i, 1) })) { s.put("${all.rows.cell(i, 3)};\n")? } }
+    }
+    s.put("COMMIT;\n")?
+}
+
+// ---- CockroachDB
+
+/// A text for CockroachDB, on one line.
+pub fn cock_text(text: str) -> str { "e'${text.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n").replace("\r", "\\r")}'" }
+
+priv fn Db.cock_out(mut d: Db, ask: CopyAsk, mut s: Sink, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+    let e = d.engine
+    s.put("-- snom-sql backup of CockroachDB\n-- database: ${d.home}\n\n")?
+    let after: Vec<str> = []
+    // Everything is read as it was at one moment, however long it takes.
+    let _ = d.run("BEGIN", [], 0)?
+    let wrong: Option<Fault> = try {
+        let making: Vec<str> = []
+        for what in ["SCHEMAS", "TYPES", "TABLES"] {
+            let r = d.run("SHOW CREATE ALL ${what}", [], 0)?
+            for i in 0..r.rows.count() { making.push(r.rows.cell(i, 0)) }
+        }
+        let funcs = d.run("SELECT create_statement FROM crdb_internal.create_function_statements WHERE database_name = current_database()", [], 0)?
+        if !(ask.part is .Rows) {
+            let views: Vec<str> = []
+            for x in making {
+                let low = std.text.ascii_lower_str(x)
+                if low.starts_with("create schema public") { continue }
+                let made = made_name(x, e)
+                if made.1.len() > 0 && !ask.has(made.0, made.1) && !low.starts_with("create sequence") { continue }
+                let line = if x.trim().ends_with(";") { x.clone() } else { "${x};" }
+                // Views can need functions, and foreign keys need the rows they point at.
+                if low.starts_with("alter table") { after.push(line) } else if low.starts_with("create view") || low.starts_with("create materialized") { views.push(line) } else { s.put("${line}\n\n")? }
+            }
+            if ask.tables.is_empty() { for i in 0..funcs.rows.count() { s.put("${funcs.rows.cell(i, 0)};\n\n")? } }
+            for v in views { s.put("${v}\n\n")? }
+        }
+        if !(ask.part is .Structure) {
+            let all = d.things()?
+            let tables: Vec<Thing> = []
+            for x in all { if x.sort is .Table && ask.has(x.schema, x.name) { tables.push(x.clone()) } }
+            t.step.total = tables.len()
+            for x in tables {
+                t.next(out, x.name)
+                let name = e.path(x.schema, x.name)
+                let c = d.run("SELECT a.attname, format_type(a.atttypid, a.atttypmod) FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = ${e.literal(x.schema)} AND c.relname = ${e.literal(x.name)} AND a.attnum > 0 AND NOT a.attisdropped AND NOT a.attishidden AND a.attgenerated = '' ORDER BY a.attnum", [], 0)?
+                let cols: Vec<str> = []
+                let types: Vec<str> = []
+                for i in 0..c.rows.count() { cols.push(e.ident(c.rows.cell(i, 0))); types.push(c.rows.cell(i, 1)) }
+                if cols.is_empty() { continue }
+                let _ = d.run("DECLARE snom_copy CURSOR FOR SELECT ${std.text.join(cols, ", ")} FROM ${name}", [], 0)?
+                while true {
+                    stop_here()?
+                    let r = d.run("FETCH 500 FROM snom_copy", [], 0)?
+                    let n = r.rows.count()
+                    if n == 0 { break }
+                    s.put("INSERT INTO ${name} (${std.text.join(cols, ", ")}) VALUES\n")?
+                    for i in 0..n {
+                        s.put("(")?
+                        for k in 0..cols.len() {
+                            if k > 0 { s.put(", ")? }
+                            let cell = r.rows.cell(i, k)
+                            s.put(match r.rows.kind(i, k) { NULL => "NULL", BYTES => "x'${cell[2..]}'", NUMBER if cell.len() > 0 && cell.byte(cell.len() - 1) <= '9' => cell.clone(), _ => if types[k].starts_with("bit") || types[k].starts_with("varbit") { "B'${cell}'" } else { cock_text(cell) } })?
+                        }
+                        s.put(if i + 1 < n { "),\n" } else { ");\n" })?
+                    }
+                    t.rows += n
+                    t.wrote(s, out)
+                }
+                let _ = d.run("CLOSE snom_copy", [], 0)?
+                s.put("\n")?
+            }
+            let q = d.run("SELECT sequence_schema, sequence_name FROM information_schema.sequences WHERE sequence_catalog = current_database()", [], 0)?
+            for i in 0..q.rows.count() {
+                let name = e.path(q.rows.cell(i, 0), q.rows.cell(i, 1))
+                let v = d.run("SELECT last_value, is_called FROM ${name}", [], 0)?
+                s.put("SELECT setval(${e.literal(name)}, ${v.rows.cell(0, 0)}, ${if v.rows.cell(0, 1).starts_with("t") { "true" } else { "false" }});\n")?
+            }
+        }
+        for x in after { s.put("${x}\n")? }
+        s.put("-- complete\n")?
+        .None
+    } catch { f => .Some(f) }
+    let _ = d.run("ROLLBACK", [], 0) ?? Outcome {}
+    if wrong is .Some(f) { fail f }
+}
+
+/// The schema (or database) and name in `CREATE TABLE public."a b" (` or `ALTER TABLE …`. Empty for what is no table.
+pub fn made_name(sql: str, e: Engine) -> (str, str) {
+    let words: Vec<str> = []
+    for p in lex(sql, e) {
+        if p.part is .Space | .Note { continue }
+        let w = std.text.from_utf8_lossy(sql[p.at..p.end])
+        if words.len() > 7 { break }
+        words.push(w)
+    }
+    let i: u64 = 0
+    while i < words.len() { let low = std.text.ascii_lower_str(words[i]); i += 1; if low == "table" || low == "view" || low == "sequence" { break } }
+    if i + 2 >= words.len() || words[i + 1] != "." { return ("", "") }
+    (open_name(words[i]), open_name(words[i + 2]))
+}
+
+
+priv fn open_name(w: str) -> str {
+    if w.len() > 1 && w.starts_with("`") { return "${w[1..w.len() - 1]}".replace("\\`", "`").replace("\\\\", "\\").clone() }
+    if w.len() < 2 || !w.starts_with("\"") { return w.clone() }; "${w[1..w.len() - 1]}".replace("\"\"", "\"").clone() }
+
+// ---- Cassandra and ScyllaDB
+
+/// JSON with its numbers as text. As numbers the server reads them roughly, and `1.10` comes back as `1.1`.
+pub fn numbers_quoted(json: str) -> str {
+    let b: [u8] = json
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < b.len() {
+        let from = i
+        if b[i] == '"' {
+            i += 1
+            while i < b.len() && b[i] != '"' { i += if b[i] == '\\' { 2 } else { 1 } }
+            i = std.num.min<u64>(i + 1, b.len())
+            out.push_bytes(b[from..i])
+        } else if b[i] == '-' || b[i] >= '0' && b[i] <= '9' {
+            while i < b.len() && (b[i] >= '0' && b[i] <= '9' || b[i] == '-' || b[i] == '+' || b[i] == '.' || b[i] == 'e' || b[i] == 'E') { i += 1 }
+            out.push_str("\"")
+            out.push_bytes(b[from..i])
+            out.push_str("\"")
+        } else { i += 1; out.push_bytes(b[from..i]) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The statement that brings a row back, from what `SELECT JSON` says. Empty fields are left out: writing one
+/// leaves a mark that something was deleted. A partition can also hold shared values and no rows at all, and
+/// only without `JSON` can that be said, or, to ScyllaDB, any shared value.
+pub fn cql_row(said: str, table: str) -> str fails { Fault } {
+    let e: Engine = .Cassandra
+    let b: [u8] = said
+    let (names, values): (Vec<str>, Vec<str>) = ([], [])
+    for f in skim_fields(b, skim(b)?)? {
+        let value = said[f.1.from..f.1.to].clone()
+        if value == "null" { continue }
+        // Names with capitals come with quotes around them.
+        names.push(e.ident(if f.0.starts_with("\"") { "${f.0[1..f.0.len() - 1]}".replace("\"\"", "\"").clone() } else { f.0.clone() }))
+        let first = value.byte(0)
+        values.push(if first == '-' || first >= '0' && first <= '9' || first == 't' || first == 'f' { value } else { "fromJson(${e.literal(numbers_quoted(value))})" })
+    }
+    "INSERT INTO ${table} (${std.text.join(names, ", ")}) VALUES (${std.text.join(values, ", ")});\n"
+}
+
+priv fn Db.cql_out(mut d: Db, ask: CopyAsk, mut s: Sink, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+    let e = d.engine
+    let base = d.home
+    if base.len() == 0 { fail Fault { text: "Choose a keyspace first", hint: "A backup holds one keyspace." } }
+    s.put("-- snom-sql backup of ${e.name()}\n-- database: ${base}\n\n")?
+    let r = d.run("DESCRIBE KEYSPACE ${e.ident(base)}", [], 0)?
+    let (sort_at, name_at, make_at) = (r.rows.column("type") ?? 1, r.rows.column("name") ?? 2, r.rows.column("create_statement") ?? 3)
+    let later: Vec<str> = []
+    if !(ask.part is .Rows) {
+        for i in 0..r.rows.count() {
+            let sort = r.rows.cell(i, sort_at)
+            if sort == "table" && !ask.has("", r.rows.cell(i, name_at)) { continue }
+            let made = r.rows.cell(i, make_at)
+            let line = if made.trim().ends_with(";") { made.trim().clone() } else { "${made.trim()};" }
+            // These need the tables.
+            if sort == "materialized_view" || sort == "view" || sort == "trigger" || !ask.tables.is_empty() && sort == "index" { if ask.tables.is_empty() { later.push(line) } } else { s.put("${line}\n\n")? }
+        }
+        for x in later { s.put("${x}\n\n")? }
+    }
+    if !(ask.part is .Structure) {
+        let tables: Vec<str> = []
+        for x in d.things()? { if x.sort is .Table && ask.has("", x.name) { tables.push(x.name.clone()) } }
+        t.step.total = tables.len()
+        for name in tables {
+            t.next(out, name)
+            let c = d.run("SELECT column_name, kind, type FROM system_schema.columns WHERE keyspace_name = ${e.literal(base)} AND table_name = ${e.literal(name)}", [], 0)?
+            let counts: Vec<str> = []
+            let keys: Vec<str> = []
+            for i in 0..c.rows.count() { if c.rows.cell(i, 2) == "counter" { counts.push(c.rows.cell(i, 0)) } else { keys.push(c.rows.cell(i, 0)) } }
+            let full = e.path(base, name)
+            let place: Vec<u8> = []
+            let cols = keys.clone()
+            for x in counts { cols.push(x.clone()) }
+            let reads: Vec<str> = []
+            for x in cols { reads.push(if counts.is_empty() { e.ident(x) } else if counts.contains(x.clone()) { e.ident(x) } else { "toJson(${e.ident(x)})" }) }
+            // JSON has no word for "not a number", so these are read as text.
+            let every: Vec<str> = []
+            for i in 0..c.rows.count() { let x = e.ident(c.rows.cell(i, 0)); every.push(if c.rows.cell(i, 2) == "double" || c.rows.cell(i, 2) == "float" { "CAST(${x} AS text) AS ${x}" } else { x }) }
+            let sql = if counts.is_empty() { "SELECT JSON ${std.text.join(every, ", ")} FROM ${full}" } else { "SELECT ${std.text.join(reads, ", ")} FROM ${full}" }
+            while true {
+                stop_here()?
+                let rows = d.cql[0].part(sql, mut place)?
+                for i in 0..rows.count() {
+                    if counts.is_empty() { s.put(cql_row(rows.cell(i, 0), full)?)?; continue }
+                    // Counters only count, so an empty one counts up to where it was.
+                    let sets: Vec<str> = []
+                    let which: Vec<str> = []
+                    for k in 0..cols.len() { if k < keys.len() { which.push("${e.ident(cols[k])} = fromJson(${e.literal(rows.cell(i, k))})") } else if !rows.is_null(i, k) { sets.push("${e.ident(cols[k])} = ${e.ident(cols[k])} + ${rows.cell(i, k)}") } }
+                    if !sets.is_empty() { s.put("UPDATE ${full} SET ${std.text.join(sets, ", ")} WHERE ${std.text.join(which, " AND ")};\n")? }
+                }
+                t.rows += rows.count()
+                t.wrote(s, out)
+                if place.is_empty() { break }
+            }
+        }
+    }
+    s.put("-- complete\n")?
+}
+
+priv fn Db.cql_in(mut d: Db, ask: CopyAsk, mut s: Source, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+    let e = d.engine
+    let hold = std.bytes.Bytes.new()
+    while true {
+        let all = s.statements(mut hold, e)?
+        if all.is_empty() { break }
+        let some = ""
+        let n: u64 = 0
+        for x in all {
+            let sql = if ask.head.base != ask.into { rename_base(x, ask.head.base, ask.into, e) } else { x.clone() }
+            let insert = sql.starts_with("INSERT ")
+            // A batch of small rows is much faster than one by one. Servers warn above 5 kB and refuse above 50.
+            if n > 0 && (!insert || some.len() + sql.len() > 5000 || n >= 50) { let _ = d.run("BEGIN UNLOGGED BATCH ${some}APPLY BATCH", [], 0)?; some = ""; n = 0; stop_here()? }
+            if insert && sql.len() < 4000 { some.push(sql); some.push("; "); n += 1 } else { let _ = d.run(sql, [], 0)? }
+        }
+        if n > 0 { let _ = d.run("BEGIN UNLOGGED BATCH ${some}APPLY BATCH", [], 0)? }
+        stop_here()?
+        t.step.bytes = s.at
+        t.tell(out, false)
+    }
+}
+
+// ---- ClickHouse: a tar with the statements in it and one file for the rows of each table
+
+/// The 512 bytes in front of a file in a tar.
+pub fn tar_head(name: str, size: u64) -> Vec<u8> {
+    let h: Vec<u8> = Vec.filled(512, 0u8)
+    set_text(mut h, 0, name[0..std.num.min<u64>(name.len(), 100)])
+    set_text(mut h, 100, "0000600")
+    set_text(mut h, 108, "0000000")
+    set_text(mut h, 116, "0000000")
+    // Twelve octal digits end at 8 GB. Larger sizes are written as a number, which every tar of today reads.
+    if size < 8_589_934_592 { set_text(mut h, 124, octal(size, 11)) } else { h[124] = 0x80; for i in 0..8u64 { h[135 - i] = ((size >> (i * 8).to_u32()) & 255).to_u8() } }
+    set_text(mut h, 136, "00000000000")
+    set_text(mut h, 148, "        ")
+    set_text(mut h, 156, "0")
+    set_text(mut h, 257, "ustar")
+    set_text(mut h, 263, "00")
+    let sum: u64 = 0
+    for b in h { sum += b.to_u64() }
+    set_text(mut h, 148, octal(sum, 6))
+    h[154] = 0
+    h
+}
+
+priv fn set_text(mut h: Vec<u8>, at: u64, text: str) { for i in 0..text.len() { h[at + i] = text.byte(i) } }
+
+priv fn octal(n: u64, wide: u64) -> str {
+    let out = ""
+    for i in 0..wide { out.push_byte('0' + ((n >> ((wide - 1 - i) * 3).to_u32()) & 7).to_u8()) }
+    out
+}
+
+/// The name and size in such a head. None at the end of the tar.
+pub fn read_tar_head(b: [u8]) -> Option<(str, u64)> {
+    if b.len() < 512 || b[0] == 0 { return .None }
+    let n: u64 = 0
+    while n < 100 && b[n] != 0 { n += 1 }
+    let size: u64 = 0
+    if b[124] & 0x80 != 0 { for i in 128..136u64 { size = (size << 8) | b[i].to_u64() } } else { for i in 124..135u64 { if b[i] >= '0' && b[i] <= '7' { size = size * 8 + (b[i] - '0').to_u64() } } }
+    .Some((std.text.from_utf8_lossy(b[0..n]), size))
+}
+
+priv fn Sink.pad(mut s: Sink, size: u64) needs { std.sys.Fs } fails { Fault } { let over = size % 512; if over > 0 { let z: Vec<u8> = Vec.filled(512 - over, 0u8); s.put(z.view_of())? } }
+
+priv fn Sink.whole(mut s: Sink, name: str, text: str) needs { std.sys.Fs } fails { Fault } { s.put(tar_head(name, text.len()).view_of())?; s.put(text)?; s.pad(text.len())? }
+
+priv fn click_keeps(how: str) -> bool { how.ends_with("MergeTree") || how.ends_with("Log") || how == "Memory" || how == "Join" || how == "EmbeddedRocksDB" || how == "KeeperMap" }
+
+priv fn Db.click_out(mut d: Db, ask: CopyAsk, mut s: Sink, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+    let e = d.engine
+    let base = d.home
+    s.whole("snom-sql.txt", "snom-sql backup of ClickHouse\ndatabase: ${base}\n\nstructure.sql makes the tables. rows/N.native holds the rows of table N in tables.txt:\nclickhouse-client --query \"INSERT INTO name FORMAT Native\" < rows/N.native\n")?
+    let r = d.run("SELECT name, engine, create_table_query, position(create_table_query, ' TO ') > 0 FROM system.tables WHERE database = currentDatabase() AND NOT is_temporary AND name NOT LIKE '.inner%' ORDER BY engine LIKE '%View', name", [], 0)?
+    let made = ""
+    let names: Vec<str> = []
+    for i in 0..r.rows.count() {
+        let name = r.rows.cell(i, 0)
+        if !ask.has("", name) { continue }
+        made.push(r.rows.cell(i, 2)); made.push(";\n\n")
+        // The server never says these again, not even to the one who set them.
+        if r.rows.cell(i, 2).contains("'[HIDDEN]'") { t.note = "${name} holds a password that ClickHouse does not give out. Set it again after a restore." }
+        let how = r.rows.cell(i, 1)
+        // A view that keeps its own rows gives and takes them like a table.
+        if click_keeps(how) || how == "MaterializedView" && r.rows.cell(i, 3) != "1" { names.push(name) }
+    }
+    if !(ask.part is .Rows) { s.whole("structure.sql", made)? }
+    if ask.part is .Structure { let z: Vec<u8> = Vec.filled(1024, 0u8); s.put(z.view_of())?; return }
+    let list = ""
+    for n in names { list.push("${percent_encode(n)}\n") }
+    s.whole("tables.txt", list)?
+    t.step.total = names.len()
+    let part = std.bytes.Bytes.new()
+    for i in 0..names.len() {
+        t.next(out, names[i])
+        let at = s.bytes + s.buf.len()
+        s.put(tar_head("rows/${i + 1}.native", 0).view_of())?
+        d.click[0].export("SELECT * FROM ${e.path(base, names[i])}")?
+        let size: u64 = 0
+        while true {
+            part.clear()
+            if !(d.click[0].more(mut part)?) { break }
+            size += part.len()
+            s.put(part.view_of())?
+            t.wrote(s, out)
+            stop_here()?
+        }
+        s.pad(size)?
+        s.flush()?
+        // How long it is shows only now.
+        try { let _ = std.sys.Fs.write_at(s.fd, at, tar_head("rows/${i + 1}.native", size).view_of())? } catch { x => fail file_fault(x) }
+    }
+    let z: Vec<u8> = Vec.filled(1024, 0u8)
+    s.put(z.view_of())?
+}
+
+priv fn Db.click_in(mut d: Db, ask: CopyAsk, mut s: Source, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+    let e = d.engine
+    let into = d.home
+    let part = std.bytes.Bytes.new()
+    let views: Vec<str> = []
+    let names: Vec<str> = []
+    let views_done = false
+    let whole_file = false
+    while true {
+        part.clear()
+        if s.more(512, mut part)? < 512 { break }
+        let .Some((name, size)) = read_tar_head(part.view_of()) else { whole_file = true; break }
+        let after = s.at + (size + 511) / 512 * 512
+        if s.at + size > s.size { fail Fault { text: "This file stops early", hint: "It is only a part of a backup." } }
+        if name == "structure.sql" || name == "tables.txt" {
+            part.clear()
+            let _ = s.more(size, mut part)?
+            let text = std.text.from_utf8_lossy(part.view_of())
+            if name == "tables.txt" { for n in text.split("\n") { if n.len() > 0 { names.push(percent_decode(n)) } } }
+            else {
+                let left: Vec<str> = []
+                for x in statements(text, e) { let sql = rename_base("${text[x.at..x.end]}", ask.head.base, into, e); let low = std.text.ascii_lower_str(sql).clone(); if low.starts_with("create materialized view") { views.push(sql) } else { left.push(sql) } }
+                d.run_in_any_order(left)?
+            }
+        } else if name.starts_with("rows/") {
+            let k = (whole("${name[5..name.len() - 7]}") ?? 0)
+            if k == 0 || k > names.len() { fail Fault.of("The file does not say which table ${name} belongs to") }
+            let table = names[k - 1].clone()
+            t.next(out, table)
+            // A view fills itself from rows that arrive, which would double what it holds. So it comes after them.
+            let own_view = views.any { v => made_name(v, e).1 == table }
+            if own_view && !views_done { d.run_in_any_order(views)?; views_done = true }
+            if size > 0 {
+                d.click[0].import_begin(e.path(into, table), size)?
+                let left = size
+                while left > 0 {
+                    part.clear()
+                    let n = s.more(std.num.min<u64>(left, 1_000_000), mut part)?
+                    if n == 0 { fail Fault { text: "This file stops early" } }
+                    d.click[0].import_push(part.view_of())?
+                    left -= n
+                    t.step.bytes = s.at
+                    t.tell(out, false)
+                    stop_here()?
+                }
+                d.click[0].import_end()?
+            }
+        }
+        s.at = after
+        stop_here()?
+    }
+    if !whole_file { fail Fault { text: "This file stops early", hint: "It is only a part of a backup." } }
+    if !views_done { d.run_in_any_order(views)? }
+}
+
+/// Tables can need each other, so those that fail are tried again as long as others succeed.
+priv fn Db.run_in_any_order(mut d: Db, all: Vec<str>) needs { Line } fails { Fault } {
+    let left = all.clone()
+    while !left.is_empty() {
+        let again: Vec<str> = []
+        let why = Fault.of("")
+        for x in left { try { let _ = d.run(x, [], 0)? } catch { f => { if f.gone { fail f }; why = f; again.push(x.clone()) } } }
+        if again.len() == left.len() { fail why }
+        left = again
+    }
+}
+
+// ---- Redis: the commands that bring every key back, exactly as they go over the wire
+
+priv fn resp_bytes(mut s: Sink, b: [u8]) needs { std.sys.Fs } fails { Fault } { s.put("$$${b.len()}\r\n")?; s.put(b)?; s.put("\r\n")? }
+
+/// How many keys one of its databases holds.
+pub fn Db.redis_keys(mut d: Db, base: str) -> u64 needs { Line } fails { Fault } {
+    let _ = d.redis[0].ask(["SELECT", if base.len() > 0 { base.clone() } else { "0" }])?
+    let n = d.redis[0].ask(["DBSIZE"])?
+    let _ = d.redis[0].ask(["SELECT", if d.home.len() > 0 { d.home.clone() } else { "0" }])?
+    if n is .Whole(k) { k.to_u64() } else { 0 }
+}
+
+priv fn Db.redis_out(mut d: Db, mut s: Sink, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+    let size = d.redis[0].ask(["DBSIZE"])?
+    t.step.total = if size is .Whole(n) { n.to_u64() } else { 0 }
+    // Since version 7 it says when a key runs out. Before that only how long it has left.
+    let probe = d.redis[0].ask(["PEXPIRETIME", "snom"])?
+    let exact = !(probe is .Wrong(_))
+    let cursor = "0"
+    while true {
+        stop_here()?
+        let got = d.redis[0].ask(["SCAN", cursor, "COUNT", "500"])?.items()
+        if got.len() < 2 { fail Fault.odd("a scan without a cursor") }
+        cursor = got[0].text()
+        let keys: Vec<Vec<u8>> = []
+        for k in got[1].items() { if k is .Text(raw) { keys.push(raw.clone()) } }
+        for k in keys { d.redis[0].send([bytes_of(if exact { "PEXPIRETIME" } else { "PTTL" }), k.clone()])?; d.redis[0].send([bytes_of("DUMP"), k.clone()])? }
+        for k in keys {
+            let left = d.redis[0].read(0)?
+            let raw = d.redis[0].read(0)?
+            // It may have run out since it was listed.
+            if raw is .Wrong(text) { fail Fault { text: text.clone(), hint: "This server does not allow DUMP. Choose the snapshot format instead." } }
+            let v = match raw { .Text(x) => x.clone(), _ => { continue } }
+            let ms: i64 = if left is .Whole(n) { n } else { -1 }
+            let until = if ms > 0 && exact { "${ms}" } else if ms > 0 { "${std.sys.Clock.wall().ns / 1_000_000 + ms}" } else { "0" }
+            s.put(if ms > 0 { "*6\r\n" } else { "*5\r\n" })?
+            resp_bytes(mut s, "RESTORE")?
+            resp_bytes(mut s, k.view_of())?
+            resp_bytes(mut s, until)?
+            resp_bytes(mut s, v.view_of())?
+            resp_bytes(mut s, "REPLACE")?
+            if ms > 0 { resp_bytes(mut s, "ABSTTL")? }
+            t.step.done += 1
+            t.rows += 1
+        }
+        t.wrote(s, out)
+        if cursor == "0" { break }
+    }
+    if t.rows == 0 { fail Fault.of("There are no keys in this database") }
+}
+
+/// The number after `mark`, and its end moved past. 0 with `at` at the end when it is cut off.
+priv fn resp_number(b: [u8], mut at: u64, mark: u8) -> Option<u64> {
+    let i = at
+    let v: u64 = 0
+    while i < b.len() && b[i] != '\r' {
+        if i > at { if b[i] < '0' || b[i] > '9' { return .None }; v = v * 10 + (b[i] - '0').to_u64() } else if b[i] != mark { return .None }
+        i += 1
+    }
+    if i + 1 >= b.len() { at = b.len(); return .Some(0) }
+    at = i + 2
+    .Some(v)
+}
+
+/// Where the commands in `b` end that are there as a whole, and how many they are. Fails on anything but `RESTORE`.
+pub fn resp_whole(b: [u8]) -> (u64, u64) fails { Fault } {
+    let (at, n, done): (u64, u64, u64) = (0, 0, 0)
+    while at < b.len() {
+        let .Some(words) = resp_number(b, mut at, '*') else { fail Fault.of("This is not a file of Redis commands") }
+        let short = at >= b.len()
+        for w in 0..words {
+            if short || at >= b.len() { short = true; break }
+            let .Some(len) = resp_number(b, mut at, '$') else { fail Fault.of("This is not a file of Redis commands") }
+            if at + len + 2 > b.len() { short = true; break }
+            // Only this one belongs here. Any other could do anything to the server.
+            if w == 0 && std.text.from_utf8_lossy(b[at..at + len]) != "RESTORE" { fail Fault { text: "The file holds other commands than RESTORE", hint: "It was not made by this app. Look at it, and send it with redis-cli --pipe if you trust it." } }
+            at += len + 2
+        }
+        if short { break }
+        done = at
+        n += 1
+    }
+    (done, n)
+}
+
+priv fn Db.redis_in(mut d: Db, mut s: Source, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+    let hold = std.bytes.Bytes.new()
+    while true {
+        let n = s.more(1_000_000, mut hold)?
+        let (end, count) = resp_whole(hold.view_of())?
+        if n == 0 && hold.len() > end { fail Fault { text: "This file stops early", hint: "It is only a part of a backup." } }
+        if count > 0 {
+            d.redis[0].push(hold.view_of()[0..end])?
+            for _ in 0..count { if d.redis[0].read(0)? is .Wrong(text) { fail Fault { text: text.clone(), hint: if text.contains("DUMP payload version") || text.contains("Bad data format") { "The backup comes from a newer Redis than this one." } else { "" } } } }
+            t.rows += count
+            t.step.done = t.rows
+            let rest = hold.view_of()[end..].to_vec()
+            hold.clear()
+            hold.push_bytes(rest.view_of())
+        }
+        t.step.bytes = s.at
+        t.tell(out, false)
+        stop_here()?
+        if n == 0 { break }
+    }
+}
+
+// ---- SurrealDB: its own export and import
+
+priv fn Db.surreal_out(mut d: Db, ask: CopyAsk, mut s: Sink, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+    let names: Vec<str> = []
+    for x in ask.tables { names.push(x.name.clone()) }
+    d.surreal[0].export(names, !(ask.part is .Structure))?
+    let part = std.bytes.Bytes.new()
+    while true {
+        part.clear()
+        if !(d.surreal[0].more(mut part)?) { break }
+        s.put(part.view_of())?
+        t.wrote(s, out)
+        stop_here()?
+    }
+}
+
+priv fn Db.surreal_in(mut d: Db, mut s: Source, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+    d.surreal[0].import_begin(s.size)?
+    let part = std.bytes.Bytes.new()
+    while true {
+        part.clear()
+        if s.more(1_000_000, mut part)? == 0 { break }
+        d.surreal[0].import_push(part.view_of())?
+        t.step.bytes = s.at
+        t.tell(out, false)
+        stop_here()?
+    }
+    d.surreal[0].import_end()?
+}
+
+// ---- DynamoDB: a line for each table, then a line for each of its items
+
+/// What `CreateTable` needs, from what `DescribeTable` says.
+pub fn dynamo_make(said: str) -> str fails { Fault } {
+    let b: [u8] = said
+    let .Some(x) = skim_field(b, skim(b)?, "Table")? else { fail Fault.odd("a table without a description") }
+    let out = "{\"TableName\":"
+    push_json_text(mut out, skim_word(b, x, "TableName")?)
+    for name in ["AttributeDefinitions", "KeySchema"] { if skim_field(b, x, name)? is .Some(v) { out.push(",\"${name}\":${said[v.from..v.to]}") } }
+    let on_demand = if skim_field(b, x, "BillingModeSummary")? is .Some(v) { skim_word(b, v, "BillingMode")? == "PAY_PER_REQUEST" } else { false }
+    let speed = dynamo_speed(said, x)?
+    out.push(if on_demand { ",\"BillingMode\":\"PAY_PER_REQUEST\"" } else { ",\"ProvisionedThroughput\":${speed}" })
+    for kind in ["LocalSecondaryIndexes", "GlobalSecondaryIndexes"] {
+        let .Some(list) = skim_field(b, x, kind)? else { continue }
+        let all = skim_list(b, list)?
+        if all.is_empty() { continue }
+        out.push(",\"${kind}\":[")
+        for i in 0..all.len() {
+            if i > 0 { out.push(",") }
+            out.push("{\"IndexName\":")
+            push_json_text(mut out, skim_word(b, all[i], "IndexName")?)
+            for name in ["KeySchema", "Projection"] { if skim_field(b, all[i], name)? is .Some(v) { out.push(",\"${name}\":${said[v.from..v.to]}") } }
+            if kind.starts_with("Global") && !on_demand { out.push(",\"ProvisionedThroughput\":${dynamo_speed(said, all[i])?}") }
+            out.push("}")
+        }
+        out.push("]")
+    }
+    if skim_field(b, x, "StreamSpecification")? is .Some(v) { out.push(",\"StreamSpecification\":${said[v.from..v.to]}") }
+    out.push("}")
+    out
+}
+
+priv fn dynamo_speed(said: str, x: Bit) -> str fails { Fault } {
+    let b: [u8] = said
+    let (r, w) = if skim_field(b, x, "ProvisionedThroughput")? is .Some(v) { (skim_word(b, v, "ReadCapacityUnits")?, skim_word(b, v, "WriteCapacityUnits")?) } else { ("", "") }
+    "{\"ReadCapacityUnits\":${if r.len() == 0 || r == "0" { "1" } else { r }},\"WriteCapacityUnits\":${if w.len() == 0 || w == "0" { "1" } else { w }}}"
+}
+
+priv fn table_word(name: str) -> str { let s = "{\"TableName\":"; push_json_text(mut s, name); s.push("}"); s }
+
+priv fn Db.dynamo_out(mut d: Db, ask: CopyAsk, mut s: Sink, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+    let names: Vec<str> = []
+    for x in d.things()? { if ask.has("", x.name) { names.push(x.name.clone()) } }
+    s.put("{\"backup_of\":\"DynamoDB\"}\n")?
+    t.step.total = names.len()
+    for name in names {
+        t.next(out, name)
+        let said = std.text.from_utf8_lossy(d.dynamo[0].ask("DescribeTable", table_word(name), "")?.view_of())
+        s.put("{\"table\":${dynamo_make(said)?}")?
+        if ask.part is .Rows { s.put(",\"rows_only\":true")? }
+        let ttl = try { std.text.from_utf8_lossy(d.dynamo[0].ask("DescribeTimeToLive", table_word(name), "")?.view_of()) } catch { Fault { .. } => "" }
+        if ttl.len() > 0 { let b: [u8] = ttl; if skim_field(b, skim(b)?, "TimeToLiveDescription")? is .Some(v) { if skim_word(b, v, "TimeToLiveStatus")? == "ENABLED" { let w = "\"ttl\":"; push_json_text(mut w, skim_word(b, v, "AttributeName")?); s.put(",${w}")? } } }
+        s.put("}\n")?
+        if ask.part is .Structure { continue }
+        let from = ""
+        while true {
+            stop_here()?
+            let body = "{\"TableName\":"
+            push_json_text(mut body, name)
+            body.push(",\"ConsistentRead\":true")
+            if from.len() > 0 { body.push(",\"ExclusiveStartKey\":${from}") }
+            body.push("}")
+            let got = d.dynamo[0].ask("Scan", body, "")?
+            let b = got.view_of()
+            let top = skim(b)?
+            if skim_field(b, top, "Items")? is .Some(list) { for x in skim_list(b, list)? { s.put("{\"Item\":")?; s.put(b[x.from..x.to])?; s.put("}\n")?; t.rows += 1 } }
+            from = if skim_field(b, top, "LastEvaluatedKey")? is .Some(v) { std.text.from_utf8_lossy(b[v.from..v.to]) } else { "" }
+            t.wrote(s, out)
+            if from.len() == 0 { break }
+        }
+    }
+    s.put("{\"complete\":true}\n")?
+}
+
+/// Up to 25 items at once. What the server puts off is sent again.
+priv fn DynamoDb.give(mut d: DynamoDb, table: str, items: Vec<str>) needs { Line } fails { Fault } {
+    let body = "{\"RequestItems\":{"
+    push_json_text(mut body, table)
+    body.push(":[")
+    for i in 0..items.len() { if i > 0 { body.push(",") }; body.push("{\"PutRequest\":"); body.push(items[i]); body.push("}") }
+    body.push("]}}")
+    let wait: i64 = 50
+    while true {
+        let got = d.ask("BatchWriteItem", body, "")?
+        let b = got.view_of()
+        let .Some(left) = skim_field(b, skim(b)?, "UnprocessedItems")? else { return }
+        if skim_fields(b, left)?.is_empty() { return }
+        body = "{\"RequestItems\":${std.text.from_utf8_lossy(b[left.from..left.to])}}"
+        std.sys.Clock.sleep(std.time.millis(wait))
+        wait = std.num.min<i64>(wait * 2, 5000)
+        stop_here()?
+    }
+}
+
+priv fn Db.dynamo_in(mut d: Db, mut s: Source, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+    let there: Vec<str> = []
+    for x in d.things()? { there.push(x.name.clone()) }
+    let made: Vec<str> = []
+    let wrong: Option<Fault> = try { d.dynamo_lines(mut s, there, mut made, out, mut t)?; .None } catch { f => .Some(f) }
+    if wrong is .Some(f) {
+        // They did not exist before this began.
+        provide { Stop.Never } { for name in made { let _ = d.dynamo[0].ask("DeleteTable", table_word(name), "") ?? std.bytes.Bytes.new() } }
+        fail f
+    }
+}
+
+priv fn Db.dynamo_lines(mut d: Db, mut s: Source, there: Vec<str>, mut made: Vec<str>, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+    let hold = std.bytes.Bytes.new()
+    let table = ""
+    let items: Vec<str> = []
+    let heavy: u64 = 0
+    while true {
+        let n = s.more(1_000_000, mut hold)?
+        let b = hold.view_of()
+        let from: u64 = 0
+        for i in 0..b.len() {
+            if b[i] != '\n' { continue }
+            let line = std.text.from_utf8_lossy(b[from..i])
+            from = i + 1
+            if line.starts_with("{\"Item\":") {
+                items.push(line.clone())
+                heavy += line.len()
+                t.rows += 1
+                if items.len() == 25 || heavy > 8_000_000 { d.dynamo[0].give(table, items)?; items = []; heavy = 0; stop_here()? }
+                continue
+            }
+            if !items.is_empty() { d.dynamo[0].give(table, items)?; items = []; heavy = 0 }
+            let l: [u8] = line
+            let top = skim(l)?
+            let .Some(make) = skim_field(l, top, "table")? else { continue }
+            table = skim_word(l, make, "TableName")?
+            t.next(out, table)
+            if skim_field(l, top, "rows_only")? is .Some(_) { if !there.contains(table.clone()) { fail Fault { text: "There is no table ${table}", hint: "This file only holds rows, so its tables must be there." } }; continue }
+            if there.contains(table.clone()) { fail Fault { text: "There is a table ${table} already", hint: "It was left as it is. Delete it first, or restore to another region." } }
+            let _ = d.dynamo[0].ask("CreateTable", line[make.from..make.to], "")?
+            made.push(table.clone())
+            // A new table takes a moment before it can be used.
+            let tries: u64 = 0
+            while true {
+                let said = d.dynamo[0].ask("DescribeTable", table_word(table), "")?
+                let x = said.view_of()
+                let ready = if skim_field(x, skim(x)?, "Table")? is .Some(v) { skim_word(x, v, "TableStatus")? == "ACTIVE" } else { false }
+                if ready { break }
+                tries += 1
+                if tries > 600 { fail Fault.of("${table} did not become ready") }
+                std.sys.Clock.sleep(std.time.millis(500))
+                stop_here()?
+            }
+            let ttl = skim_word(l, top, "ttl")?
+            if ttl.len() > 0 {
+                let body = "{\"TableName\":"
+                push_json_text(mut body, table)
+                body.push(",\"TimeToLiveSpecification\":{\"Enabled\":true,\"AttributeName\":")
+                push_json_text(mut body, ttl)
+                body.push("}}")
+                let _ = d.dynamo[0].ask("UpdateTimeToLive", body, "")?
+            }
+        }
+        let rest = b[from..].to_vec()
+        hold.clear()
+        hold.push_bytes(rest.view_of())
+        t.step.bytes = s.at
+        t.tell(out, false)
+        if n == 0 { break }
+    }
+    if !items.is_empty() { d.dynamo[0].give(table, items)? }
+}
+
+// ---- DuckDB: a new file, filled by the engine itself. Only this program may read the old one now.
+
+priv fn Db.duck_out(mut d: Db, file: str, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+    t.tell(out, true)
+    let base = d.word("SELECT current_database()")?
+    let _ = d.run("ATTACH ${d.engine.literal(file)} AS snom_copy", [], 0)?
+    let wrong: Option<Fault> = try { let _ = d.run("COPY FROM DATABASE ${d.engine.ident(base)} TO snom_copy", [], 0)?; .None } catch { f => .Some(f) }
+    let _ = d.run("DETACH snom_copy", [], 0) ?? Outcome {}
+    if wrong is .Some(f) { fail f }
+}
+
+// ---- Oracle: Data Pump, which only writes on the server. The file is fetched from there and taken away again.
+
+priv const PUMP: str = "DATA_PUMP_DIR"
+
+/// All of a copy is from one moment. Not every login may ask for its number, and from the time it is only known to
+/// about three seconds, so then it waits until what was just written is surely in it.
+priv const NOW_THERE: str = "BEGIN EXECUTE IMMEDIATE 'BEGIN :1 := DBMS_FLASHBACK.GET_SYSTEM_CHANGE_NUMBER; END;' USING OUT n; EXCEPTION WHEN OTHERS THEN DBMS_SESSION.SLEEP(4); n := TIMESTAMP_TO_SCN(SYSTIMESTAMP); END;"
+
+/// The schema that is copied: that of whoever is logged in.
+pub fn Db.ora_me(mut d: Db) -> str needs { Line } fails { Fault } {
+    let me = d.word("SELECT user FROM dual")?
+    if me == "SYSTEM" || me == "SYS" { fail Fault { text: "${me} only holds what Oracle keeps for itself", hint: "A backup is of one schema. Log in as the owner of the tables." } }
+    // It is only listed for those who may use it.
+    if d.word("SELECT count(*) FROM all_directories WHERE directory_name = '${PUMP}'")? == "0" { fail Fault { text: "This login may not use Oracle's folder for copies", hint: "An administrator can allow it:\nGRANT READ, WRITE ON DIRECTORY ${PUMP} TO ${d.engine.ident(me)};" } }
+    me
+}
+
+/// Starts a job, waits for its end, and reads its log. Whatever happens, the job does not go on alone.
+priv fn Db.ora_job(mut d: Db, job: str, code: str, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+    let e = d.engine
+    let _ = d.run(code, [], 0)?
+    let wrong: Option<Fault> = try {
+        while d.word("SELECT count(*) FROM user_datapump_jobs WHERE job_name = ${e.literal(job)} AND state <> 'NOT RUNNING'")? != "0" {
+            stop_here()?
+            std.sys.Clock.sleep(std.time.millis(300))
+            t.tell(out, false)
+        }
+        .None
+    } catch { f => .Some(f) }
+    if wrong is .Some(f) {
+        provide { Stop.Never } { let _ = d.run("DECLARE h NUMBER; BEGIN h := DBMS_DATAPUMP.ATTACH(${e.literal(job)}); DBMS_DATAPUMP.STOP_JOB(h, 1, 0); END;", [], 0) ?? Outcome {} }
+        fail f
+    }
+    let size = d.ora_size("${job}.log")?
+    let log = std.text.from_utf8_lossy(d.ora_part("${job}.log", if size > 60000 { size - 60000 } else { 0 }, 60000)?.view_of())
+    t.step.log = log.clone()
+    let why: Vec<str> = []
+    for l in log.split("\n") {
+        // The user is there already when it restores into itself.
+        if l.starts_with("ORA-") && !l.starts_with("ORA-31684") && !l.starts_with("ORA-39083") && why.len() < 3 { why.push(l.trim().clone()) }
+    }
+    if !why.is_empty() { fail Fault { text: why[0].clone(), hint: if why.len() > 1 { why[1].clone() } else { "" } } }
+}
+
+/// How long a file in that folder is.
+priv fn Db.ora_size(mut d: Db, name: str) -> u64 needs { Line } fails { Fault } {
+    whole(d.word("WITH FUNCTION snom_size RETURN NUMBER IS BEGIN RETURN DBMS_LOB.GETLENGTH(BFILENAME('${PUMP}', '${name}')); END; SELECT snom_size() FROM dual")?) ?? 0
+}
+
+/// A piece of such a file, at most a megabyte.
+priv fn Db.ora_part(mut d: Db, name: str, at: u64, most: u64) -> Vec<u8> needs { Line } fails { Fault } {
+    let r = d.run("WITH FUNCTION snom_part(o NUMBER) RETURN RAW IS b BFILE := BFILENAME('${PUMP}', '${name}'); v RAW(2000); n INTEGER := 2000; BEGIN DBMS_LOB.OPEN(b); IF o > DBMS_LOB.GETLENGTH(b) THEN DBMS_LOB.CLOSE(b); RETURN NULL; END IF; DBMS_LOB.READ(b, n, o, v); DBMS_LOB.CLOSE(b); RETURN v; END; SELECT snom_part((LEVEL - 1) * 2000 + ${at + 1}) FROM dual CONNECT BY LEVEL <= ${(most + 1999) / 2000}", [], 0)?
+    let out: Vec<u8> = []
+    for i in 0..r.rows.count() { if !r.rows.is_null(i, 0) { let some = std.enc.hex_decode_vec("${r.rows.cell(i, 0)[2..]}") ?? []; for b in some { out.push(b) } } }
+    out
+}
+
+priv fn Db.ora_tidy(mut d: Db, job: str) needs { Line } {
+    provide { Stop.Never } { for end in [".dmp", ".log"] { let _ = d.run("BEGIN UTL_FILE.FREMOVE('${PUMP}', '${job}${end}'); END;", [], 0) ?? Outcome {} } }
+}
+
+priv fn ora_job_name() -> str needs { std.sys.Random } fails { Fault } { "SYS_EXPORT_SNOM_${std.text.ascii_upper_str(std.enc.hex_str((try { std.sys.Random.bytes(5)? } catch { _ => fail Fault.of("No random numbers") }).view_of()))}" }
+
+priv fn ora_files(job: str, h: str) -> str { "DBMS_DATAPUMP.ADD_FILE(${h}, '${job}.dmp', '${PUMP}'); DBMS_DATAPUMP.ADD_FILE(${h}, '${job}.log', '${PUMP}', NULL, DBMS_DATAPUMP.KU$$_FILE_TYPE_LOG_FILE);" }
+
+priv fn Db.ora_out(mut d: Db, ask: CopyAsk, mut s: Sink, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+    let e = d.engine
+    let me = d.ora_me()?
+    let job = ora_job_name()?
+    let only = ""
+    if !ask.tables.is_empty() {
+        let names: Vec<str> = []
+        for x in ask.tables { names.push(e.literal(x.name)) }
+        only = "DBMS_DATAPUMP.METADATA_FILTER(h, 'INCLUDE_PATH_EXPR', 'IN (''TABLE'')'); DBMS_DATAPUMP.METADATA_FILTER(h, 'NAME_EXPR', ${e.literal("IN (${std.text.join(names, ", ")})")}, 'TABLE');"
+    }
+    if ask.part is .Structure { only = "${only} DBMS_DATAPUMP.DATA_FILTER(h, 'INCLUDE_ROWS', 0);" }
+    t.step.now = "Oracle writes it on the server"
+    t.tell(out, true)
+    let wrong: Option<Fault> = try {
+        d.ora_job(job, "DECLARE h NUMBER; n NUMBER; BEGIN ${NOW_THERE} h := DBMS_DATAPUMP.OPEN('EXPORT', 'SCHEMA', NULL, '${job}'); ${ora_files(job, "h")} DBMS_DATAPUMP.METADATA_FILTER(h, 'SCHEMA_EXPR', ${e.literal("IN (${e.literal(me)})")}); DBMS_DATAPUMP.SET_PARAMETER(h, 'FLASHBACK_SCN', n); ${only} DBMS_DATAPUMP.START_JOB(h); DBMS_DATAPUMP.DETACH(h); END;", out, mut t)?
+        t.step.size = d.ora_size("${job}.dmp")?
+        t.step.now = "Fetching it"
+        let at: u64 = 0
+        while at < t.step.size {
+            stop_here()?
+            let b = d.ora_part("${job}.dmp", at, 1_000_000)?
+            if b.is_empty() { fail Fault.of("The file on the server got shorter") }
+            s.put(b.view_of())?
+            at += b.len()
+            t.step.bytes = at
+            t.tell(out, false)
+        }
+        .None
+    } catch { f => .Some(f) }
+    d.ora_tidy(job)
+    if wrong is .Some(f) { fail f }
+}
+
+priv fn Db.ora_in(mut d: Db, ask: CopyAsk, mut s: Source, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+    let e = d.engine
+    let me = d.ora_me()?
+    if ask.head.base.len() == 0 { fail Fault { text: "The file does not say which schema it holds", hint: "Put it on the server and use impdp." } }
+    let job = ora_job_name()?
+    t.step.now = "Sending it"
+    let wrong: Option<Fault> = try {
+        let part = std.bytes.Bytes.new()
+        while true {
+            stop_here()?
+            part.clear()
+            if s.more(256_000, mut part)? == 0 { break }
+            let code = "DECLARE f UTL_FILE.FILE_TYPE; BEGIN f := UTL_FILE.FOPEN('${PUMP}', '${job}.dmp', 'ab', 32767); "
+            let b = part.view_of()
+            let at: u64 = 0
+            while at < b.len() { let to = std.num.min<u64>(at + 16000, b.len()); code.push("UTL_FILE.PUT_RAW(f, HEXTORAW('${std.enc.hex_str(b[at..to])}')); "); at = to }
+            code.push("UTL_FILE.FCLOSE(f); END;")
+            let _ = d.run(code, [], 0)?
+            t.step.bytes = s.at
+            t.tell(out, false)
+        }
+        t.step.now = "Oracle reads it on the server"
+        t.tell(out, true)
+        // Where it was stored there means nothing here.
+        d.ora_job(job, "DECLARE h NUMBER; BEGIN h := DBMS_DATAPUMP.OPEN('IMPORT', 'FULL', NULL, '${job}'); ${ora_files(job, "h")} ${if ask.head.base != me { "DBMS_DATAPUMP.METADATA_REMAP(h, 'REMAP_SCHEMA', ${e.literal(ask.head.base)}, ${e.literal(me)});" } else { "" }} DBMS_DATAPUMP.METADATA_TRANSFORM(h, 'SEGMENT_ATTRIBUTES', 0); DBMS_DATAPUMP.START_JOB(h); DBMS_DATAPUMP.DETACH(h); END;", out, mut t)?
+        .None
+    } catch { f => .Some(f) }
+    d.ora_tidy(job)
+    if wrong is .Some(f) { fail f }
+}

@@ -162,6 +162,39 @@ def imports():
     assert d.ask("select name, city from customers where id > 900 order by id") == [("Zed Test", "Oslo"), ('Quote "Q"', None)], said
 
 
+def backs_up():
+    d = Desk("backs_up")
+    said = d.play("menu 8", "wait 200", "key cmd+enter", "idle", "wait 60", "say", "key cmd+enter", "say")
+    assert "CopyAt.Ended" in said[0] and "copied=" in said[0], said
+    assert "copy=" not in said[1], said
+    made = [f for f in d.home.iterdir() if f.name.startswith("shop ")]
+    assert len(made) == 1, list(d.home.iterdir())
+    with sqlite3.connect(made[0]) as db:
+        assert db.execute("select * from orders order by id").fetchall() == d.ask("select * from orders order by id")
+    assert len(json.loads((d.home / "backups.json").read_text())) == 1
+
+
+def restores():
+    d = Desk("restores")
+    text = d.dir / "a 'dump'.sql"
+    with sqlite3.connect(d.path) as db:
+        text.write_text("PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\n" + "\n".join(list(db.iterdump())[1:-1]) + "\nCOMMIT;\n")
+    said = d.play(f"drop {text}", "idle", "wait 200", "say", "key cmd+enter", "idle", "wait 60", "say", "key cmd+enter", "wait 200", "say")
+    assert "CopyAt.Choose" in said[0], said
+    assert "copied=" in said[1], said
+    assert "up=true" in said[2] and "copy=" not in said[2], said
+    with sqlite3.connect(d.home / "a 'dump' restored.db") as db:
+        assert db.execute("select * from customers order by id").fetchall() == d.ask("select * from customers order by id")
+
+
+def plain_sql_is_no_backup():
+    d = Desk("plain")
+    text = d.dir / "notes.sql"
+    text.write_text("select 41 + 1 as answer")
+    said = d.play(f"drop {text}", "idle", "wait 100", "key cmd+enter", "idle", "wait 60", "say")
+    assert "copy=" not in said[0] and "cell=42" in said[0], said
+
+
 def exports():
     d = Desk("exports")
     d.play(*table("orders"), "key shift+cmd+e", "wait 80", "key cmd+enter", "idle", "wait 200", "say")
@@ -251,7 +284,7 @@ def try_one(case):
 
 
 cases = [edit_waits, edit_saves, edit_undone, delete_row, failed_batch, drop_asks, drop_agreed, wide_delete_asks, production_asks, read_only,
-         paging, mistakes, several, imports, exports, structure, comes_back, keeps_no_password, asks_an_agent, switches, long_list, closed_port, broken_file, shapes_index]
+         paging, mistakes, several, imports, backs_up, restores, plain_sql_is_no_backup, exports, structure, comes_back, keeps_no_password, asks_an_agent, switches, long_list, closed_port, broken_file, shapes_index]
 if len(sys.argv) > 1:
     cases = [c for c in cases if c.__name__ in sys.argv[1:]]
 with ThreadPoolExecutor(4) as pool:

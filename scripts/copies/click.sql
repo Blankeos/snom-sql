@@ -1,0 +1,12 @@
+CREATE TABLE people(id UInt64, name Nullable(String), big Decimal(76, 20), raw String, m Enum8('sad' = 1, 'it\'s' = 2), ts DateTime64(6, 'Asia/Manila'), l Array(Nullable(Int32)), mp Map(String, UInt8), t Tuple(a Int8, b String), u UUID, f Float64, lc LowCardinality(String), ip IPv6, n Nested(x Int8, y String), twice UInt64 MATERIALIZED id * 2, INDEX low name TYPE bloom_filter GRANULARITY 4) ENGINE = MergeTree PARTITION BY id % 3 ORDER BY (id) SETTINGS index_granularity = 1024;
+INSERT INTO people(id, name, big, raw, m, ts, l, mp, t, u, f, lc, ip) VALUES (18446744073709551615, 'Ünïcödé 🐘 \'"\\\n', 12345678901234567890123456789012345678901234567890.01234567890123456789, unhex('00FF270A'), 'it\'s', '2026-01-01 00:00:00.123456', [1, NULL], {'k': 1}, (1, 'x'), '00000000-0000-0000-0000-000000000001', nan, 'lc', '::1');
+INSERT INTO people(id, name) SELECT number, if(number % 7 = 0, NULL, toString(number)) FROM numbers(200000);
+CREATE TABLE `odd.``ta ble`(`a b` Int32, `select` String) ENGINE = Log;
+INSERT INTO `odd.``ta ble` VALUES (1, 'x');
+CREATE TABLE empty_one(x Int8) ENGINE = Memory;
+CREATE VIEW a_view AS SELECT name, id FROM people WHERE id < 10;
+CREATE TABLE sums(m Int8, n UInt64) ENGINE = SummingMergeTree ORDER BY m;
+CREATE MATERIALIZED VIEW to_sums TO sums AS SELECT toInt8(id % 5) AS m, count() AS n FROM people GROUP BY m;
+CREATE MATERIALIZED VIEW own_sums ENGINE = SummingMergeTree ORDER BY m POPULATE AS SELECT toInt8(id % 4) AS m, count() AS n FROM people GROUP BY m;
+INSERT INTO people(id, name) SELECT number + 1000000, 'late' FROM numbers(10);
+CREATE DICTIONARY dict(id UInt64, name String) PRIMARY KEY id SOURCE(NULL()) LIFETIME(0) LAYOUT(FLAT());

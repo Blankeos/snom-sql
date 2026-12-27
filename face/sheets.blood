@@ -58,6 +58,7 @@ pub fn draw_sheets(mut v: ui.View<Msg>, a: App) {
                 press(mut v, l, "yes", "Choose where…", .Main, .ExportGo)
             }
         }
+        .Copy => draw_copy(mut v, a)
         .Import { rows, map, name } => draw_import(mut v, a, rows, map, name)
         .Value { tab, row, col, .. } => {
             let (w, h) = (std.num.min<f32>(a.w - 80.0, 700.0), std.num.min<f32>(a.h - 180.0, std.num.clamp<f32>(tab.script.lines.len().to_f32() * Tab.step_y(a.edit_size()) + 40.0, 140.0, 460.0)))
@@ -328,6 +329,8 @@ pub fn draw_menus(mut v: ui.View<Msg>, a: App) {
             }
             if a.can_export() { list.push(("Export rows…", "⇧⌘E", .Export)) }
             if t.width() > 0 { list.push((if a.details { "Hide row details" } else { "Row details" }, "⌘I", .Details)) }
+            list.push(("Back up…", "", .Backup))
+            list.push(("Restore…", "", .Restore))
             list.push(("Reload", "⌘R", .Reload))
             // Up from the foot of a table; from the bar of a query to wherever there is room.
             let tall = list.len().to_f32() * (LINE + 1.0) + 9.0
@@ -339,6 +342,8 @@ pub fn draw_menus(mut v: ui.View<Msg>, a: App) {
             menu_rule(mut v, l, "rule")
             menu_item(mut v, l, 100, "All connections", "", false, .Do(.Home))
             menu_item(mut v, l, 101, "New connection", "⌘N", false, .Do(.NewConnection))
+            if a.working() { menu_item(mut v, l, 104, "Back up…", "", false, .Do(.Backup)) }
+            menu_item(mut v, l, 105, "Restore…", "", false, .Do(.Restore))
             menu_item(mut v, l, 103, "Reload", "⌘R", false, .Do(.Reload))
             if a.working() { menu_item(mut v, l, 102, "Disconnect", "", false, .Leave(a.here)) }
         }

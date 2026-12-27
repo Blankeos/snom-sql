@@ -1,0 +1,499 @@
+/// Whole databases to a file and back: what each database can do, what its files look like, and which of
+/// its own programs does the work with which words. Nothing here runs anything.
+namespace snom
+
+/// What goes in a file.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Portion { Both, Structure, Rows }
+
+pub fn Portion.word(p: Portion) -> str { match p { .Both => "Structure and rows", .Structure => "Structure", .Rows => "Rows" } }
+
+/// What a file with a whole database in it is. Most belong to the database's own programs. `Lines` are
+/// files this app writes itself, as statements in the database's own language.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Kind { None, PgDump, PgText, MyText, LiteFile, LiteText, DuckFile, Archive, Bacpac, Gbak, Rdb, RedisText, ClickTar, CockText, CqlText, Surql, DynamoText, OracleDump }
+
+pub fn Kind.name(k: Kind) -> str {
+    match k {
+        .None => "", .PgDump => "PostgreSQL archive", .PgText => "SQL text", .MyText => "SQL text", .LiteFile => "SQLite database", .LiteText => "SQL text", .DuckFile => "DuckDB database"
+        .Archive => "MongoDB archive", .Bacpac => "BACPAC", .Gbak => "Firebird backup", .Rdb => "Redis snapshot", .RedisText => "Redis commands", .ClickTar => "Tables in a tar", .CockText => "SQL text"
+        .CqlText => "CQL text", .Surql => "SurrealQL text", .DynamoText => "JSON lines", .OracleDump => "Data Pump file"
+    }
+}
+
+pub fn Kind.ext(k: Kind) -> str {
+    match k {
+        .None => "", .PgDump => "dump", .PgText | .MyText | .LiteText | .CockText => "sql", .LiteFile => "db", .DuckFile => "duckdb", .Archive => "archive.gz", .Bacpac => "bacpac", .Gbak => "fbk"
+        .Rdb => "rdb", .RedisText => "redis", .ClickTar => "tar", .CqlText => "cql", .Surql => "surql", .DynamoText => "jsonl", .OracleDump => "dmp"
+    }
+}
+
+/// The files a database can be written to, the best one first. Empty when there is no way from here.
+pub fn Engine.kinds(e: Engine) -> Vec<Kind> {
+    match e {
+        .Postgres => [.PgDump, .PgText], .Cockroach => [.CockText], .MySql | .MariaDb | .TiDb => [.MyText], .Sqlite => [.LiteFile, .LiteText], .LibSql => [.LiteText], .DuckDb => [.DuckFile]
+        .ClickHouse => [.ClickTar], .Mongo => [.Archive], .SqlServer => [.Bacpac], .Redis => [.RedisText, .Rdb], .Cassandra | .Scylla => [.CqlText], .Firebird => [.Gbak], .Surreal => [.Surql], .Dynamo => [.DynamoText]
+        .Oracle => [.OracleDump]
+        .Redshift | .Greengage | .Trino | .Snowflake | .BigQuery => []
+    }
+}
+
+/// Why a file of this kind cannot be restored from here. Empty when it can.
+pub fn Engine.refuses(e: Engine, k: Kind) -> (str, str) {
+    if e.takes(k) { return ("", "") }
+    if k is .None { return ("This is not a backup the app knows", "") }
+    if k is .Rdb && e is .Redis { return ("Redis only reads a snapshot when it starts", "Stop the server, put the file in its data folder as dump.rdb, and start it. For a backup that restores from here, choose Redis commands.") }
+    ("This is a backup of ${k.home()}", "Connect to one of those to restore it.")
+}
+
+/// Whether a file of this kind can be restored into such a database.
+pub fn Engine.takes(e: Engine, k: Kind) -> bool { !(k is .Rdb | .None) && e.kinds().contains(k) }
+
+/// The engine that made files of this kind, for opening the right connection.
+pub fn Kind.home(k: Kind) -> str {
+    match k {
+        .PgDump | .PgText => "PostgreSQL", .MyText => "MySQL, MariaDB or TiDB", .LiteFile | .LiteText => "SQLite", .DuckFile => "DuckDB", .Archive => "MongoDB", .Bacpac => "SQL Server", .Gbak => "Firebird"
+        .Rdb | .RedisText => "Redis", .ClickTar => "ClickHouse", .CockText => "CockroachDB", .CqlText => "Cassandra or ScyllaDB", .Surql => "SurrealDB", .DynamoText => "DynamoDB", .OracleDump => "Oracle", .None => ""
+    }
+}
+
+/// Why there is no backup or restore from here, and what to do instead. Both empty when there is.
+pub fn Engine.no_copy(e: Engine) -> (str, str) {
+    match e {
+        .Redshift => ("Redshift only copies to and from S3", "pg_dump does not work with it. Take a snapshot in the AWS console, or run UNLOAD and COPY with a bucket. Single tables: Export rows.")
+        .Greengage => ("Greengage is backed up on its own server", "Run gpbackup on the coordinator, and gprestore to go back. PostgreSQL's own pg_dump does not know how its tables are spread over the segments.")
+        .Trino => ("Trino keeps no data of its own", "Back up the databases behind its catalogs. Single tables: Export rows.")
+        .Snowflake => ("Snowflake only copies to a stage", "Time Travel and CLONE go back in time without a file. For files, run COPY INTO @~ and fetch them with snow stage copy. Single tables: Export rows.")
+        .BigQuery => ("BigQuery only copies to Cloud Storage", "Run bq extract with a bucket, or make a table snapshot. Single tables: Export rows.")
+        _ => ("", "")
+    }
+}
+
+/// What part of a database a file of this kind can hold.
+pub fn Kind.parts(k: Kind, e: Engine) -> Vec<Portion> {
+    match k {
+        .PgDump | .PgText | .MyText | .ClickTar | .CqlText | .CockText | .LiteText | .DynamoText => [.Both, .Structure, .Rows]
+        .Gbak | .Surql => [.Both, .Structure]
+        _ => { let _ = e; [.Both] }
+    }
+}
+
+/// Whether single tables can be chosen.
+pub fn Kind.picks(k: Kind) -> bool { k is .PgDump | .PgText | .MyText | .LiteText | .Archive | .ClickTar | .CqlText | .CockText | .Surql | .DynamoText }
+
+/// The first kind of file that can hold this choice, starting with the one that is set.
+pub fn kind_for(e: Engine, now: Kind, part: Portion, some: bool) -> Kind {
+    let all: Vec<Kind> = [now]
+    for k in e.kinds() { all.push(k) }
+    for k in all { if k.parts(e).contains(part) && (k.picks() || !some) { return k } }
+    now
+}
+
+/// The program that writes or restores such a file. Empty when the app does it itself.
+pub fn Kind.tool(k: Kind, e: Engine, restore: bool) -> str {
+    match k {
+        .PgDump => if restore { "pg_restore" } else { "pg_dump" }
+        .PgText => if restore { "psql" } else { "pg_dump" }
+        .MyText => if e is .MariaDb { if restore { "mariadb" } else { "mariadb-dump" } } else { if restore { "mysql" } else { "mysqldump" } }
+        .LiteFile => "sqlite3"
+        .LiteText => if e is .LibSql { "" } else { "sqlite3" }
+        .Archive => if restore { "mongorestore" } else { "mongodump" }
+        .Bacpac => "sqlpackage", .Gbak => "gbak", .Rdb => "redis-cli"
+        _ => ""
+    }
+}
+
+/// How to get a program: a command to copy, or a page to open when Homebrew does not have it.
+pub fn tool_from(name: str) -> (str, str) {
+    match name {
+        "pg_dump" | "pg_restore" | "psql" => ("brew install libpq", "")
+        "mysqldump" | "mysql" => ("brew install mysql-client", "")
+        "mariadb-dump" | "mariadb" => ("brew install mariadb", "")
+        "mongodump" | "mongorestore" => ("brew install mongodb/brew/mongodb-database-tools", "")
+        "redis-cli" => ("brew install redis", "")
+        "sqlpackage" => ("brew install dotnet && dotnet tool install -g microsoft.sqlpackage", "")
+        "gbak" => ("", "https://firebirdsql.org/en/server-packages/")
+        _ => ("", "")
+    }
+}
+
+// ---- Programs
+
+/// A program found on this Mac.
+@derive(Eq, Show)
+pub struct Tool { path: str, version: str = "", major: u64 = 0, minor: u64 = 0 }
+
+/// The version in what a program says about itself.
+pub fn version_of(said: str) -> str {
+    let text = said.clone()
+    // `mariadb-dump from 13.1.2-MariaDB, client 10.20`, and before that `Ver 10.19 Distrib 10.11.6-MariaDB`.
+    for mark in ["Distrib ", " from ", "Ver ", "version: ", "-V"] { if cut_at(text, mark) is .Some((_, after)) { text = after; break } }
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        let starts = c >= '0' && c <= '9' && (i == 0 || !(text.byte(i - 1) >= 'a' && text.byte(i - 1) <= 'z') && text.byte(i - 1) != '/')
+        if !starts { i += 1; continue }
+        let end = i
+        while end < text.len() && (text.byte(end) >= '0' && text.byte(end) <= '9' || text.byte(end) == '.') { end += 1 }
+        while end > i && text.byte(end - 1) == '.' { end -= 1 }
+        return text[i..end].clone()
+    }
+    ""
+}
+
+/// The first two numbers of a version.
+pub fn numbers_of(version: str) -> (u64, u64) {
+    let parts = version_of(version).split(".")
+    (if parts.len() > 0 { whole(parts[0]) ?? 0 } else { 0 }, if parts.len() > 1 { whole(parts[1]) ?? 0 } else { 0 })
+}
+
+/// Picks the program for a server. `pg_dump` refuses servers newer than itself, and a much newer one writes
+/// things an older server does not know, so the closest one that is not older is best.
+pub fn pick_tool(name: str, tools: Vec<Tool>, server: str) -> Tool fails { Fault } {
+    let (from, page) = tool_from(name)
+    if tools.is_empty() { fail Fault { text: "${name} is not on this Mac", hint: if from.len() > 0 { from.clone() } else { page.clone() }, code: "missing" } }
+    let (major, minor) = numbers_of(server)
+    let strict = name == "pg_dump" || name == "pg_restore" || name == "psql"
+    let closest = strict || name.starts_with("mysql")
+    let best: Option<Tool> = .None
+    let newest = tools[0].clone()
+    for t in tools {
+        if t.major > newest.major || t.major == newest.major && t.minor > newest.minor { newest = t.clone() }
+        if major > 0 && t.major < major { continue }
+        if best is .Some(b) { if b.major < t.major || b.major == t.major && b.minor >= t.minor { continue } }
+        best = .Some(t.clone())
+    }
+    let _ = minor
+    if closest && best is .Some(b) { return b }
+    if strict { fail Fault { text: "${name} ${newest.version} is too old for this server", hint: from.replace("install", "upgrade"), code: "old" } }
+    newest
+}
+
+/// What a program is started with. `{room}` stands for a private folder that is gone afterwards.
+@derive(Eq, Show)
+pub struct Run {
+    tool: str
+    args: Vec<str> = []
+    env: Vec<(str, str)> = []
+    /// Files that only this program needs, like the one its password is in.
+    files: Vec<(str, str)> = []
+    /// The folder it works in. Empty is the private one.
+    folder: str = ""
+    input: str = ""
+    /// What it prints goes here instead of to the log.
+    output: str = ""
+}
+
+/// Where a server is reached, and with what.
+pub struct Door {
+    profile: Profile
+    password: str = ""
+    /// Where a tunnel ends on this Mac. 0 is no tunnel.
+    hop: u16 = 0
+}
+
+/// What somebody asked for.
+pub struct CopyAsk {
+    restore: bool = false
+    kind: Kind = .None
+    part: Portion = .Both
+    /// The chosen tables, and the ones that were not. Both are empty for everything.
+    tables: Vec<Thing> = []
+    rest: Vec<Thing> = []
+    path: str = ""
+    /// The database, or file, a restore fills.
+    into: str = ""
+    /// It is there already and has things in it that may be replaced.
+    over: bool = false
+    /// Who owned things and who may use them comes back too.
+    owners: bool = false
+    /// The file was not made here, so it is not trusted.
+    foreign: bool = false
+    head: FileHead = FileHead {}
+}
+
+/// A value for a PostgreSQL connection string.
+pub fn conninfo(text: str) -> str { "'${text.replace("\\", "\\\\").replace("'", "\\'")}'" }
+
+/// A name for `--table`, which would otherwise be read as a pattern.
+pub fn pg_pattern(t: Thing) -> str { "\"${t.schema.replace("\"", "\"\"")}\".\"${t.name.replace("\"", "\"\"")}\"" }
+
+/// A value in one of MySQL's option files.
+pub fn my_value(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\t", "\\t").replace("\r", "\\r")}\"" }
+
+/// An argument of one of `sqlite3`'s own commands.
+pub fn lite_word(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")}\"" }
+
+/// Where the Mac keeps the certificates it trusts, as a file.
+priv const ROOTS: str = "/etc/ssl/cert.pem"
+
+priv fn unnameable(tool: str) -> Fault {
+    Fault { text: "${tool} cannot check the server's name through an SSH tunnel", hint: "The certificate names the server, but the tunnel ends on this Mac. The tunnel itself is encrypted, so “Encrypted” without the check is enough here." }
+}
+
+priv fn pg_run(d: Door, tool: str, base: str) -> Run {
+    let p: view Profile = d.profile
+    let r = Run { tool: tool.clone() }
+    r.env = [("PGHOST", p.host.clone()), ("PGPORT", "${if d.hop > 0 { d.hop } else { p.port }}"), ("PGUSER", if p.user.len() > 0 { p.user.clone() } else { "postgres" }), ("PGDATABASE", base.clone())]
+    // The name stays the server's own, so its certificate can still be checked.
+    if d.hop > 0 { r.env.push(("PGHOSTADDR", "127.0.0.1")) }
+    r.env.push(("PGSSLMODE", match p.secure { .Off => "disable", .Try => "prefer", .On => "require", .Check => "verify-full" }))
+    if p.secure is .Check { r.env.push(("PGSSLROOTCERT", "system")) }
+    r.env.push(("PGGSSENCMODE", "disable"))
+    r.env.push(("PGCONNECT_TIMEOUT", "15"))
+    r.env.push(("PGPASSFILE", "{room}/pgpass"))
+    r.files.push(("pgpass", if d.password.len() > 0 { "*:*:*:*:${d.password.replace("\\", "\\\\").replace(":", "\\:")}\n" } else { "" }))
+    r
+}
+
+priv fn my_run(d: Door, tool: str, maria: bool) -> Run fails { Fault } {
+    let p: view Profile = d.profile
+    if d.hop > 0 && p.secure is .Check { fail unnameable(if maria { "mariadb-dump" } else { "mysqldump" }) }
+    let r = Run { tool: tool.clone() }
+    let own = "[client]\npassword=${my_value(d.password)}\n"
+    if maria {
+        own.push(match p.secure { .Off => "skip-ssl\n", .Try => "skip-ssl-verify-server-cert\n", .On => "ssl\nskip-ssl-verify-server-cert\n", .Check => "ssl\nssl-verify-server-cert\nssl-ca=${ROOTS}\n" })
+    } else {
+        own.push(match p.secure { .Off => "ssl-mode=DISABLED\n", .Try => "ssl-mode=PREFERRED\n", .On => "ssl-mode=REQUIRED\n", .Check => "ssl-mode=VERIFY_IDENTITY\nssl-ca=${ROOTS}\n" })
+        // A password over plain text is protected by the server's own key, which has to be asked for.
+        if !(p.secure is .Check) { own.push("get-server-public-key\n") }
+    }
+    r.files.push(("my.cnf", own))
+    // Only this file is read, and what is said here goes before anything kept in a login file.
+    r.args = ["--defaults-file={room}/my.cnf", "--host=${if d.hop > 0 { "127.0.0.1" } else { p.host.clone() }}", "--port=${if d.hop > 0 { d.hop } else { p.port }}", "--user=${if p.user.len() > 0 { p.user.clone() } else { "root" }}", "--protocol=TCP"]
+    r.env.push(("MYSQL_TEST_LOGIN_FILE", "{room}/none"))
+    r
+}
+
+/// The address `mongodump` takes, with the password in it. It only ever goes into a file.
+pub fn mongo_address(d: Door) -> str {
+    let p: view Profile = d.profile
+    let srv = p.option("srv") == "1"
+    let who = if p.user.len() > 0 { "${percent_encode(p.user)}:${percent_encode(d.password)}@" } else { "" }
+    let place = if d.hop > 0 { "127.0.0.1:${d.hop}" } else if srv || p.host.contains(",") || p.port == 0 { p.host.clone() } else if p.host.contains(":") { "[${p.host}]:${p.port}" } else { "${p.host}:${p.port}" }
+    let words: Vec<str> = []
+    for o in p.options.split("&") { if o.len() > 0 && !o.starts_with("srv=") { words.push(o.clone()) } }
+    if !srv { match p.secure { .Off => {}, .Try => {}, .On => words.push("tls=true&tlsInsecure=true"), .Check => words.push("tls=true") } }
+    if d.hop > 0 { words.push("directConnection=true") }
+    "mongodb${if srv { "+srv" } else { "" }}://${who}${place}/${if words.is_empty() { "" } else { "?${std.text.join(words, "&")}" }}"
+}
+
+priv fn mongo_run(d: Door, tool: str) -> Run fails { Fault } {
+    if d.hop > 0 && d.profile.secure is .Check { fail unnameable("mongodump") }
+    let r = Run { tool: tool.clone(), args: ["--config={room}/mongo.yaml"] }
+    r.files.push(("mongo.yaml", "uri: \"${mongo_address(d).replace("\\", "\\\\").replace("\"", "\\\"")}\"\n"))
+    r
+}
+
+/// Stars, dollars and backslashes mean something in the names `mongorestore` takes.
+pub fn mongo_name(text: str) -> str { text.replace("\\", "\\\\").replace("*", "\\*").replace("$$", "\\$$") }
+
+priv fn mssql_run(d: Door, tool: str, action: str, side: str, base: str) -> Run fails { Fault } {
+    let p: view Profile = d.profile
+    let r = Run { tool: tool.clone() }
+    let host = if d.hop > 0 { "127.0.0.1,${d.hop}" } else { "${p.host},${p.port}" }
+    r.args = ["/Action:${action}", "/${side}ServerName:tcp:${host}", "/${side}DatabaseName:${base}", "/${side}User:${p.user}"]
+    match p.secure {
+        .Off => r.args.push("/${side}EncryptConnection:False")
+        .Try | .On => { r.args.push("/${side}EncryptConnection:True"); r.args.push("/${side}TrustServerCertificate:True") }
+        .Check => { r.args.push("/${side}EncryptConnection:True"); if d.hop > 0 { r.args.push("/${side}HostNameInCertificate:${p.host}") } }
+    }
+    // The file it reads has no way to write a double quote.
+    if d.password.contains("\"") { fail Fault { text: "sqlpackage cannot take a password with a double quote", hint: "Not without showing it to every program on this Mac. Use a login with another password for this." } }
+    r.args.push("@{room}/more.rsp")
+    r.files.push(("more.rsp", "/${side}Password:\"${d.password}\"\n"))
+    r.env = [("DOTNET_CLI_TELEMETRY_OPTOUT", "1"), ("DOTNET_NOLOGO", "1"), ("DACFX_TELEMETRY_OPTOUT", "true")]
+    r
+}
+
+priv fn fire_run(d: Door, tool: str) -> Run {
+    let r = Run { tool: tool.clone() }
+    r.files.push(("password", "${d.password}\n"))
+    r.args = ["-user", d.profile.user.clone(), "-fetch_password", "{room}/password", "-verify"]
+    r
+}
+
+priv fn gbak_place(d: Door, path: str) -> str { let p: view Profile = d.profile; "${if d.hop > 0 { "127.0.0.1" } else { p.host.clone() }}/${if d.hop > 0 { d.hop } else { p.port }}:${path}" }
+
+/// The program and its words for a backup or a restore. `to` is the unfinished file a backup writes, or the
+/// new file a restore makes; `folder` is where that is.
+pub fn plan_run(d: Door, ask: CopyAsk, tool: str, folder: str, to: str) -> Run fails { Fault } {
+    let p: view Profile = d.profile
+    let file = std.path.join(folder, to)
+    let some = !ask.tables.is_empty()
+    match ask.kind {
+        .PgDump | .PgText if !ask.restore => {
+            let r = pg_run(d, tool, p.database)
+            r.args = ["--format=${if ask.kind is .PgDump { "custom" } else { "plain" }}", "--file=${file}", "--no-password", "--verbose"]
+            if ask.kind is .PgText && !ask.owners { r.args.push("--no-owner"); r.args.push("--no-privileges") }
+            match ask.part { .Both => {}, .Structure => r.args.push("--schema-only"), .Rows => r.args.push("--data-only") }
+            // Leaving the others out, and not only taking the chosen ones, keeps the types and schemas those need.
+            if some { for t in ask.rest { r.args.push("--exclude-table=${pg_pattern(t)}") } }
+            return r
+        }
+        .PgDump => {
+            let r = pg_run(d, tool, ask.into)
+            r.args = ["--dbname=dbname=${conninfo(ask.into)}", "--exit-on-error", "--single-transaction", "--no-password", "--verbose"]
+            if !ask.owners { r.args.push("--no-owner"); r.args.push("--no-privileges") }
+            if ask.over { r.args.push("--clean"); r.args.push("--if-exists") }
+            r.args.push(ask.path.clone())
+            return r
+        }
+        .PgText => {
+            let r = pg_run(d, tool, ask.into)
+            r.args = ["--dbname=dbname=${conninfo(ask.into)}", "--no-psqlrc", "--no-password", "--single-transaction", "--set=ON_ERROR_STOP=1", "--output=/dev/null"]
+            // From here on psql takes no commands of its own, whatever the file says.
+            if ask.head.key.len() == 0 { r.args.push("--command=\\restrict {word}") }
+            r.args.push("--file=-")
+            r.input = ask.path.clone()
+            return r
+        }
+        .MyText if !ask.restore => {
+            let maria = p.engine is .MariaDb
+            if p.database.contains("'") || p.database.contains("\"") || p.database.contains("\\") { fail Fault { text: "${if maria { "mariadb-dump" } else { "mysqldump" }} cannot back up a database with a quote in its name", hint: "It gets the name wrong when it looks for procedures and events. Rename the database, or copy it to one with a plain name." } }
+            let r = my_run(d, tool, maria)?
+            // TiDB ends the transaction as soon as `mysqldump` unlocks its tables, and all after it would be from another
+            // moment. Reading everything as it is right now does the same, for as long as the server keeps the past.
+            if p.engine is .TiDb { r.args.push("--skip-lock-tables"); r.args.push("--init-command=SET SESSION tidb_snapshot = NOW(6)") } else { r.args.push("--single-transaction") }
+            for w in ["--quick", "--hex-blob", "--default-character-set=utf8mb4", "--no-tablespaces", "--verbose", "--result-file=${file}"] { r.args.push(w.clone()) }
+            if !maria { r.args.push("--set-gtid-purged=OFF"); r.args.push("--column-statistics=0") }
+            match ask.part {
+                .Rows => { r.args.push("--no-create-info"); r.args.push("--skip-triggers") }
+                _ => { r.args.push("--triggers"); if !(p.engine is .TiDb) { r.args.push("--routines"); r.args.push("--events") }; if ask.part is .Structure { r.args.push("--no-data") } }
+            }
+            if some { for t in ask.rest { r.args.push("--ignore-table=${p.database}.${t.name}") } }
+            r.args.push("--")
+            r.args.push(p.database.clone())
+            return r
+        }
+        .MyText => {
+            let maria = p.engine is .MariaDb
+            let r = my_run(d, tool, maria)?
+            // Binary mode also turns off the client's own commands, like the ones that start a shell.
+            for w in ["--binary-mode", "--default-character-set=utf8mb4", "--local-infile=0", "--batch", if maria { "--sandbox" } else { "--loose-system-command=OFF" }] { r.args.push(w.clone()) }
+            r.args.push("--database=${ask.into}")
+            r.input = ask.path.clone()
+            return r
+        }
+        .LiteFile => {
+            let from = if ask.restore { ask.path.clone() } else { p.path.clone() }
+            return Run { tool: tool.clone(), folder: folder.clone(), args: ["-batch", "-bail", "-init", "/dev/null", "-readonly", "-cmd", ".timeout 10000", from, ".backup main ${lite_word(to)}"] }
+        }
+        .LiteText if !ask.restore => {
+            let r = Run { tool: tool.clone(), folder: folder.clone(), output: file, args: ["-batch", "-bail", "-init", "/dev/null", "-readonly", "-cmd", ".timeout 10000", p.path.clone()] }
+            let say = match ask.part { .Both => ".dump", .Structure => ".schema --nosys", .Rows => ".dump --data-only" }
+            // The names are patterns, so what means something in one is taken out of its meaning.
+            if some && !(ask.part is .Structure) { for t in ask.tables { say = "${say} ${lite_word(t.name.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_"))}" } }
+            // Only a full dump says by itself what it is and where it ends.
+            let bare = !(ask.part is .Both)
+            if bare { r.args.push(".print 'PRAGMA foreign_keys=OFF;'"); r.args.push(".print 'BEGIN TRANSACTION;'") }
+            if some && ask.part is .Structure { for t in ask.tables { r.args.push("SELECT sql || ';' FROM sqlite_schema WHERE sql IS NOT NULL AND tbl_name = '${t.name.replace("'", "''")}' ORDER BY type <> 'table'") } } else { r.args.push(say) }
+            if bare { r.args.push(".print 'COMMIT;'") }
+            return r
+        }
+        .LiteText => return Run { tool: tool.clone(), folder: folder.clone(), input: ask.path.clone(), args: ["-batch", "-bail", "-safe", "-init", "/dev/null", to.clone()] }
+        .Archive if !ask.restore => {
+            let r = mongo_run(d, tool)?
+            r.args.push("--db=${p.database}"); r.args.push("--archive=${file}"); r.args.push("--gzip")
+            if some { for t in ask.rest { r.args.push("--excludeCollection=${t.name}") } }
+            return r
+        }
+        .Archive => {
+            let r = mongo_run(d, tool)?
+            if ask.head.base.len() == 0 { fail Fault { text: "The file does not say which database it holds", hint: "Restore it with mongorestore, which can show what is in it: mongorestore --archive=FILE --dryRun -v" } }
+            for w in ["--archive=${ask.path}", "--stopOnError", "--nsInclude=${mongo_name(ask.head.base)}.*", "--nsFrom=${mongo_name(ask.head.base)}.*", "--nsTo=${mongo_name(ask.into)}.*"] { r.args.push(w.clone()) }
+            if ask.head.packed { r.args.push("--gzip") }
+            if ask.over { r.args.push("--drop") }
+            return r
+        }
+        .Bacpac => {
+            if !ask.restore { let r = mssql_run(d, tool, "Export", "Source", p.database)?; r.args.push("/TargetFile:${file}"); return r }
+            let r = mssql_run(d, tool, "Import", "Target", ask.into)?
+            r.args.push("/SourceFile:${ask.path}")
+            return r
+        }
+        .Gbak => {
+            let r = fire_run(d, tool)
+            if ask.restore { r.args.push("-create_database"); r.args.push(ask.path.clone()); r.args.push(gbak_place(d, ask.into)) }
+            else { r.args.push("-backup_database"); if ask.part is .Structure { r.args.push("-meta_data") }; r.args.push(gbak_place(d, p.database)); r.args.push(file) }
+            return r
+        }
+        .Rdb => {
+            let r = Run { tool: tool.clone(), env: [("REDISCLI_AUTH", d.password.clone())] }
+            r.args = ["-h", if d.hop > 0 { "127.0.0.1" } else { p.host.clone() }, "-p", "${if d.hop > 0 { d.hop } else { p.port }}", "--no-auth-warning"]
+            if p.user.len() > 0 && d.password.len() > 0 { r.args.push("--user"); r.args.push(p.user.clone()) }
+            match p.secure { .Off | .Try => {}, .On => { r.args.push("--tls"); r.args.push("--insecure") }, .Check => { r.args.push("--tls"); r.args.push("--cacert"); r.args.push(ROOTS.clone()); r.args.push("--sni"); r.args.push(p.host.clone()) } }
+            r.args.push("--rdb"); r.args.push(file)
+            return r
+        }
+        _ => fail Fault.of("The app does this itself")
+    }
+}
+
+/// A word as a shell would need it.
+pub fn shell_word(text: str) -> str {
+    let plain = text.len() > 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '_' || b == '.' || b == '/' || b == ':' || b == '=' || b == ',' || b == '@' || b == '+' || b == '%') { plain = false }
+    }
+    if plain { text.clone() } else { "'${text.replace("'", "'\\''")}'" }
+}
+
+/// The command as somebody could type it, without any password.
+pub fn Run.shown(r: Run) -> str {
+    let out: Vec<str> = []
+    for e in r.env {
+        // The private file is not theirs to use, so they are asked for the password instead.
+        if e.0 == "PGPASSFILE" || e.0 == "MYSQL_TEST_LOGIN_FILE" || e.0.starts_with("DOTNET") || e.0.starts_with("DACFX") { continue }
+        out.push("${e.0}=${if e.0 == "REDISCLI_AUTH" { "PASSWORD" } else { shell_word(e.1) }}")
+    }
+    out.push(shell_word(r.tool))
+    for a in r.args { out.push(shell_word(a.replace("{room}/", "").replace("{word}", "KEY"))) }
+    if r.input.len() > 0 { out.push("< ${shell_word(r.input)}") }
+    if r.output.len() > 0 { out.push("> ${shell_word(r.output)}") }
+    std.text.join(out, " ")
+}
+
+/// The table a program says it is at. Empty for every other line.
+pub fn step_of(line: str) -> str {
+    let marks: Vec<(str, str)> = [
+        ("pg_dump: dumping contents of table \"", "\""), ("pg_restore: processing data for table \"", "\""), ("-- Retrieving table structure for table ", "..."), ("\tdone dumping ", " ("), ("\tfinished restoring ", " ("),
+        ("Processing Table '", "'"), ("writing data for table ", ""), ("restoring data for table ", ""), ("    restoring data for table ", ""),
+    ]
+    for m in marks {
+        if cut_at(line, m.0) is .Some((_, rest)) {
+            let name = if m.1.len() > 0 && cut_at(rest, m.1) is .Some((n, _)) { n.clone() } else { rest.trim().clone() }
+            return name.replace("[", "").replace("]", "")
+        }
+    }
+    ""
+}
+
+/// The reason in what a program printed, in one line, and what to do about it when that is known.
+pub fn tool_fault(tool: str, said: str, code: u64) -> Fault {
+    let lines: Vec<str> = []
+    for l in said.split("\n") { let t = l.trim(); if t.len() > 0 { lines.push(t.clone()) } }
+    let best = ""
+    for l in lines {
+        let low = std.text.ascii_lower_str(l)
+        // The first complaint is the reason, and the ones after it only follow from it.
+        if best.len() == 0 && !low.starts_with("warning") && (low.contains("error") || low.contains("failed") || low.contains("fatal") || low.contains("refused") || low.contains("denied")) { best = l.clone() }
+    }
+    if best.len() == 0 && !lines.is_empty() { best = lines[lines.len() - 1].clone() }
+    for front in ["pg_dump: error: ", "pg_restore: error: ", "psql: error: ", "mysqldump: Error: ", "mysqldump: ", "mariadb-dump: ", "Error: ", "gbak: ERROR:", "gbak:", "*** ", "Failed: "] { if best.starts_with(front) { best = best[front.len()..].trim().clone() } }
+    // `2026-12-28T10:00:00.000+0000	Failed: …`
+    if cut_at(best, "\tFailed: ") is .Some((_, why)) { best = why }
+    let low = std.text.ascii_lower_str(said).clone()
+    let f = Fault { text: if best.len() > 0 { best } else if code >= 512 { "${tool} was ended by the system" } else { "${tool} failed with code ${code & 255}" } }
+    if low.contains("no space left") || low.contains("errcode: 28") || low.contains("errno 28") || low.contains("errno: 28") || low.contains("disk is full") || low.contains("disk full") { f.text = "The disk is full"; f.hint = "Make some room, or save to another disk." }
+    else if low.contains("could not read from input file") || low.contains("unexpected end of file") || low.contains("unexpected eof") { f.text = "The file is cut short or damaged"; f.hint = "Use another copy of it, or make the backup again." }
+    else if low.contains("server version mismatch") { f.text = "${tool} is too old for this server"; f.hint = "brew upgrade libpq"; f.code = "old" }
+    else if low.contains("mysql_native_password' cannot be loaded") { f.hint = "brew install mysql-client@8.4"; f.code = "old" }
+    else if low.contains("password authentication failed") || low.contains("access denied for user") || low.contains("authentication failed") || low.contains("login failed for user") || low.contains("user name and password are not defined") || low.contains("wrongpass") || low.contains("noauth") { f.hint = "The server did not accept the user or the password." }
+    else if low.contains("permission denied") || low.contains("command denied") { f.hint = "This user may not read everything. Use one that may, or choose only the tables it can see." }
+    f
+}
+
+/// Whether restoring such a file may replace what is there. The others need an empty place.
+pub fn Kind.replaces(k: Kind) -> bool { k is .PgDump | .MyText | .Archive | .RedisText }

@@ -1,0 +1,632 @@
+/// Backing up and restoring a whole database, as somebody sees it: one sheet for every engine, which becomes
+/// the progress and then the end of it. It can be put away while it works, and then waits in a corner.
+namespace snom
+
+@derive(Copy, Eq, Show)
+pub enum CopyAt { Choose, Sure, Works, Ended, Cannot }
+
+pub struct Copying {
+    restore: bool = false
+    at: CopyAt = .Choose
+    profile: Profile
+    /// The pair of lanes of the open connection this began from.
+    from: Option<u64> = .None
+    greeting: str = ""
+    /// The connections a file could go to.
+    places: Vec<Profile> = []
+    kind: Kind = .None
+    part: Portion = .Both
+    owners: bool = false
+    some: bool = false
+    picked: Set<str> = Set.new()
+    find: str = ""
+    more: bool = false
+    log: bool = false
+    path: str = ""
+    into: str = ""
+    head: FileHead = FileHead {}
+    size: u64 = 0
+    foreign: bool = false
+    /// Looked for until this is set. Its path is empty when the app does it itself.
+    tool: Option<Tool> = .None
+    /// Why it cannot go on as it is.
+    fault: Option<Fault> = .None
+    step: CopyStep = CopyStep {}
+    end: Option<CopyEnd> = .None
+    began: u64 = 0
+    /// What is in the database that would be replaced, and the name typed to agree.
+    holds: u64 = 0
+    word: str = ""
+    stopping: bool = false
+}
+
+pub enum CopyMsg { Some2(bool), Part(Portion), Kind(Kind), Pick(str), Every, Find(str), More, Log, Owners, On(u64), Into(str), Word(str), Go, Stop, Show, Again, Look, Open, Reveal, Choose }
+
+pub fn Copying.own(c: Copying) -> bool { c.kind.tool(c.profile.engine, c.restore).len() == 0 }
+/// The name of what is copied.
+pub fn Copying.name(c: Copying) -> str {
+    let p: view Profile = c.profile
+    if p.engine.traits().file { stem_of(p.path) } else if p.engine is .Firebird { stem_of(p.database) } else if p.engine is .Redis { if p.database.len() > 0 { "database ${p.database}" } else { "database 0" } } else if p.engine is .Dynamo | .LibSql | .Oracle || p.database.len() == 0 { p.label() } else { p.database.clone() }
+}
+/// What the file is called without its folder.
+pub fn Copying.file(c: Copying) -> str { std.path.file_name(c.path) ?? c.path.clone() }
+/// Whether a restore makes a new database whose name can be chosen.
+pub fn Copying.names(c: Copying) -> bool { c.restore && !c.profile.engine.traits().file && (c.profile.engine.traits().databases || c.profile.engine is .Firebird | .Redis) }
+
+/// Bytes as people say them.
+pub fn size_word(n: u64) -> str {
+    if n < 1000 { return "${n} bytes" }
+    let (k, unit): (u64, str) = if n < 1_000_000 { (1000, "kB") } else if n < 1_000_000_000 { (1_000_000, "MB") } else { (1_000_000_000, "GB") }
+    if n / k >= 100 || unit == "kB" { "${(n + k / 2) / k} ${unit}" } else { "${n / k}.${n / (k / 10) % 10} ${unit}" }
+}
+
+// ---- Opening the sheet
+
+pub fn App.copy_with(mut a: App, change: |mut Copying| -> ()) { if a.copying is .Some(c) { let d = c.clone(); change(mut d); a.copying = .Some(d) } }
+
+pub fn App.copy_works(a: App) -> bool { if a.copying is .Some(c) { c.at is .Works } else { false } }
+
+/// The index of the open connection a copy began from.
+priv fn App.copy_home(a: App) -> Option<u64> {
+    let from = if a.copying is .Some(c) { c.from ?? return .None } else { return .None }
+    for i in 0..a.sessions.len() { if a.sessions[i].lanes == from { return .Some(i) } }
+    .None
+}
+
+pub fn App.copy_things(a: App) -> Vec<Thing> {
+    let i = a.copy_home() ?? return []
+    let out: Vec<Thing> = []
+    for t in a.sessions[i].things { if t.sort is .Table | .Collection { out.push(t.clone()) } }
+    out
+}
+
+/// The sheet for backing up the connection in view.
+pub fn App.back_up(mut a: App) {
+    if a.copy_works() { a.sheet = .Copy; return }
+    if !a.working() || !(a.sessions[a.here].link is .Up) { return }
+    let s: view Session = a.sessions[a.here]
+    let p = s.profile.clone()
+    let c = Copying { profile: p.clone(), from: .Some(s.lanes), greeting: s.greeting.clone() }
+    a.sheet = .Copy
+    let (why, instead) = p.engine.no_copy()
+    if why.len() > 0 { c.at = .Cannot; c.fault = .Some(Fault { text: why, hint: instead }); a.copying = .Some(c); return }
+    if p.engine.traits().file && (p.path == ":memory:" || p.path.len() == 0) { c.at = .Cannot; c.fault = .Some(Fault { text: "This database is only in memory", hint: "Export single tables, or attach a file and copy them there." }); a.copying = .Some(c); return }
+    if p.engine is .Cassandra | .Scylla && p.database.len() == 0 { c.at = .Cannot; c.fault = .Some(Fault { text: "Choose a keyspace first", hint: "A backup holds one keyspace. Pick it at the foot of the sidebar." }); a.copying = .Some(c); return }
+    c.kind = p.engine.kinds()[0]
+    a.copying = .Some(c)
+    a.copy_look()
+}
+
+/// The sheet for a file that was dropped or chosen. False when it is nothing to restore.
+pub fn App.restore_file(mut a: App, path: str, head: FileHead, size: u64, mine: bool, chosen: bool) -> bool {
+    if a.copy_works() { a.sheet = .Copy; a.tell("One copy at a time", true); return true }
+    let h = head.clone()
+    let here: Option<Profile> = if a.working() { .Some(a.sessions[a.here].profile.clone()) } else { .None }
+    if h.kind is .None && chosen && here is .Some(p) { h.kind = plain_text_kind(p.engine) }
+    if h.kind is .None { return false }
+    let places: Vec<Profile> = []
+    if here is .Some(p) { if p.engine.takes(h.kind) && !p.engine.traits().file { places.push(p.clone()) } }
+    if places.is_empty() {
+        // A database that is a file needs no connection.
+        if h.kind is .LiteFile | .LiteText { places.push(Profile.fresh(.Sqlite)) }
+        else if h.kind is .DuckFile { places.push(Profile.fresh(.DuckDb)) }
+        else { for p in a.store.profiles { if p.engine.takes(h.kind) && !p.read_only { places.push(p.clone()) } } }
+    }
+    let c = Copying { restore: true, profile: if places.is_empty() { Profile.fresh(.Postgres) } else { places[0].clone() }, places, kind: h.kind, head: h.clone(), path: path.clone(), size, foreign: !mine }
+    a.sheet = .Copy
+    if c.places.is_empty() {
+        c.at = .Cannot
+        let (why, more) = (if here is .Some(p) { p.engine } else { Engine.Trino }).refuses(h.kind)
+        c.fault = .Some(Fault { text: why, hint: if more.starts_with("Connect") { "Add a connection to one first, then restore it there." } else { more } })
+        a.copying = .Some(c)
+        return true
+    }
+    a.copying = .Some(c)
+    a.copy_place(0)
+    true
+}
+
+/// Which connection the file goes to.
+priv fn App.copy_place(mut a: App, n: u64) {
+    a.copy_with { mut c =>
+        if n >= c.places.len() { return }
+        c.profile = c.places[n].clone()
+        c.from = .None
+        c.greeting = ""
+    }
+    let .Some(now) = a.copying else { return }
+    let c = now.clone()
+    let taken: Vec<str> = []
+    for s in a.sessions { if s.profile.id == c.profile.id && s.profile.engine == c.profile.engine && s.link is .Up { c.from = .Some(s.lanes); c.greeting = s.greeting.clone(); taken = s.databases.clone(); if s.profile.database.len() > 0 { taken.push(s.profile.database.clone()) } } }
+    let base = if c.head.base.len() > 0 { c.head.base.clone() } else { stem_of(stem_of(c.file())) }
+    c.into = match c.profile.engine {
+        .Redis => if c.profile.database.len() > 0 { c.profile.database.clone() } else { "0" }
+        .Surreal => { let space = if cut_at(c.profile.database, "/") is .Some((x, _)) { x.clone() } else { c.profile.database.clone() }; free_name("${space}/${if cut_last(base, "/") is .Some((_, y)) { y.clone() } else { base.clone() }}", taken) }
+        .Firebird => { let folder = if cut_last(c.profile.database, "/") is .Some((x, _)) { "${x}/" } else { "" }; "${folder}${stem_of(base)} restored.fdb" }
+        .Sqlite | .DuckDb => "${stem_of(c.path)} restored.${if c.profile.engine is .DuckDb { "duckdb" } else { "db" }}"
+        _ => if c.profile.engine.traits().databases { free_name(base, taken) } else { c.profile.database.clone() }
+    }
+    if c.profile.read_only { c.at = .Cannot; c.fault = .Some(Fault { text: "${c.profile.label()} is read-only", hint: "Turn that off in the connection first." }) }
+    a.copying = .Some(c)
+    a.copy_look()
+}
+
+/// Looks for the program this needs, on the lane that copies.
+priv fn App.copy_look(mut a: App) {
+    let name = if a.copying is .Some(c) { if c.at is .Cannot { return }; c.kind.tool(c.profile.engine, c.restore) } else { return }
+    a.copy_with { mut c => c.fault = .None; c.tool = if name.len() == 0 { .Some(Tool { path: "" }) } else { .None } }
+    if name.len() > 0 { a.job(COPY_LANE, .FindTools { names: [name] }) }
+}
+
+/// What a copy would do, as things stand.
+pub fn App.copy_ask(a: App, c: Copying) -> CopyAsk {
+    let k = CopyAsk { restore: c.restore, kind: c.kind, part: c.part, path: c.path.clone(), into: c.into.clone(), owners: c.owners, foreign: c.foreign, head: c.head.clone() }
+    if c.some && !c.restore { for t in a.copy_things() { if c.picked.contains(shape_key(t)) { k.tables.push(t.clone()) } else { k.rest.push(t.clone()) } } }
+    k
+}
+
+/// Where a backup would go before a place is chosen.
+priv fn App.copy_name(a: App, c: Copying) -> str { backup_name(c.profile, c.kind, (a.today.to_i64() + a.zone).to_u64()) }
+
+/// The command, to read or to run by hand. Empty when the app copies by itself.
+pub fn App.copy_command(a: App, c: Copying) -> str {
+    if c.step.command.len() > 0 { return c.step.command.clone() }
+    let .Some(t) = c.tool else { return "" }
+    if t.path.len() == 0 { return "" }
+    let k = a.copy_ask(c)
+    if !c.restore { k.path = a.copy_name(c) }
+    try { plan_run(Door { profile: c.profile.clone() }, k, t.path, if c.restore { "" } else { "." }, if c.restore { k.into } else { k.path })?.shown() } catch { Fault { .. } => "" }
+}
+
+// ---- What the sheet's controls do
+
+pub fn App.copy_msg(mut a: App, m: CopyMsg) {
+    let .Some(now) = a.copying else { return }
+    let c = now.clone()
+    match m {
+        .Some2(on) => a.copy_with { mut x => x.some = on; x.kind = kind_for(x.profile.engine, x.kind, x.part, on) }
+        .Part(p) => a.copy_with { mut x => x.part = p; x.kind = kind_for(x.profile.engine, x.kind, p, x.some) }
+        .Kind(k) => { a.copy_with { mut x => x.kind = k; if !k.parts(x.profile.engine).contains(x.part) { x.part = .Both }; if !k.picks() { x.some = false } }; if c.kind.tool(c.profile.engine, false) != k.tool(c.profile.engine, false) { a.copy_look() } }
+        .Pick(key) => a.copy_with { mut x => if x.picked.contains(key.clone()) { let _ = x.picked.remove(key) } else { let _ = x.picked.insert(key.clone()) } }
+        .Every => {
+            let shown = a.copy_shown(c)
+            let all = shown.all { t => c.picked.contains(shape_key(t)) }
+            a.copy_with { mut x => for t in shown { if all { let _ = x.picked.remove(shape_key(t)) } else { let _ = x.picked.insert(shape_key(t)) } } }
+        }
+        .Find(t) => a.copy_with { mut x => x.find = t.clone() }
+        .More => a.copy_with { mut x => x.more = !x.more }
+        .Log => a.copy_with { mut x => x.log = !x.log }
+        .Owners => a.copy_with { mut x => x.owners = !x.owners }
+        .On(n) => a.copy_place(n)
+        .Into(t) => a.copy_with { mut x => x.into = t.clone() }
+        .Word(t) => a.copy_with { mut x => x.word = t.clone() }
+        .Go => a.copy_go()
+        .Stop => if c.at is .Works { a.copy_with { mut x => x.stopping = true }; a.need(.Stop { lane: a.copy_lane(c) }) }
+        .Show => a.sheet = .Copy
+        .Again => { a.copy_with { mut x => x.at = .Choose; x.fault = .None; x.end = .None; x.step = CopyStep {}; x.log = false; x.word = "" }; a.copy_look() }
+        .Look => a.copy_look()
+        .Reveal => if c.end is .Some(e) { a.need(.Reveal { path: e.path.clone() }); a.copy_leave() }
+        .Choose => a.need(.PickFile)
+        .Open => {
+            let home = a.copy_home()
+            a.copy_leave()
+            if c.profile.engine.traits().file { a.got_file(c.into); return }
+            if home is .Some(i) {
+                a.hear_msg(.Session(i))
+                if a.sessions[i].profile.database != c.into && c.profile.engine.traits().databases { a.hear_msg(.Database(c.into.clone())) } else { a.act(.Reload) }
+            } else if c.profile.id > 0 { a.need(.Connect { id: c.profile.id }) }
+        }
+    }
+}
+
+/// The tables the picker shows.
+pub fn App.copy_shown(a: App, c: Copying) -> Vec<Thing> {
+    let out: Vec<Thing> = []
+    let find = c.find.trim().clone()
+    for t in a.copy_things() { if find.len() == 0 || match_score(t.name, find) > 0 { out.push(t.clone()) } }
+    out
+}
+
+/// Whether everything is there to begin.
+pub fn App.copy_ready(a: App, c: Copying) -> bool {
+    if c.tool is .None || c.fault is .Some(_) { return false }
+    if c.at is .Sure { return c.word.trim() == c.into.trim() }
+    if c.restore { return c.into.trim().len() > 0 }
+    if c.some { return a.copy_things().any { t => c.picked.contains(shape_key(t)) } }
+    true
+}
+
+/// A database that is a file keeps the lane it is open on, because DuckDB lets nobody else in.
+priv fn App.copy_lane(a: App, c: Copying) -> u64 { let _ = a; if c.profile.engine is .DuckDb && !c.restore { c.from ?? COPY_LANE } else { COPY_LANE } }
+
+pub fn App.copy_go(mut a: App) {
+    let .Some(now) = a.copying else { return }
+    let c = now.clone()
+    match c.at {
+        .Works => a.escape()
+        .Cannot => { a.copy_leave() }
+        .Ended => if c.end is .Some(e) && e.fault is .Some(_) { a.copy_msg(.Again) } else if c.restore { a.copy_msg(.Open) } else { a.copy_leave() }
+        .Sure => if a.copy_ready(c) { a.copy_start(true) }
+        .Choose => {
+            if c.fault is .Some(_) { a.copy_look(); return }
+            if !a.copy_ready(c) { return }
+            if !c.restore { a.need(.ExportFile { name: a.copy_name(c) }) }
+            else if c.profile.engine.traits().file { a.need(.ExportFile { name: std.path.file_name(c.into) ?? c.into.clone() }) }
+            else if c.profile.stage is .Production { a.copy_with { mut x => x.at = .Sure; x.holds = 0; x.word = "" }; a.focus = .Some(copy_word_id()) }
+            else { a.copy_start(false) }
+        }
+    }
+}
+
+pub fn copy_word_id() -> ui.Id { ui.key("root").child("copy").child("frame").child("panel").child("body").child("word") }
+
+/// A place was chosen for the file, or for the new database that is one.
+pub fn App.copy_to(mut a: App, path: str) {
+    a.copy_with { mut c => if c.restore { c.into = path.clone() } else { c.path = path.clone() } }
+    a.copy_start(false)
+}
+
+/// Asks for the password, which only the window can get.
+priv fn App.copy_start(mut a: App, sure: bool) {
+    a.copy_with { mut c => c.at = .Works; c.end = .None; c.step = CopyStep {}; c.stopping = false; c.log = false; c.into = c.into.trim().clone() }
+    let now = a.now
+    a.copy_with { mut c => c.began = now }
+    a.need(.Copying { sure })
+}
+
+/// Sends it off. `secret` is from the Keychain, for a connection that is not open.
+pub fn App.copy_send(mut a: App, sure: bool, secret: str) {
+    let .Some(now) = a.copying else { return }
+    let c = now.clone()
+    let password = if a.copy_home() is .Some(i) { a.sessions[i].password.clone() } else { secret.clone() }
+    let lane = a.copy_lane(c)
+    if lane == COPY_LANE { a.job(lane, .Open { profile: c.profile.clone(), password, asks: if c.profile.tunnel.on { ssh_name(c.profile.id) } else { "" }, quiet: true }) }
+    let ask = a.copy_ask(c)
+    a.job(lane, .Copy { ask, tool: if c.tool is .Some(t) { t.path.clone() } else { "" }, sure })
+}
+
+priv fn App.copy_leave(mut a: App) { a.copying = .None; if a.sheet is .Copy { a.sheet = .None }; a.refocus() }
+
+/// What Escape does here: a working copy goes to its corner, anything else is over.
+pub fn App.copy_escape(mut a: App) {
+    if a.copy_works() { a.sheet = .None; a.refocus(); return }
+    if a.copying is .Some(c) { if c.at is .Sure { a.copy_with { mut x => x.at = .Choose; x.word = "" }; return } }
+    a.copy_leave()
+}
+
+// ---- What the lane says
+
+/// True when this was about a copy.
+pub fn App.hear_copy(mut a: App, n: News) -> bool {
+    match n {
+        .Tools { found } => {
+            let .Some(now) = a.copying else { return true }
+            let (name, server) = (now.kind.tool(now.profile.engine, now.restore), if now.profile.engine.traits().file { "" } else { now.greeting.clone() })
+            for f in found {
+                if f.0 != name { continue }
+                let (tool, fault): (Option<Tool>, Option<Fault>) = try { (.Some(pick_tool(name, f.1, server)?), .None) } catch { x => (.None, .Some(x)) }
+                a.copy_with { mut c => c.tool = tool.clone(); c.fault = fault.clone() }
+            }
+        }
+        .Copying { step } => a.copy_with { mut c => let had = c.step.command.clone(); c.step = step.clone(); if step.command.len() == 0 { c.step.command = had } }
+        .CopyHeld { holds } => { a.copy_with { mut c => c.at = .Sure; c.holds = holds; c.word = "" }; a.sheet = .Copy; a.focus = .Some(copy_word_id()) }
+        .Copied { end } => {
+            a.job(COPY_LANE, .Close)
+            let hidden = !(a.sheet is .Copy)
+            a.copy_with { mut c => c.at = .Ended; c.end = .Some(end.clone()) }
+            if end.fault is .None {
+                if end.mark.len() > 0 { a.store.made_one(end.mark); a.need(.SaveMade) }
+                if end.restore && a.copy_home() is .Some(i) && a.sessions[i].profile.engine.traits().databases && !a.sessions[i].databases.contains(end.into) { a.sessions[i].databases.push(end.into.clone()) }
+                if hidden && !end.restore { a.tell("Backed up to ${std.path.file_name(end.path) ?? end.path}", false); a.toast_path = end.path.clone(); a.toast_until = a.now + 8_000_000_000; a.copying = .None }
+                else if hidden { a.tell("Restored ${end.into}", false); a.copying = .None }
+            } else if end.fault is .Some(f) && f.text == "Stopped" { a.tell(if end.restore { "Stopped. ${if f.hint.len() > 0 { f.hint } else { "Nothing was left behind" }}" } else { "Stopped. Nothing was left behind" }, false); a.copy_leave() }
+            else if hidden { a.sheet = .Copy }
+        }
+        .Peeked { path, head, size, mark, chosen } => {
+            a.peeking = false
+            let mine = mark.len() > 0 && a.store.made.contains(mark)
+            if !a.restore_file(path, head, size, mine, chosen) { if chosen { a.tell("This is not a backup the app knows", true) } else { a.need(.OpenText { path: path.clone() }) } }
+        }
+        _ => return false
+    }
+    true
+}
+
+// ---- The sheet
+
+pub fn draw_copy(mut v: ui.View<Msg>, a: App) {
+    let .Some(c) = a.copying else { return }
+    let l: view Look = a.look
+    sheet(mut v, l, "copy", 468.0, a.h - 48.0, .Escape) { mut v =>
+        v.col("body", ui.Box { gap: S3, pad: ui.Insets { left: S5, top: S5, right: S5, bottom: S4 } }) { mut v =>
+            match c.at {
+                .Choose => if c.fault is .Some(f) { copy_missing(mut v, a, c, f) } else if c.restore { copy_restore(mut v, a, c) } else { copy_backup(mut v, a, c) }
+                .Cannot => { let f = c.fault ?? Fault.of(""); sheet_title(mut v, l, f.text); words_fill(mut v, "text", f.hint, BODY, ui.FACE_REGULAR, l.dim) }
+                .Sure => copy_sure(mut v, a, c)
+                .Works => copy_works(mut v, a, c)
+                .Ended => copy_ended(mut v, a, c)
+            }
+        }
+        sheet_foot(mut v) { mut v => copy_foot(mut v, a, c) }
+    }
+}
+
+/// A quiet button that opens or shuts what is under it.
+priv fn fold(mut v: ui.View<Msg>, l: Look, key: str, name: str, on: bool, move m: CopyMsg) {
+    v.stack(key, ui.Box { w: .Hug, h: .Fixed { pt: 20.0 } }) { mut v =>
+        let id = v.scope_id().child("press")
+        let ink = if v.is_hovered(id) { l.ink } else { l.dim }
+        v.row("over", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 5.0 }) { mut v => v.decorative(); words(mut v, "name", name, 12.0, ui.FACE_REGULAR, ink); glyph(mut v, "sign", if on { "chevron.up" } else { "chevron.down" }, 8.0, ink) }
+        v.button_box("press", name, .Fill, .Fill, v.style(ui.Style { radius: l.r1, focus_for: id, ..unworn() }), .Back(m))
+    }
+}
+
+priv fn copy_backup(mut v: ui.View<Msg>, a: App, c: Copying) {
+    let l: view Look = a.look
+    let e = c.profile.engine
+    v.row("top", ui.Box { align: .Center, gap: 10.0 }) { mut v => sheet_title(mut v, l, fit(mut v, "Back up ${c.name()}", face(HEADING, ui.FACE_SEMIBOLD), 330.0)); stage_mark(mut v, l, c.profile.stage) }
+    let kinds = e.kinds()
+    let picks = kinds.any { k => k.picks() }
+    let parts: Vec<Portion> = []
+    for k in kinds { for p in k.parts(e) { if !parts.contains(p) { parts.push(p) } } }
+    if !picks && parts.len() < 2 { words_fill(mut v, "text", "Everything in it, in one file.", BODY, ui.FACE_REGULAR, l.dim) }
+    if picks { labelled(mut v, l, "what", "What") { mut v => choices(mut v, l, "pick", ["Everything", "Some tables"], if c.some { 1 } else { 0 }) { n => .Back(.Some2(n == 1)) }
+        if c.some { v.spacer("gap", .Fill, .Fixed { pt: 1.0 }); let shown = a.copy_shown(c); press(mut v, l, "every", if shown.all({ t => c.picked.contains(shape_key(t)) }) { "None" } else { "All" }, .Bare, .Back(.Every)) }
+    } }
+    if c.some { copy_tables(mut v, a, c) }
+    if parts.len() > 1 {
+        let names: Vec<str> = []
+        let at: u64 = 0
+        for i in 0..parts.len() { names.push(match parts[i] { .Both => "Structure and rows", .Structure => "Structure", .Rows => "Rows" }); if parts[i] == c.part { at = i } }
+        labelled(mut v, l, "part", "Contents") { mut v => choices(mut v, l, "pick", names.view_of(), at) { n => .Back(.Part(parts[n])) } }
+    }
+    fold(mut v, l, "more", "Options", c.more, .More)
+    if c.more {
+        labelled(mut v, l, "kind", "Format") { mut v =>
+            if kinds.len() == 1 { words(mut v, "one", c.kind.name(), BODY, ui.FACE_REGULAR, l.ink) } else {
+                let names: Vec<str> = []
+                let at: u64 = 0
+                for i in 0..kinds.len() { names.push(kinds[i].name()); if kinds[i] == c.kind { at = i } }
+                choices(mut v, l, "pick", names.view_of(), at) { n => .Back(.Kind(kinds[n])) }
+            }
+        }
+        if c.kind is .PgText { switch_row(mut v, l, "owners", "Owners and rights", "", c.owners, .Back(.Owners)) }
+        copy_how(mut v, a, c)
+    }
+}
+
+/// The command, or that there is none.
+priv fn copy_how(mut v: ui.View<Msg>, a: App, c: Copying) {
+    let l: view Look = a.look
+    let text = a.copy_command(c)
+    if text.len() == 0 { words_fill(mut v, "own", "${if c.profile.engine is .DuckDb { "DuckDB" } else if c.kind is .OracleDump { "Data Pump on the server" } else { "The app" }} does this itself, over the connection it has.", 12.0, ui.FACE_REGULAR, l.faint); return }
+    copy_code(mut v, a, "command", text, 140.0)
+}
+
+/// Something to copy, with a button for it in its corner.
+priv fn copy_code(mut v: ui.View<Msg>, a: App, key: str, text: str, most: f32) {
+    let l: view Look = a.look
+    v.stack(key, ui.Box {}) { mut v =>
+        code_box(mut v, a, "code", "${text}", 420.0, most)
+        v.row("do", ui.Box { justify: .End, pad: ui.Insets { left: 0.0, top: 10.0, right: 10.0, bottom: 0.0 } }) { mut v => knob(mut v, l, "copy", "Copy", "doc.on.doc", 24.0, false, .CopyText(text.clone())) }
+    }
+}
+
+priv fn copy_tables(mut v: ui.View<Msg>, a: App, c: Copying) {
+    let l: view Look = a.look
+    let all = a.copy_things().len()
+    let shown = a.copy_shown(c)
+    v.col("tables", ui.Box { gap: S1 }) { mut v =>
+        if all > 8 { v.row("head", ui.Box {}) { mut v =>
+            v.field("find", "Find", c.find, ui.FieldSpec { w: .Fill, h: .Fixed { pt: CONTROL }, style: v.style(field_style(l, c.find)) }) { move t => .Back(.Find(t)) }
+        } }
+        v.scroll("list", ui.Box { max_h: 7.0 * LINE }) { mut v =>
+            for i in 0..std.num.min<u64>(shown.len(), 1000) {
+                let t: view Thing = shown[i]
+                let on = c.picked.contains(shape_key(t))
+                v.stack_ix(i, ui.Box { h: .Fixed { pt: LINE } }) { mut v =>
+                    let id = v.scope_id().child("press")
+                    skin(mut v, l, id, ui.Style { radius: l.r2, bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hush), pressed_bg: .Some(l.pick) })
+                    v.button_box("press", t.name, .Fill, .Fill, v.style(unworn()), .Back(.Pick(shape_key(t))))
+                    v.describe_switch(on)
+                    v.row("over", ui.Box { h: .Fill, align: .Center, gap: 9.0, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+                        v.decorative()
+                        glyph(mut v, "sign", if on { "checkmark.circle.fill" } else { "circle" }, 12.0, if on { l.accent } else { l.faint })
+                        words(mut v, "name", fit(mut v, t.name, face(BODY, ui.FACE_REGULAR), 250.0), BODY, ui.FACE_REGULAR, l.ink)
+                        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                        if t.schema.len() > 0 { words(mut v, "note", fit(mut v, t.schema, face(12.0, ui.FACE_REGULAR), 100.0), 12.0, ui.FACE_REGULAR, l.faint) }
+                    }
+                }
+            }
+            if shown.is_empty() { v.row("none", ui.Box { pad: ui.Insets.xy(9.0, 5.0) }) { mut v => words(mut v, "text", if all == 0 { "No tables here" } else { "Nothing called that" }, BODY, ui.FACE_REGULAR, l.faint) } }
+        }
+    }
+}
+
+priv fn copy_restore(mut v: ui.View<Msg>, a: App, c: Copying) {
+    let l: view Look = a.look
+    let e = c.profile.engine
+    let file = e.traits().file
+    v.row("top", ui.Box { align: .Center, gap: 10.0 }) { mut v => sheet_title(mut v, l, fit(mut v, "Restore ${c.file()}", face(HEADING, ui.FACE_SEMIBOLD), 330.0)); stage_mark(mut v, l, c.profile.stage) }
+    words_fill(mut v, "about", "${c.kind.name()}, ${size_word(c.size)}${if c.head.maker.len() > 0 { ", made by ${c.head.maker}" } else { "" }}", BODY, ui.FACE_REGULAR, l.dim)
+    if !file {
+        if c.places.len() > 1 {
+            labelled(mut v, l, "on", "On") { mut v => v.spacer("gap", .Fill, .Fixed { pt: 1.0 }) }
+            v.scroll("places", ui.Box { max_h: 5.0 * (LINE + 1.0) }) { mut v =>
+                for i in 0..c.places.len() { let p: view Profile = c.places[i]; menu_item(mut v, l, i, fit(mut v, p.label(), face(BODY, ui.FACE_REGULAR), 200.0), fit_end(mut v, p.place(), face(12.0, ui.FACE_REGULAR), 170.0), p.id == c.profile.id, .Back(.On(i))) }
+            }
+        } else { labelled(mut v, l, "on", "On") { mut v => words(mut v, "name", fit(mut v, c.profile.label(), face(BODY, ui.FACE_REGULAR), 300.0), BODY, ui.FACE_REGULAR, l.ink) } }
+        if c.names() {
+            labelled(mut v, l, "into", if e is .Redis { "Database" } else if e is .Firebird { "Path there" } else { "New name" }) { mut v => input(mut v, l, "text", "", c.into) { move t => .Back(.Into(t)) } }
+        } else { words_fill(mut v, "empty", "It needs an empty one, so nothing there is replaced.", 12.0, ui.FACE_REGULAR, l.faint) }
+    }
+    if c.foreign { copy_warning(mut v, a, c) }
+    fold(mut v, l, "more", "Options", c.more, .More)
+    if c.more {
+        if c.kind is .PgDump { switch_row(mut v, l, "owners", "Owners and rights", "Needs the same roles on that server.", c.owners, .Back(.Owners)) }
+        copy_how(mut v, a, c)
+    }
+}
+
+/// A file can do more than fill tables.
+priv fn copy_warning(mut v: ui.View<Msg>, a: App, c: Copying) {
+    let l: view Look = a.look
+    let who = c.profile.user.clone()
+    let text = match c.kind {
+        .LiteFile | .DuckFile | .RedisText | .DynamoText | .Archive => "Not made here. Only restore files you trust."
+        _ => "Not made here. It can run anything ${if who.len() > 0 { who } else { "you" }} may do ${if c.profile.engine.traits().file { "in that file" } else { "on that server" }}, so only restore files you trust."
+    }
+    v.row("warning", ui.Box { gap: S2 }) { mut v => glyph(mut v, "sign", "exclamationmark.triangle", 12.0, l.warn); words_fill(mut v, "text", text, 12.0, ui.FACE_REGULAR, l.dim) }
+}
+
+/// The program is not here, or too old.
+priv fn copy_missing(mut v: ui.View<Msg>, a: App, c: Copying, f: Fault) {
+    let l: view Look = a.look
+    sheet_title(mut v, l, f.text)
+    let page = f.hint.starts_with("https://")
+    let name = c.kind.tool(c.profile.engine, c.restore)
+    words_fill(mut v, "text", if f.code == "missing" { "${c.profile.engine.name()} is ${if c.restore { "restored" } else { "backed up" }} with its own ${name}. ${if page { "Get it from its page" } else { "Install it in a terminal" }}, then look again." } else if f.code == "old" { "Upgrade it in a terminal, then look again." } else { "" }, BODY, ui.FACE_REGULAR, l.dim)
+    if f.hint.len() > 0 { copy_code(mut v, a, "command", f.hint, 90.0) }
+}
+
+/// The name has to be typed before anything that is there goes.
+priv fn copy_sure(mut v: ui.View<Msg>, a: App, c: Copying) {
+    let l: view Look = a.look
+    let keys = c.profile.engine is .Redis
+    v.row("top", ui.Box { align: .Center, gap: 10.0 }) { mut v => sheet_title(mut v, l, fit(mut v, if c.holds > 0 { "Replace what is in ${c.into}?" } else { "Restore into ${c.into}?" }, face(HEADING, ui.FACE_SEMIBOLD), 330.0)); stage_mark(mut v, l, c.profile.stage) }
+    let what = if keys { if c.holds == 1 { "key" } else { "keys" } } else { if c.holds == 1 { "table or view" } else { "tables and views" } }
+    words_fill(mut v, "text", if c.holds > 0 { "It holds ${grouped(c.holds)} ${what}. Those that are also in the file are deleted and made again from it. This cannot be undone." } else { "This is a production server." }, BODY, ui.FACE_REGULAR, l.dim)
+    v.field("word", "Type ${c.into} to go on", c.word, ui.FieldSpec { h: .Fixed { pt: CONTROL }, style: v.style(field_style(l, c.word)) }) { move t => .Back(.Word(t)) }
+    v.on_key(.Enter, ui.Mods {}, .Back(.Go))
+}
+
+/// How much is done, from 0 to 1, when that is known.
+pub fn copy_share(c: Copying) -> Option<f32> {
+    if c.step.size > 0 && c.step.bytes > 0 { return .Some(std.num.min<f32>(c.step.bytes.to_f32() / c.step.size.to_f32(), 1.0)) }
+    if c.step.total > 0 { return .Some((std.num.max<u64>(c.step.done, 1) - 1).to_f32() / c.step.total.to_f32()) }
+    .None
+}
+
+/// What is true of the progress: tables where they are known, and bytes.
+pub fn copy_count(c: Copying) -> str {
+    let out: Vec<str> = []
+    if c.step.total > 0 && c.step.done > 0 { out.push("${c.step.done} of ${c.step.total}") }
+    if c.step.bytes > 0 { out.push(if c.step.size > 0 { "${size_word(c.step.bytes)} of ${size_word(c.step.size)}" } else { size_word(c.step.bytes) }) }
+    std.text.join(out, ", ")
+}
+
+priv fn seconds(ns: u64) -> str { let s = ns / 1_000_000_000; if s < 60 { "${s} s" } else { "${s / 60} min ${s % 60} s" } }
+
+priv fn copy_works(mut v: ui.View<Msg>, a: App, c: Copying) {
+    let l: view Look = a.look
+    sheet_title(mut v, l, fit(mut v, if c.restore { "Restoring ${if c.profile.engine.traits().file { stem_of(c.into) } else { c.into.clone() }}" } else { "Backing up ${c.name()}" }, face(HEADING, ui.FACE_SEMIBOLD), 420.0))
+    v.col("how", ui.Box { gap: S2 }) { mut v =>
+        copy_bar(mut v, a, c, 420.0)
+        v.row("line", ui.Box { h: .Fixed { pt: 18.0 }, align: .Center, gap: S3 }) { mut v =>
+            let count = copy_count(c)
+            let time = seconds(a.now - std.num.min<u64>(c.began, a.now))
+            let right = v.measure_text("${count} ${time}", face(12.0, ui.FACE_REGULAR)) + S3 * 2.0
+            words_fill(mut v, "now", fit(mut v, if c.stopping { "Stopping" } else if c.step.now.len() > 0 { c.step.now.clone() } else { "Starting" }, face(12.0, ui.FACE_REGULAR), 420.0 - right), 12.0, ui.FACE_REGULAR, l.dim)
+            if count.len() > 0 { words(mut v, "count", count, 12.0, ui.FACE_REGULAR, l.dim) }
+            words(mut v, "time", time, 12.0, ui.FACE_REGULAR, l.faint)
+        }
+    }
+    copy_messages(mut v, a, c, c.step.log)
+}
+
+/// A thin line that fills. Where the end is not known only its beginning is lit.
+priv fn copy_bar(mut v: ui.View<Msg>, a: App, c: Copying, w: f32) {
+    let l: view Look = a.look
+    let part = copy_share(c) ?? 0.0
+    v.stack("bar", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 4.0 }, style: v.style(ui.Style { bg: .Some(l.pick), radius: 2.0, clip_children: true }) }) { mut v =>
+        let full = v.spring("full", std.num.max<f32>(part, 0.02), EASY)
+        v.rect("fill", ui.Box { w: .Fixed { pt: std.num.max<f32>(w * std.num.min<f32>(full, 1.0), 4.0) }, h: .Fill, style: v.style(ui.Style { bg: .Some(l.accent), radius: 2.0 }) })
+        v.decorative()
+    }
+}
+
+/// What the program said, for who wants to know.
+priv fn copy_messages(mut v: ui.View<Msg>, a: App, c: Copying, log: str) {
+    let command = c.step.command.clone()
+    if log.trim().len() == 0 && command.len() == 0 { return }
+    fold(mut v, a.look, "log", "Messages", c.log, .Log)
+    if !c.log { return }
+    let lines = log.trim().split("\n")
+    let out: Vec<str> = []
+    for i in (if lines.len() > 12 { lines.len() - 12 } else { 0 })..lines.len() { out.push("${lines[i]}") }
+    copy_code(mut v, a, "messages", "${if command.len() > 0 { "${command}\n\n" } else { "" }}${std.text.join(out, "\n")}", 220.0)
+}
+
+priv fn copy_ended(mut v: ui.View<Msg>, a: App, c: Copying) {
+    let l: view Look = a.look
+    let .Some(e) = c.end else { return }
+    if e.fault is .Some(f) {
+        sheet_title(mut v, l, if c.restore { "Not restored" } else { "Not backed up" })
+        words_fill(mut v, "text", f.text, BODY, ui.FACE_REGULAR, l.ink)
+        if f.hint.len() > 0 { words_fill(mut v, "hint", f.hint, BODY, ui.FACE_REGULAR, l.dim) }
+        copy_messages(mut v, a, c, e.log)
+        return
+    }
+    v.row("top", ui.Box { align: .Center, gap: S2 }) { mut v => glyph(mut v, "sign", "checkmark.circle.fill", 15.0, l.good); sheet_title(mut v, l, fit(mut v, if c.restore { "Restored ${if c.profile.engine.traits().file { stem_of(c.into) } else { c.into.clone() }}" } else { "Backed up ${c.name()}" }, face(HEADING, ui.FACE_SEMIBOLD), 390.0)) }
+    words_fill(mut v, "text", "${if c.restore { "" } else { "${c.file()}, " }}${size_word(e.bytes)} in ${time_word(e.took_ns)}", BODY, ui.FACE_REGULAR, l.dim)
+    if e.note.len() > 0 { words_fill(mut v, "note", e.note, BODY, ui.FACE_REGULAR, l.dim) }
+    copy_messages(mut v, a, c, e.log)
+}
+
+priv fn copy_foot(mut v: ui.View<Msg>, a: App, c: Copying) {
+    let l: view Look = a.look
+    let ready = a.copy_ready(c)
+    let main: Tone = if ready { .Main } else { .Soft }
+    match c.at {
+        .Cannot => press(mut v, l, "yes", "OK", .Soft, .Escape)
+        .Choose => {
+            if c.fault is .Some(f) {
+                if f.hint.starts_with("https://") { press(mut v, l, "page", "Open its page", .Soft, .OpenPage(f.hint.clone())) }
+                press(mut v, l, "no", "Cancel", .Bare, .Escape)
+                press_key(mut v, l, "yes", "Look again", "⌘↩", .Main, .Back(.Look))
+                return
+            }
+            let with = if c.tool is .Some(t) { if t.path.len() > 0 { "${std.path.file_name(t.path) ?? ""} ${t.version}" } else { "" } } else { "Looking for ${c.kind.tool(c.profile.engine, c.restore)}" }
+            words_fill(mut v, "with", with, 12.0, ui.FACE_REGULAR, l.faint)
+            press(mut v, l, "no", "Cancel", .Bare, .Escape)
+            press_key(mut v, l, "yes", if !c.restore || c.profile.engine.traits().file { "Choose where…" } else { "Restore" }, "⌘↩", main, .Back(.Go))
+        }
+        .Sure => {
+            press(mut v, l, "no", "Back", .Bare, .Escape)
+            press_key(mut v, l, "yes", if c.holds > 0 { "Replace" } else { "Restore" }, "⌘↩", if !ready { .Soft } else if c.holds > 0 { .Danger } else { .Main }, .Back(.Go))
+        }
+        .Works => {
+            press(mut v, l, "stop", "Stop", .Soft, .Back(.Stop))
+            press_key(mut v, l, "yes", "Hide", "esc", .Soft, .Escape)
+        }
+        .Ended => {
+            if c.end is .Some(e) {
+                if e.fault is .Some(_) { press(mut v, l, "no", "Close", .Bare, .Escape); press_key(mut v, l, "yes", "Back", "⌘↩", .Soft, .Back(.Again)); return }
+                if c.restore { press(mut v, l, "no", "Close", .Bare, .Escape); press_key(mut v, l, "yes", "Open it", "⌘↩", .Main, .Back(.Open)); return }
+                press(mut v, l, "show", "Show in Finder", .Soft, .Back(.Reveal))
+                press_key(mut v, l, "yes", "Done", "⌘↩", .Main, .Back(.Go))
+            }
+        }
+    }
+}
+
+/// A copy that was put away while it works. A click brings it back.
+pub fn draw_copy_corner(mut v: ui.View<Msg>, a: App) {
+    let .Some(c) = a.copying else { return }
+    if !(c.at is .Works) || a.sheet is .Copy { return }
+    let l: view Look = a.look
+    let name = fit(mut v, "${if c.restore { "Restoring ${stem_of(c.into)}" } else { "Backing up ${c.name()}" }}", face(12.0, ui.FACE_MEDIUM), 180.0)
+    v.col("corner", ui.Box { h: .Fill, align: .End, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: S3, bottom: FOOT + S2 }, style: v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 6.0 }) }) { mut v =>
+        v.stack("pill", ui.Box { w: .Fixed { pt: 208.0 }, h: .Fixed { pt: 46.0 }, style: v.style(ui.Style { bg: .Some(l.lift), radius: l.r3 * 0.7, squircle: true, shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: std.num.min<f32>(0.18 * l.shade, 0.5), overlay: true, blocks_input: true }) }) { mut v =>
+            let id = v.scope_id().child("press")
+            v.button_box("press", "Show the copy", .Fill, .Fill, v.style(ui.Style { radius: l.r3 * 0.7, focus_for: id, ..unworn() }), .Back(.Show))
+            v.col("over", ui.Box { h: .Fill, justify: .Center, gap: 7.0, pad: ui.Insets.xy(S3, 0.0) }) { mut v =>
+                v.decorative()
+                v.row("line", ui.Box { align: .Center }) { mut v =>
+                    words_fill(mut v, "name", name, 12.0, ui.FACE_MEDIUM, l.ink)
+                }
+                copy_bar(mut v, a, c, 184.0)
+            }
+        }
+    }
+}

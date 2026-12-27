@@ -31,6 +31,9 @@ test "GO cuts SQL Server batches" {
 test "a backslash escapes in MySQL and not in Postgres" {
     assert cut("select 'a\\'; b'; select 2", .MySql).len() == 2
     assert cut("select 'a\\'; select 2", .Postgres).len() == 2
+    assert cut("select 1 as `a\\`b; c`; select 2", .ClickHouse).len() == 2
+    assert cut("select e'a\\'; b'; select 2", .Postgres).len() == 2
+    assert cut("select type'a\\'; select 2", .Postgres).len() == 2
 }
 
 test "the caret picks its statement" {

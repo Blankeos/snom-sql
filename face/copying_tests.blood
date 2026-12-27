@@ -1,0 +1,117 @@
+namespace snom
+
+priv fn copy_app(e: Engine, stage: Stage, read_only: bool) -> App {
+    let a = App.new(Store { folder: "/none" }, false, 0.6)
+    let p = Profile.fresh(e)
+    p.id = 7; p.name = "Orders"; p.host = "db.example.com"; p.user = "app"; p.database = "shop"; p.stage = stage; p.read_only = read_only
+    a.store.profiles.push(p.clone())
+    let s = Session { lanes: 0, profile: p, password: "pw", link: .Up, greeting: "PostgreSQL 17.2", listed: true, databases: ["shop"] }
+    s.things.push(Thing { schema: "public", name: "orders" })
+    s.things.push(Thing { schema: "public", name: "customers" })
+    a.sessions.push(s)
+    a.home = false
+    a.jobs = []
+    a.needs = []
+    a
+}
+
+priv fn copy_at(a: App) -> CopyAt { if a.copying is .Some(c) { c.at } else { .Ended } }
+priv fn copy_into(a: App) -> str { if a.copying is .Some(c) { c.into.clone() } else { "" } }
+priv fn copy_fault(a: App) -> str { if a.copying is .Some(c) { if c.fault is .Some(f) { "${f.text}. ${f.hint}" } else { "" } } else { "" } }
+priv fn sent_copy(a: App) -> bool { a.needs.any { n => n is .Copying { .. } } }
+priv fn dump_head() -> FileHead { FileHead { kind: .PgDump, base: "shop" } }
+priv fn found_tool(mut a: App, name: str) { let _ = a.hear_copy(.Tools { found: [(name.clone(), [Tool { path: "/x/${name}", version: "18.1", major: 18, minor: 1 }])] }) }
+
+test "every database can be backed up or says why it cannot" {
+    for e in engines() {
+        let a = copy_app(e, .None, false)
+        if e.traits().file { a.sessions[0].profile.path = "/tmp/shop.db" }
+        a.back_up()
+        assert a.sheet is .Copy
+        if e.kinds().is_empty() { assert copy_at(a) is .Cannot; assert copy_fault(a).len() > 20 } else { assert copy_at(a) is .Choose; assert copy_fault(a) == "" }
+    }
+}
+
+test "a restore goes to a new name, and to nowhere that is read-only" {
+    let a = copy_app(.Postgres, .None, false)
+    assert a.restore_file("/tmp/shop.dump", dump_head(), 10, true, false)
+    assert copy_into(a) == "shop_2"
+    let b = copy_app(.Postgres, .None, true)
+    assert b.restore_file("/tmp/shop.dump", dump_head(), 10, true, false)
+    assert copy_at(b) is .Cannot
+    assert copy_fault(b).contains("read-only")
+    b.copy_go()
+    assert !sent_copy(b)
+}
+
+test "production is only restored into after its name was typed" {
+    let a = copy_app(.Postgres, .Production, false)
+    assert a.restore_file("/tmp/shop.dump", dump_head(), 10, true, false)
+    found_tool(mut a, "pg_restore")
+    a.copy_go()
+    assert copy_at(a) is .Sure
+    a.copy_go()
+    a.copy_msg(.Word("shop"))
+    a.copy_go()
+    assert !sent_copy(a)
+    a.copy_msg(.Word("shop_2"))
+    a.copy_go()
+    assert sent_copy(a)
+}
+
+test "what would be replaced asks for the name, and Escape goes back" {
+    let a = copy_app(.Postgres, .None, false)
+    assert a.restore_file("/tmp/shop.dump", dump_head(), 10, true, false)
+    found_tool(mut a, "pg_restore")
+    a.copy_msg(.Into("shop"))
+    a.copy_go()
+    assert copy_at(a) is .Works
+    let _ = a.hear_copy(.CopyHeld { holds: 6 })
+    assert copy_at(a) is .Sure
+    a.escape()
+    assert copy_at(a) is .Choose
+}
+
+test "no tables chosen means nothing to do" {
+    let a = copy_app(.Postgres, .None, false)
+    a.back_up()
+    found_tool(mut a, "pg_dump")
+    a.copy_msg(.Some2(true))
+    if a.copying is .Some(c) { assert !a.copy_ready(c) }
+    a.copy_msg(.Every)
+    if a.copying is .Some(c) { assert a.copy_ready(c); assert a.copy_ask(c).tables.len() == 2 }
+}
+
+test "a missing program is named, with how to get it" {
+    let a = copy_app(.Postgres, .None, false)
+    a.back_up()
+    let _ = a.hear_copy(.Tools { found: [("pg_dump", [])] })
+    assert copy_fault(a).contains("pg_dump")
+    assert copy_fault(a).contains("brew install")
+}
+
+test "a copy goes on when its sheet is put away, and quitting asks first" {
+    let a = copy_app(.Postgres, .None, false)
+    a.back_up()
+    found_tool(mut a, "pg_dump")
+    a.copy_go()
+    a.copy_to("/tmp/shop.dump")
+    assert sent_copy(a)
+    a.escape()
+    assert a.sheet is .None
+    assert a.copy_works()
+    a.ask_quit()
+    assert a.sheet is .Confirm { .. }
+    a.sheet = .None
+    let _ = a.hear_copy(.Copied { end: CopyEnd { restore: false, path: "/tmp/shop.dump", bytes: 5, mark: "5-ab" } })
+    assert a.toast_path == "/tmp/shop.dump"
+    assert a.store.made.contains("5-ab")
+    assert !a.copy_works()
+}
+
+test "a file of another kind says where it belongs" {
+    let a = copy_app(.Postgres, .None, false)
+    assert a.restore_file("/tmp/x.rdb", FileHead { kind: .Archive }, 10, false, true)
+    assert copy_at(a) is .Cannot
+    assert !a.restore_file("/tmp/notes.sql", FileHead {}, 10, false, false)
+}

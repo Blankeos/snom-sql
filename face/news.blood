@@ -5,6 +5,7 @@ pub fn App.hear_note(mut a: App, move n: Note) {
     if n.lane == ASK_LANE { a.hear_ask(move n.news); return }
     if n.lane == PAINT_LANE { a.hear_drawn(move n.news); return }
     if n.lane == LANES { a.hear_test(move n.news); return }
+    if n.lane == COPY_LANE || n.news is .Copying { .. } | .CopyHeld { .. } | .Copied { .. } { let _ = a.hear_copy(n.news); return }
     let at = a.sessions.len()
     for k in 0..a.sessions.len() { if a.sessions[k].lanes == n.lane || a.sessions[k].lanes + 1 == n.lane { at = k } }
     if at == a.sessions.len() { return }
@@ -15,9 +16,12 @@ pub fn App.hear_note(mut a: App, move n: Note) {
             a.sessions[at].databases = databases
             a.sessions[at].fault = .None
             a.job(n.lane, .Things)
+            // It was opened to be backed up.
+            let wish = a.wish
             // Tabs that were open last time load again when they are looked at.
             if a.sessions[at].tabs.is_empty() { let was = a.here; a.here = at; a.query_tab("", ""); a.here = was }
             else if at == a.here { let t = a.sessions[at].tab; for i in 0..a.sessions[at].tabs.len() { if !a.sessions[at].tabs[i].loaded { a.sessions[at].tabs[i].running = false } }; a.pick_tab(t) }
+            if wish == a.sessions[at].profile.id && wish > 0 { a.wish = 0; if at == a.here { a.back_up() } }
         }
         .Shut { fault } => { a.sessions[at].link = .Down; a.sessions[at].fault = .Some(fault); for i in 0..a.sessions[at].tabs.len() { a.sessions[at].tabs[i].running = false } }
         .Things { things } => {
@@ -113,7 +117,7 @@ pub fn App.hear_note(mut a: App, move n: Note) {
         .Progress { text } => { a.tell(text, false) }
         .Chart { to, chore } => if a.tab_of(at, to) is .Some(_) { a.job(PAINT_LANE, .Paint { chore }) }
         .Drawn { .. } => {}
-        .Said { .. } | .Answered { .. } | .Agents { .. } => {}
+        .Said { .. } | .Answered { .. } | .Agents { .. } | .Tools { .. } | .Copying { .. } | .CopyHeld { .. } | .Copied { .. } | .Peeked { .. } => {}
     }
 }
 

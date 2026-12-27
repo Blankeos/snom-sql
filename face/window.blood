@@ -9,6 +9,7 @@ pub fn draw_window(mut v: ui.View<Msg>, a: App) {
     window_keys(mut v, a)
     v.stack("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(l.paper), clip_children: true }) }) { mut v =>
         if a.home || !a.working() { draw_home(mut v, a) } else { draw_work(mut v, a) }
+        draw_copy_corner(mut v, a)
         draw_sheets(mut v, a)
         draw_menus(mut v, a)
         if a.pal is .Some(p) { draw_palette(mut v, a, p) }
