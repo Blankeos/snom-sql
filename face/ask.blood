@@ -69,7 +69,7 @@ pub fn App.proposing(a: App) -> bool { a.asking_here() && a.asking is .Some(x) &
 
 pub fn ask_id() -> ui.Id { ui.key("root").child("face").child("main").child("query").child("ask").child("panel").child("line").child("text") }
 
-priv fn App.ask_change(mut a: App, change: |mut Asking| -> ()) {
+pub fn App.ask_change(mut a: App, change: |mut Asking| -> ()) {
     if a.asking is .None { return }
     let old: Option<Asking> = std.mem.replace(mut a.asking, .None)
     if move old is .Some(x) { let y = x; change(mut y); a.asking = .Some(y) }
@@ -116,6 +116,12 @@ pub fn App.ask_open(mut a: App) {
     if t.fault is .Some(f) { x.error = f.text.clone() }
     a.asking = .Some(x)
     a.sessions[a.here].tabs[a.sessions[a.here].tab].hints = .None
+    // The box takes room from the editor, and what is asked about stays in sight.
+    let f = a.frame()
+    let (size, letter) = (a.edit_size(), a.edit_size() * a.cell)
+    a.sessions[a.here].tabs[a.sessions[a.here].tab].ew = f.w
+    a.sessions[a.here].tabs[a.sessions[a.here].tab].eh = f.text
+    a.sessions[a.here].tabs[a.sessions[a.here].tab].reveal_caret(size, letter)
     a.focus = .Some(ask_id())
 }
 
@@ -284,10 +290,17 @@ priv fn App.ask_show(mut a: App, e: Engine, arriving: bool) {
         x.view.marks = marks
         x.view.pieces = []
         x.view.refresh(e)
+        x.view.ey = had
+    }
+    // The answer decides how much room there is, so that comes first.
+    let f = a.frame()
+    a.ask_change { mut x =>
+        if x.answer.len() == 0 { return }
+        x.view.ew = f.w
+        x.view.eh = f.text
         // While it arrives the end is what is new. Then the first change is where to look.
         let (first, last): (Option<u64>, u64) = (.None, 0)
         for i in 0..x.view.marks.len() { let m = x.view.marks[i]; if m is .New | .Gone { if first is .None { first = .Some(i) }; if m is .New || !arriving { last = i } } }
-        x.view.ey = had
         x.view.script.go(x.view.script.start(last), false)
         x.view.reveal_caret(size, letter)
         if !arriving { if first is .Some(i) { x.view.script.go(x.view.script.start(i), false); x.view.reveal_caret(size, letter) } }

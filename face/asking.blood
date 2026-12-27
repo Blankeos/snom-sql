@@ -63,6 +63,9 @@ pub fn draw_ask(mut v: ui.View<Msg>, a: App, w: f32, h: f32) {
                     for m in x.view.marks { if m is .New { more += 1 }; if m is .Gone { less += 1 } }
                     if more > 0 { words(mut v, "more", "+${more}", 11.5, ui.FACE_MEDIUM, l.good) }
                     if less > 0 { words(mut v, "less", "−${less}", 11.5, ui.FACE_MEDIUM, l.bad) }
+                    // Nobody should take lines they did not know of.
+                    let rest = x.view.lines_below(a.edit_size())
+                    if rest > 0 { words(mut v, "rest", "${rest} more below", 11.5, ui.FACE_REGULAR, l.dim) }
                 }
                 // Its own tools are its owner's business, but nobody should have to guess.
                 if x.tools > 0 && x.at is .Ready | .Told { words(mut v, "tools", "It used ${x.tools} ${if x.tools == 1 { "tool" } else { "tools" }} of its own", 11.5, ui.FACE_REGULAR, l.warn) }

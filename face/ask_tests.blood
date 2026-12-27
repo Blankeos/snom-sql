@@ -117,3 +117,45 @@ test "only the version is taken from a greeting" {
     assert server_word(.MySql, "me@10.0.0.5") == "MySQL"
     assert server_word(.Mongo, "") == "MongoDB"
 }
+
+test "no line of an answer sits under the box for asking" {
+    for size in [(760.0f32, 480.0f32), (1180.0f32, 760.0f32)] {
+        for lines in [1u64, 8, 60] {
+            for rows in [true, false] {
+                let a = full_app(.None)
+                a.w = size.0
+                a.h = size.1
+                if !rows { a.sessions[0].tabs[0].results = []; a.sessions[0].tabs[0].fault = .None }
+                a.sessions[0].tabs[0].split = 0.12
+                a.settle()
+                a.ask_open()
+                a.ask_msg(.Text("more"))
+                a.ask_msg(.Go(.Write))
+                a.errand_with("")
+                let to = Ticket { tab: a.sessions[0].tabs[0].id, turn: a.ask_turn }
+                let sql = "select 0"
+                for n in 1..lines { sql.push(",\n  ${n}") }
+                a.hear_ask(.Answered { to, text: "```sql\n${sql}\n```", name: "x", tools: 0, fault: .None })
+                a.settle()
+                let f = a.frame()
+                let step = Tab.step_y(a.edit_size())
+                assert a.proposing()
+                // The box is 68 points tall and stands 8 above the bar.
+                assert f.edit - f.text >= 76.0
+                assert f.grid >= 40.0 && (!rows || f.grid >= 100.0)
+                let .Some(x) = a.asking else { return }
+                let all = x.view.script.lines.len().to_f32() * step
+                // Room for three lines at least, and never half a line.
+                assert f.text >= std.num.min<f32>(all, step * 3.0) + 8.0 && ((f.text - 8.0) / step).round() * step + 8.0 == f.text
+                // A short one shows whole.
+                if x.view.script.lines.len() <= 5 { assert all + 8.0 <= f.text && x.view.ey == 0.0 && x.view.lines_below(a.edit_size()) == 0 }
+                if lines == 60 { assert x.view.lines_below(a.edit_size()) > 0 }
+                // A long one scrolls until its last line is clear of the box.
+                let t = x.view.clone()
+                t.ey = 1000000.0
+                t.limit_edit(a.edit_size(), a.edit_size() * a.cell)
+                assert all + 8.0 - t.ey.to_f32() <= f.text && t.lines_below(a.edit_size()) == 0
+            }
+        }
+    }
+}

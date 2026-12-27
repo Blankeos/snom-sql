@@ -6,7 +6,7 @@ pub fn draw_query(mut v: ui.View<Msg>, a: App, t: Tab, f: Frame) {
     let w = f.w - f.detail
     v.stack("query", ui.Box { h: .Fill }) { mut v =>
         // A proposal takes the script's place until somebody decides.
-        if a.proposing() && a.asking is .Some(x) { draw_editor(mut v, a, x.view, f.w, f.edit) } else { draw_editor(mut v, a, t, f.w, f.edit) }
+        if a.proposing() && a.asking is .Some(x) { draw_editor(mut v, a, x.view, f.w, f.text) } else { draw_editor(mut v, a, t, f.w, f.text) }
         if t.find is .Some(x) { draw_find(mut v, l, x) }
         v.col("bar-at", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: f.edit, right: 0.0, bottom: 0.0 } }) { mut v => query_bar(mut v, a, t, f) }
         if f.edit + BAR + FOOT < f.h - 1.0 {

@@ -25,6 +25,12 @@ pub fn Tab.limit_edit(mut t: Tab, size: f32, letter: f32) {
     t.ex = std.num.clamp<f64>(t.ex, 0.0, std.num.max<f64>((t.widest.to_f32() * letter + EDIT_GUTTER + 60.0 - t.ew).to_f64(), 0.0))
 }
 
+/// How many lines are out of sight under the last one that shows.
+pub fn Tab.lines_below(t: Tab, size: f32) -> u64 {
+    let seen = ((t.ey + t.eh.to_f64() - 8.0) / Tab.step_y(size).to_f64() + 0.01).floor().to_u64()
+    if seen < t.script.lines.len() { t.script.lines.len() - seen } else { 0 }
+}
+
 /// Scrolls just enough to see the caret.
 pub fn Tab.reveal_caret(mut t: Tab, size: f32, letter: f32) {
     let step = Tab.step_y(size).to_f64()
