@@ -1,0 +1,10 @@
+CREATE SCHEMA "my ""s.x"; CREATE EXTENSION hstore; CREATE TYPE mood AS ENUM ('sad','ok','it''s');
+CREATE FUNCTION twice(i int) RETURNS int LANGUAGE sql IMMUTABLE AS 'select $1*2';
+CREATE TABLE people(id serial PRIMARY KEY, name text NOT NULL, big numeric(40,10), b bytea, j jsonb, m mood, ts timestamptz, a int[], h hstore, f float8, d int GENERATED ALWAYS AS (twice(1)) STORED);
+CREATE TABLE "my ""s.x"."-odd.*ta""ble"(id bigint PRIMARY KEY, "select" text, who int REFERENCES people(id));
+CREATE TABLE lonely(x int);
+INSERT INTO people(name,big,b,j,m,ts,a,h,f) VALUES ('Ünïcödé 🐘 \. \! ls', 123456789012345678901234567890.0123456789, '\x00ff27', '{"a":[1,null]}', 'it''s', '2026-01-01 00:00:00.123456+05', '{1,NULL,3}', 'a=>NULL', 'NaN'), (E'tab\tnl\n\\N \\.', NULL, '', NULL, NULL, 'infinity', NULL, NULL, 1e-300), (E'\r\\restrict x',0,NULL,'null',NULL,NULL,NULL,NULL,'-Infinity');
+INSERT INTO people(name,big) SELECT 'n'||i, i FROM generate_series(1,20000) i;
+INSERT INTO "my ""s.x"."-odd.*ta""ble" SELECT i, 'v'||i, i FROM generate_series(1,100) i;
+CREATE VIEW v AS SELECT p.name, o."select" FROM people p JOIN "my ""s.x"."-odd.*ta""ble" o ON o.who=p.id; CREATE MATERIALIZED VIEW mv AS SELECT count(*) n FROM people; CREATE INDEX people_low ON people(lower(name)) WHERE big IS NOT NULL;
+SELECT setval('people_id_seq', 900000);

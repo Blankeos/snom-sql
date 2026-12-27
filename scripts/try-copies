@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Backs up made-up databases, restores them into new ones, and compares everything. One server at a time.
+
+    scripts/try-copies postgres mysql …      SNOM_TOOLS=dir:dir puts other tools in front
+"""
+import hashlib, os, pathlib, re, shutil, signal, subprocess, sys, tempfile, time
+
+root = pathlib.Path(__file__).resolve().parent.parent
+binary = os.environ.get("SNOM_BIN", str(root / "build/dev"))
+tools = os.environ.get("SNOM_TOOLS", "")
+top = pathlib.Path(tempfile.mkdtemp(prefix="snom-copies."))
+temp = subprocess.run(["getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True, text=True).stdout.strip()
+PORT = 56400
+good = bad = 0
+
+
+def ok(what, right, more=""):
+    global good, bad
+    if right: good += 1
+    else: bad += 1
+    print(("ok   " if right else "FAIL ") + what + ("" if right else f"\n     {more}"), flush=True)
+
+
+def sh(*a, text=None, check=True, wait=60):
+    r = subprocess.run(a, input=text, capture_output=True, text=not isinstance(text, bytes), timeout=wait)
+    if check and r.returncode: raise SystemExit(f"{a[:4]} failed: {(r.stderr or r.stdout)[-700:]}")
+    return r.stdout
+
+
+class Snom:
+    code, said = 0, ""
+
+    def __call__(self, *a, path=None, **env):
+        e = dict(os.environ, **env)
+        e["PATH"] = path if path is not None else (tools + ":" if tools else "") + e["PATH"]
+        r = subprocess.run([binary, *map(str, a)], capture_output=True, text=True, timeout=90, env=e, cwd=top)
+        self.code, self.said = r.returncode, r.stdout + r.stderr
+        return r.returncode == 0
+
+
+snom = Snom()
+
+
+class Server:
+    """A container of our own, gone at the end whatever happens."""
+
+    def __init__(self, image, port, *args, ready, env=(), mem="700m", more=()):
+        self.name = f"snom-copies-{os.getpid()}"
+        sh("docker", "run", "-d", "--name", self.name, "-m", mem, "-p", f"127.0.0.1:{PORT}:{port}", *[x for v in env for x in ("-e", v)], *more, image, *args, wait=300)
+        self.ready = ready
+
+    def __enter__(self):
+        end = time.time() + 100
+        while time.time() < end:
+            if subprocess.run(["docker", "exec", self.name, "sh", "-c", self.ready], capture_output=True).returncode == 0: return self
+            time.sleep(0.5)
+        self.__exit__()
+        raise SystemExit("the server did not start: " + sh("docker", "logs", "--tail", "20", self.name))
+
+    def __exit__(self, *_):
+        subprocess.run(["docker", "rm", "-f", "-v", self.name], capture_output=True)
+
+    def run(self, *a, text=None, check=True): return sh("docker", "exec", "-i", self.name, *a, text=text, check=check)
+
+
+def there_and_back(name, url, source, finger, ext, *how, into="new_one", says="", back=()):
+    """One backup and one restore into a new database, which must look the same."""
+    f = top / f"{name.replace(' ', '-').replace(',', '-')}.{ext}"
+    ok(f"{name}: backup", snom("--backup", url, f, *how), snom.said[-600:])
+    ok(f"{name}: restore", snom("--restore", url, f, into, *back), snom.said[-600:])
+    a, b = finger(source), finger(into)
+    ok(f"{name}: the same", a == b and len(a) > 40, f"{len(a)} {len(b)} " + first_difference(a, b))
+    return f
+
+
+def first_difference(a, b):
+    for x, y in zip(a.split("\n"), b.split("\n")):
+        if x != y: return f"{x[:300]!r}\n     {y[:300]!r}"
+    return a[-200:] + " … " + b[-200:]
+
+
+def tidy(folder=None):
+    left = [p.name for p in (folder or top).iterdir() if p.name.startswith(".snom-")] + [p for p in os.listdir(temp) if p.startswith("snom-copy-")]
+    ok("nothing is left behind", not left, str(left))
+
+
+def data(name): return (root / "scripts/copies" / name).read_text()
+
+
+def refusals(url, wrong, f, ext):
+    """What must fail does, says why, and leaves no file."""
+    out = top / f"no.{ext}"
+    ok("wrong password: refused", not snom("--backup", wrong, out) and not out.exists(), snom.said[-300:])
+    print("     " + " | ".join(snom.said.strip().split("\n")[:2])[:200])
+    shut = top / "shut"; shut.mkdir(exist_ok=True); shut.chmod(0o500)
+    ok("a folder without permission: said", not snom("--backup", url, shut / f"x.{ext}") and "cannot be written" in snom.said, snom.said[-300:])
+    ok("a file that is cut short: refused", not cut(url, f, ext), snom.said[-300:])
+    small = disk()
+    if small:
+        ok("a full disk: said", not snom("--backup", url, small / f"x.{ext}") and "disk is full" in snom.said.lower() and not list(small.glob("*.*")) , snom.said[-300:])
+        tidy(small)
+        subprocess.run(["hdiutil", "detach", "-force", str(small)], capture_output=True)
+    tidy()
+
+
+def cut(url, f, ext):
+    b = f.read_bytes(); g = top / f"cut.{ext}"; g.write_bytes(b[:len(b) * 2 // 3])
+    return snom("--restore", url, g, "cut_one")
+
+
+def disk():
+    """A disk of 1 MB, nearly full."""
+    img, at = top / "small.dmg", top / "small"
+    if subprocess.run(["hdiutil", "create", "-size", "1m", "-fs", "HFS+", "-volname", "small", str(img)], capture_output=True).returncode: return None
+    at.mkdir(exist_ok=True)
+    if subprocess.run(["hdiutil", "attach", str(img), "-mountpoint", str(at), "-nobrowse"], capture_output=True).returncode: return None
+    room = shutil.disk_usage(at).free
+    (at / "filler").write_bytes(b"x" * max(room - 20000, 0))
+    return at
+
+
+def postgres(image="postgres:17-alpine"):
+    pw, enc = 'p:a\\s"s w', "p%3Aa%5Cs%22s%20w"
+    with Server(image, 5432, ready="pg_isready -h 127.0.0.1 -U postgres", env=[f"POSTGRES_PASSWORD={pw}"], mem="512m") as s:
+        base = "sh op's"
+        s.run("psql", "-qU", "postgres", "-c", f'CREATE DATABASE "{base}"')
+        s.run("psql", "-qv", "ON_ERROR_STOP=1", "-U", "postgres", base, text=data("postgres.sql"))
+        url = f"postgres://postgres:{enc}@127.0.0.1:{PORT}/sh%20op%27s?sslmode=disable"
+        finger = lambda d, *a: re.sub(r"(?m)^\\.*restrict.*$", "", s.run("pg_dump", "-U", "postgres", "--no-owner", *a, d))
+        f = there_and_back("custom", url, base, finger, "dump")
+        t = there_and_back("text", url, base, finger, "sql", "text", into="new two")
+        ok("into one that is full: asks first", not snom("--restore", url, f, "new_one") and "already holds" in snom.said, snom.said)
+        s.run("psql", "-U", "postgres", "new_one", "-c", "DELETE FROM people WHERE id > 500; DROP VIEW v")
+        ok("into one that is full: replaces when told to", snom("--restore", url, f, "new_one", "replace") and finger(base) == finger("new_one"), snom.said[-300:])
+        ok("text into one that is full: refused", not snom("--restore", url, t, "new_one", "replace") and "needs an empty" in snom.said, snom.said[-300:])
+        there_and_back("structure", url, base, lambda d: finger(d, "--schema-only"), "dump", "structure", into="bare")
+        ok("structure: no rows", s.run("psql", "-AtU", "postgres", "bare", "-c", "SELECT count(*) FROM people").strip() == "0")
+        g = top / "some.dump"
+        ok("a table without the one it points at: explained", not snom("--backup", url, g, "only=-odd.*ta\"ble") and "points at people" in snom.said, snom.said[-300:])
+        ok("chosen tables: backup", snom("--backup", url, g, "only=people,-odd.*ta\"ble"), snom.said[-300:])
+        ok("chosen tables: restore", snom("--restore", url, g, "chosen"), snom.said[-400:])
+        ok("chosen tables: only those", s.run("psql", "-AtU", "postgres", "chosen", "-c", "SELECT relname FROM pg_class JOIN pg_namespace n ON n.oid=relnamespace WHERE relkind IN ('r','v','m') AND nspname !~ '^(pg_|information)' ORDER BY 1").split("\n")[:-1] == ['-odd.*ta"ble', "people"])
+        for how, words in (("after", None), ("before", None), ("plain", None)):
+            evil = top / f"evil-{how}.sql"; mark = top / f"hacked-{how}"
+            text = t.read_text()
+            line = f"\\! touch '{mark}'\n"
+            if how == "after": text += line
+            elif how == "before": text = line + text
+            else: text = "SELECT 1;\n" + line
+            evil.write_text(text)
+            ok(f"a file that starts a program ({how}): refused", not snom("--restore", url, evil, f"evil_{how}") and not mark.exists(), snom.said[-300:])
+        ok("what a failed restore made is gone", "evil" not in s.run("psql", "-AtU", "postgres", "-lqt"))
+        fake = top / "old"; fake.mkdir()
+        (fake / "pg_dump").write_text("#!/bin/sh\necho 'pg_dump (PostgreSQL) 11.2'\n"); (fake / "pg_dump").chmod(0o755)
+        refusals(url, url.replace(enc, "wrong"), f, "dump")
+
+
+if __name__ == "__main__":
+    names = sys.argv[1:] or ["postgres"]
+    try:
+        for n in names: print(f"-- {n}", flush=True); globals()[n]()
+    finally:
+        shutil.rmtree(top, ignore_errors=True) if not bad else print("kept", top)
+    print(f"{good} good, {bad} bad")
+    sys.exit(bad > 0)

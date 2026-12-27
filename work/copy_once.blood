@@ -8,7 +8,7 @@ pub fn copy_once(url: str, restore: bool, file: str, into: str, extra: Vec<str>)
     let e = p.engine
     let (why, instead) = e.no_copy()
     if why.len() > 0 { std.sys.Stdio.eprintln("${why}\n${instead}"); return 1 }
-    let ask = CopyAsk { restore, kind: e.kinds()[0], path: full_path(file), into: into.clone() }
+    let ask = CopyAsk { restore, kind: e.kinds()[0], path: whole_path(file), into: if e.traits().file && into.len() > 0 { whole_path(into) } else { into.clone() } }
     if restore {
         ask.head = peek_file(ask.path)
         if ask.head.kind is .None { ask.head.kind = plain_text_kind(e) }
@@ -62,6 +62,12 @@ pub fn copy_once(url: str, restore: bool, file: str, into: str, extra: Vec<str>)
     seat.leave()
     out.release()
     code
+}
+
+/// A path that means the same from any folder.
+priv fn whole_path(path: str) -> str needs { std.sys.Fs, Embedded } {
+    let p = full_path(path)
+    if p.starts_with("/") { p } else { std.path.join(std.sys.Fs.resolve(".") ?? "/", p) }
 }
 
 priv fn Seat.leave(move s: Seat) needs { Tools } {

@@ -95,9 +95,17 @@ pub fn find_tools(name: str) -> Vec<Tool> needs { Programs, std.sys.Clock } {
     out
 }
 
+/// Writes a new file that nobody else can read.
+priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    let r: Option<std.sys.IoError> = try { std.sys.Fs.write_all(fd, bytes_of(text).view_of())?; .None } catch { e => .Some(e) }
+    std.sys.Fs.close(move fd)?
+    if r is .Some(e) { fail e }
+}
+
 /// Runs a program to its end, telling how it goes. Fails with its own reason.
 priv fn run_tool(r: Run, name: str, room: str, watch: str, out: std.sync.Channel<Note>, mut t: Teller) needs { Tools, Stop } fails { Fault } {
-    for f in r.files { try { std.sys.Fs.write_atomic(std.path.join(room, f.0), bytes_of(f.1).view_of())? } catch { std.sys.IoError { .. } => fail Fault.of("The private file for the password could not be written") } }
+    for f in r.files { try { write_private(std.path.join(room, f.0), f.1)? } catch { std.sys.IoError { .. } => fail Fault.of("The private file for the password could not be written") } }
     let word = std.enc.hex_str((try { std.sys.Random.bytes(12)? } catch { _ => fail Fault.of("No random numbers") }).view_of())
     let words: Vec<str> = [r.tool.clone()]
     for a in r.args { words.push(a.replace("{room}", room).replace("{word}", word)) }
@@ -206,7 +214,7 @@ pub fn Seat.backup(mut s: Seat, ask: CopyAsk, tool: str, room: str, out: std.syn
             let port = d.hop
             let things = provide { Way.Tunnel(port) } { s.db[0].things() ?? [] }
             t.step.total = 0
-            for x in things { if x.sort is .Table | .Collection | .Stored && !(ask.rest.any { r => r.name == x.name && r.schema == x.schema }) { t.step.total += 1 } }
+            for x in things { if x.sort is .Table | .Collection && !(ask.rest.any { r => r.name == x.name && r.schema == x.schema }) { t.step.total += 1 } }
         } else { t.step.total = 0 }
         run_tool(plan_run(d, ask, tool, folder, part)?, std.path.file_name(tool) ?? tool.clone(), room, file, out, mut t)?
         if ask.kind is .LiteText && ask.part is .Both { lite_whole(file)? }
@@ -269,6 +277,7 @@ pub fn Seat.holds(mut s: Seat, into: str) -> Option<u64> needs { Tools, Stop } f
 pub fn Seat.restore(mut s: Seat, ask: CopyAsk, tool: str, sure: bool, room: str, out: std.sync.Channel<Note>, mut t: Teller, mut end: CopyEnd) -> bool needs { Tools, Stop } fails { Fault } {
     let .Some(p) = s.profile else { fail Fault.lost("Not connected") }
     if p.read_only { fail Fault.of("This connection is read-only") }
+    if !(std.sys.Fs.exists(ask.path) ?? false) { fail Fault { text: "The file is not there any more", hint: ask.path.clone() } }
     let e = p.engine
     if ask.head.kind is .PgText | .MyText && ask.head.picks { fail Fault { text: "This file picks its own database", hint: "It was made with --create or --databases, so it would write there and not into ${ask.into}. Run it with ${ask.kind.tool(e, true)} yourself, or make a backup without that." } }
     if ask.kind is .PgText { t.step.now = "Checking the file"; pg_text_ok(ask, out, mut t)?; t.step = CopyStep {} }
