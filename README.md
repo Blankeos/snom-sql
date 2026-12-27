@@ -36,4 +36,4 @@ just e2e      # drives the app with real keys and looks at the data afterwards
 build/dev --probe postgres://user:pass@localhost/db   # one driver against a real server
 ```
 
-[How it fits together](docs/design.md) · The [first snom-sql](https://github.com/Blankeos/snom-sql) was Tauri and SolidJS.
+[How it fits together](docs/design.md) · The [first snom-sql](https://github.com/Blankeos/snom-sql-old) was Tauri and SolidJS.
