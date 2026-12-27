@@ -233,6 +233,7 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
     let settling: u64 = 0
     let rush = false
     let tries: u64 = 0
+    let (wanted, held, waited) = (ui.key("root"), ui.key("root"), 0u64)
     let again = false
     let first = true
     let drawn: u64 = 0
@@ -390,8 +391,11 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
         }
         // What was asked to have the keyboard may only exist now that it has been drawn.
         if a.focus is .Some(id) {
-            tries += 1
-            if scene.focused() == id || tries > 4 { a.focus = .None; tries = 0 } else { scene.input(mut a, .Focus { id }); touched = true; again = true }
+            if waited == 0 || wanted != id { wanted = id; held = scene.focused(); waited = now; tries = 0 }
+            if scene.focused() == id || tries > 4 { a.focus = .None; tries = 0; waited = 0 }
+            else if scene.rect_of(id) is .Some(_) { tries += 1; scene.input(mut a, .Focus { id }); touched = true; again = true }
+            // Rows still on their way get it when they arrive, unless it went somewhere else by then.
+            else if scene.focused() != held && scene.rect_of(scene.focused()) is .Some(_) || now > waited + SECOND * 10 { a.focus = .None; tries = 0; waited = 0 }
         }
         if shot.len() > 0 && (rush || !a.awaits() && !a.map_unready()) { if settling == 0 { settling = now }; if scene.wants_frame() && now < settling + SECOND / 3 { continue }; let _ = sh.screenshot(shot); shot = ""; settling = 0 }
         first = false
