@@ -216,10 +216,11 @@ pub fn draw_details(mut v: ui.View<Msg>, a: App, t: Tab, f: Frame, top: f32) {
                         v.row("colour", ui.Box { align: .Center, gap: 7.0 }) { mut v => swatch_dot(mut v, l, s, 14.0); words(mut v, "value", text, BODY, ui.FACE_REGULAR, l.ink); v.on_click(.CopyCell(c)) }
                         return
                     }
-                    let deep = (text.starts_with("{") || text.starts_with("[")) && long < 60_000 && json_ok(text)
+                    let code = text.starts_with("{") || text.starts_with("[")
+                    let deep = code && long < 60_000 && json_ok(text)
                     let shown = if deep { std.json.format_pretty(text) ?? text } else { text }
                     if shown.len() > 4000 { shown = "${shown[0..shown.floor_char_boundary(4000)]}…" }
-                    v.text_box("value", if shown.len() == 0 { "Empty" } else { shown }, .Fill, .Hug, v.style(ui.Style { font: if deep || kind == NUMBER || kind == TIME || kind == BYTES { mono(12.5) } else { face(BODY, ui.FACE_REGULAR) }, color: .Some(if shown.len() == 0 { l.faint } else { l.kind(kind) }) }))
+                    v.text_box("value", if shown.len() == 0 { "Empty" } else { shown }, .Fill, .Hug, v.style(ui.Style { font: if deep || code && long >= 60_000 || kind == NUMBER || kind == TIME || kind == BYTES { mono(12.5) } else { face(BODY, ui.FACE_REGULAR) }, color: .Some(if shown.len() == 0 { l.faint } else { l.kind(kind) }) }))
                     if shape is .Some(_) { if looks { v.on_click(.OnMap(.CopyAs(.Wkt))) } } else if kind != NULL && text.len() > 0 { v.on_click(.CopyCell(c)) }
                 }
             }
