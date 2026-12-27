@@ -88,7 +88,7 @@ pub fn draw_sheets(mut v: ui.View<Msg>, a: App) {
             }
         }
         .Alter { what, name, type_name, default, nullable, field } => sheet(mut v, l, "alter", 480.0, a.h - 48.0, .Escape) { mut v =>
-            v.col("body", ui.Box { gap: S2, pad: ui.Insets { left: S5, top: S5, right: S5, bottom: S4 } }) { mut v =>
+            v.col("body", ui.Box { gap: S3, pad: ui.Insets { left: S5, top: S5, right: S5, bottom: S4 } }) { mut v =>
                 sheet_title(mut v, l, if what is .DropColumn | .RenameColumn { "${what.word()} ${field}" } else { what.word() })
                 if !(what is .DropColumn) { labelled(mut v, l, "name", "Name") { mut v => input(mut v, l, "text", "name", name, |move t| -> Msg { .AlterName(t) }) } }
                 if what is .AddIndex { labelled(mut v, l, "cols", "Columns") { mut v => input(mut v, l, "text", "one, two", field, |move t| -> Msg { .AlterField(t) }) } }

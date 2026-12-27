@@ -421,7 +421,7 @@ priv fn grid_head(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, c0: u64, c1: u64,
                         for s in t.ask.sorts { if t.kind is .Table && s.col == col.name { way = if s.down { 2 } else { 1 } } }
                         let key = if t.shape is .Some(s) { if s.field(col.name) is .Some(f) { f.key > 0 } else { false } } else { false }
                         // A name stands where its values stand: numbers are at the right.
-                        let number = false
+                        let number = t.count() == 0 && t.shape is .Some(s) && s.field(col.name) is .Some(f) && f.kind == NUMBER
                         for r in 0..std.num.min<u64>(t.count(), 8) { let (k, _, _) = t.cell(r, c); if k == NUMBER { number = true } }
                         let bond = if t.shape is .Some(s) { s.bond_at(col.name) is .Some(_) } else { false }
                         v.row_ix(c, ui.Box { w: .Fixed { pt: cw }, h: .Fill, align: .Center, justify: if number { .End } else { .Start }, gap: 5.0, pad: ui.Insets { left: 9.0, top: 0.0, right: if number { 9.0 } else { 6.0 }, bottom: 0.0 }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
