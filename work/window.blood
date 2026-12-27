@@ -209,6 +209,7 @@ priv fn App.awaits(a: App) -> bool {
     if a.sheet is .Helper { form } { if form.trying || a.agents is .None { return true } }
     if a.asking is .Some(x) { if x.at is .Reading | .Waiting { return true } }
     for s in a.sessions { if s.link is .Opening || !s.listed && s.link is .Up { return true }; for t in s.tabs { if t.running || t.adding { return true } } }
+    if a.pal is .Some(_) && a.working() && a.sessions[a.here].reach is .Asked { return true }
     if a.peeking || a.newer.asking { return true }
     if a.copying is .Some(c) { if c.at is .Works || c.at is .Choose && c.tool is .None && c.fault is .None { return true } }
     a.toast_until > a.now + 60 * SECOND
@@ -459,6 +460,12 @@ pub fn App.report(a: App) -> str {
             head.push(" hints=${h.hints.items.len()}${if h.hints.quiet { " quiet" } else { " chosen=${h.hints.items[h.at].word}" }}:")
             for i in 0..std.num.min<u64>(h.hints.items.len(), 6) { head.push(" ${h.hints.items[i].word} (${h.hints.items[i].note});") }
         }
+    }
+    if a.pal is .Some(p) {
+        let all = a.offers()
+        head.push(" lines=${all.len()}:")
+        for i in 0..std.num.min<u64>(all.len(), 8) { head.push(" ${all[i].name} (${all[i].note});") }
+        if all.is_empty() { head.push(" ${a.pal_empty(p)}") }
     }
     if a.toast.len() > 0 { head.push(" toast=${a.toast}") }
     head

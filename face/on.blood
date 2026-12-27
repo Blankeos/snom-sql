@@ -128,15 +128,11 @@ pub fn App.hear_msg(mut a: App, msg: Msg) {
         .Tab(by) => if a.working() && !a.sessions[s].tabs.is_empty() { let n = a.sessions[s].tabs.len().to_i64(); a.pick_tab(((i.to_i64() + by + n) % n).to_u64()) }
         .CloseMenu => { a.menu = .None; if a.pal is .Some(_) { a.pal = .None }; a.refocus() }
         .Zoom => {}
-        .Pal(h) => { a.menu = .None; if h is .Some(x) { a.pal = .Some(Palette { hunt: x, at: a.pal_start(x) }); a.focus = .Some(ui.key("root").child("palette").child("frame").child("panel").child("ask").child("text")) } else { a.pal = .None; a.refocus() } }
-        .PalText(t) => if a.pal is .Some(p) { a.pal = .Some(Palette { hunt: p.hunt, text: t.clone() }) }
+        .Pal(h) => { a.menu = .None; if h is .Some(x) { a.show_palette(Palette { hunt: x, at: a.pal_start(x) }) } else { a.pal = .None; a.refocus() } }
+        .PalText(t) => if a.pal is .Some(p) { a.look_up(Palette { hunt: p.hunt, text: t.clone(), of: p.of.clone() }) }
         .PalMove(by) => if a.pal is .Some(p) {
             let n = a.offers().len()
-            let q = p.clone()
-            if n > 0 { q.at = ((q.at.to_i64() + by + n.to_i64()) % n.to_i64()).to_u64() }
-            let y = q.at.to_f64() * 32.0
-            if y < q.sy { q.sy = y } else if y + 32.0 > q.sy + 352.0 { q.sy = y + 32.0 - 352.0 }
-            a.pal = .Some(q)
+            if n > 0 { a.pal_to(((p.at.to_i64() + by + n.to_i64()) % n.to_i64()).to_u64()) }
         }
         .PalAt(n) => if a.pal is .Some(p) && n < a.offers().len() { let q = p.clone(); q.at = n; a.pal = .Some(q) }
         .PalPick(n) => {
@@ -144,6 +140,16 @@ pub fn App.hear_msg(mut a: App, msg: Msg) {
             a.pal = .None
             a.refocus()
             if n < all.len() { a.act(all[n].act) }
+        }
+        .PalInsert(n) => {
+            let all = a.offers()
+            let name = if n < all.len() { match all[n].act { .Column { name, .. } => name.clone(), .Places { name } => name.clone(), _ => "" } } else { "" }
+            if name.len() == 0 || !a.takes_names() { a.hear_msg(.PalPick(n)); return }
+            a.pal = .None
+            a.sessions[s].tabs[i].hints = .None
+            a.sessions[s].tabs[i].script.type_in(a.engine().plain(name), a.now)
+            a.sessions[s].tabs[i].refresh(a.engine())
+            a.focus = .Some(editor_id())
         }
         .ShowMenu(m) => a.menu = m.clone()
         .Newer(m) => a.newer_msg(m)
@@ -210,6 +216,8 @@ pub fn App.hear_msg(mut a: App, msg: Msg) {
             a.sessions[s].calls = []
             a.sessions[s].called = false
             a.sessions[s].asked = Set.new()
+            a.sessions[s].columns = Columns {}
+            a.sessions[s].stale_columns()
             a.sessions[s].tabs.retain { t => t.kind is .Query }
             a.sessions[s].tab = 0
             a.reopen(s)

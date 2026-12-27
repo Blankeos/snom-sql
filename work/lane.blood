@@ -13,6 +13,8 @@ pub enum Job {
     Shape { thing: Thing }
     /// The functions the database has.
     Calls
+    /// The columns of every table. `turn` tells an answer that came too late.
+    Columns { turn: u64 }
     Page { to: Ticket, ask: Ask, shape: Option<Shape>, count: bool }
     Run { to: Ticket, parts: Vec<str>, limit: u64 }
     Apply { to: Ticket, orders: Vec<Order> }
@@ -44,6 +46,8 @@ pub enum News {
     Things { things: Vec<Thing> }
     Shape { shape: Shape }
     Calls { calls: Vec<Call> }
+    /// `again` when they could not be had this time but may be the next.
+    Columns { turn: u64, columns: Option<Columns>, again: bool }
     Page { to: Ticket, ask: Ask, got: Outcome, shape: Shape, count: Option<u64> }
     /// One statement of several is done.
     Ran { to: Ticket, got: Outcome }
@@ -145,7 +149,7 @@ priv fn Seat.take(mut s: Seat, id: u64, job: Job, out: std.sync.Channel<Note>) n
     let what = match job { .Things => "list", .Shape { .. } => "shape", .Page { .. } => "page", .Run { .. } => "run", .Apply { .. } => "apply", .Export { .. } => "export", .Import { .. } => "import", _ => "" }
     let began = std.sys.Clock.now()
     // A connection that died while idle is opened again once, unless the job may have changed something.
-    let again = job is .Things | .Shape { .. } | .Page { .. }
+    let again = job is .Things | .Shape { .. } | .Page { .. } | .Columns { .. }
     let had = !s.db.is_empty()
     for round in 0..2u64 {
         let fault: Option<Fault> = try {
@@ -158,6 +162,7 @@ priv fn Seat.take(mut s: Seat, id: u64, job: Job, out: std.sync.Channel<Note>) n
         if job is .Calls { let hop: Vec<Hop> = std.mem.replace(mut s.hop, []); s.shut(); s.hop = hop; return }
         if f.gone { let hop: Vec<Hop> = std.mem.replace(mut s.hop, []); s.shut(); s.hop = hop }
         if f.gone && f.text != "Stopped" && again && had && round == 0 { continue }
+        if job is .Columns { turn } { send_news(out, id, .Columns { turn, columns: .None, again: f.gone || f.text == "Stopped" }); return }
         if job is .Run { to: t, .. } { send_news(out, id, .Finished { to: t, fault: .Some(f), sql: "", took_ns: std.sys.Clock.now() - began }) }
         else { send_news(out, id, .Failed { to: who, what, fault: f }) }
         return
@@ -181,6 +186,7 @@ priv fn Db.work(mut d: Db, id: u64, job: Job, out: std.sync.Channel<Note>) needs
         .Shape { thing } => { let shape = d.shape(thing)?; send_news(out, id, .Shape { shape }) }
         // Hints do well enough without them, so nobody hears when they cannot be had.
         .Calls => { let calls: Vec<Call> = try { d.calls()? } catch { f => { if f.gone { fail f }; [] } }; send_news(out, id, .Calls { calls }) }
+        .Columns { turn } => { let columns = d.columns()?; send_news(out, id, .Columns { turn, columns: .Some(columns), again: false }) }
         .Page { to: t, ask, shape, count } => {
             let known = if shape is .Some(s) { s.clone() } else { d.shape(ask.thing)? }
             let got = d.page(ask, known)?

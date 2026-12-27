@@ -95,6 +95,8 @@ pub struct Tab {
     /// Rows are being fetched to go below the ones already here.
     adding: bool = false
     chart: Chart = Chart {}
+    /// A column to go to once the rows are here.
+    seek: str = ""
 }
 
 pub fn Tab.rows(t: Tab) -> Option<view Rows> { if t.at < t.results.len() { .Some(t.results[t.at].rows) } else { .None } }
@@ -103,6 +105,10 @@ pub fn Tab.rows(t: Tab) -> Option<view Rows> { if t.at < t.results.len() { .Some
 
 @derive(Copy, Eq, Show)
 pub enum Link2 { Opening, Up, Down }
+
+/// How far the list of all columns is: not asked for, on its way, here, or not to be had.
+@derive(Copy, Eq, Show)
+pub enum Reach { Not, Asked, Here, Never }
 
 pub struct Session {
     /// Its pair of lanes: `lanes` for browsing, `lanes + 1` for queries.
@@ -129,6 +135,11 @@ pub struct Session {
     calls: Vec<Call> = []
     called: bool = false
     asked: Set<str> = Set.new()
+    /// Every column, once somebody looks for one. Until then, or where there is no list, those of the tables that were looked at.
+    columns: Columns = Columns {}
+    reach: Reach = .Not
+    /// Goes up when the tables change, so that a list from before is known for what it is.
+    reach_turn: u64 = 0
     tabs: Vec<Tab> = []
     tab: u64 = 0
 }
@@ -159,18 +170,22 @@ pub struct Form {
 pub enum Blank { Url, Name, Host, Port, User, Password, Database, Path, Options, SshHost, SshPort, SshUser, SshKey, SshPassword }
 
 @derive(Copy, Eq, Show)
-pub enum Hunt { Commands, Tables, History, Themes }
+pub enum Hunt { Commands, Tables, Places, History, Themes }
 
-pub struct Palette { hunt: Hunt = .Commands, text: str = "", at: u64 = 0, sy: f64 = 0.0 }
+/// `of` is the column whose tables are listed in `Places`. `tables` are the places of those that fit in the list of
+/// things, best first, and `finds` the columns. Both are looked up when the text changes and not for every picture.
+pub struct Palette { hunt: Hunt = .Commands, text: str = "", at: u64 = 0, sy: f64 = 0.0, of: str = "", tables: Vec<u64> = [], finds: Finds = Finds {} }
 
-/// A line of the palette and what it does.
+/// A line of the palette and what it does. `soft` stands quietly beside the name.
 @derive(Eq, Show)
-pub struct Offer { name: str, note: str = "", keys: str = "", act: Act, also: str = "" }
+pub struct Offer { name: str, note: str = "", keys: str = "", act: Act, also: str = "", soft: str = "" }
 
 @derive(Eq, Show)
 pub enum Act {
     None, NewQuery, NewConnection, Home, Settings, Keys, History, Tables, Export, Import, Backup, Restore, Reload, SideBar, Details, Vim, Shade, System, Themes, NewTheme, Newest, AddRow, Filter, Show { side: Side }, CloseTab, Disconnect, Run, RunAll, Save, Format, Ask, Helper
     Look { id: str }, Open { ix: u64 }, Structure { ix: u64 }, Past { ix: u64 }, Kept { id: u64 }, Connect { id: u64 }, Session { ix: u64 }, Database { name: str }
+    /// A column of one table, and the tables that have a column of this name.
+    Column { home: Home, name: str }, Places { name: str }
 }
 
 @derive(Copy, Eq, Show)
@@ -234,7 +249,7 @@ pub enum Msg {
     Split(f32), SideDrag(f32), Hold(Option<f32>), PalAt(u64)
     // Everywhere
     Do(Act), Ask(AskMsg), Back(CopyMsg), Newer(NewerMsg), BackUp(u64), OpenPage(str), Fix, Escape, Enter, CloseMenu, Zoom, SaveKey, FindKey, Tab(i64), Url(str)
-    Pal(Option<Hunt>), PalText(str), PalMove(i64), PalPick(u64)
+    Pal(Option<Hunt>), PalText(str), PalMove(i64), PalPick(u64), PalInsert(u64)
     ShowMenu(Menu), Toasted, CopyText(str)
     // Home and the form
     HomeText(str), HomeMove(i64), Connect(u64), Edit(u64), Forget(u64), Double(u64), Fresh(Engine), Fill(Blank, str), FormEngine(Engine), FormSecure(Secure), FormStage(Stage), FormFlag(Flag), FormTest, FormSave, FormGo, FormFile
