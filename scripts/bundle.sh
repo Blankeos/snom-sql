@@ -2,7 +2,7 @@
 # Builds dist/snom-sql.app for this Mac. Signed ad hoc only: it is not notarised.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export PATH="$HOME/.blood/toolchains/v0.0.23:$PATH"
+export PATH="$HOME/.blood/toolchains/v0.0.25:$PATH"
 version=$(sed -n 's/.*APP_VERSION.*"\(.*\)".*/\1/p' main.blood | head -1)
 app=dist/snom-sql.app
 work=$(mktemp -d); trap 'rm -r "$work"' EXIT
