@@ -1,9 +1,8 @@
-/// What only the Mac can do.
+/// What `ui` has no door for on the system the app runs on: `mac/shell.m`, `linux/shell.c`.
 namespace snom
 
 pub extern service Shell {
     fn window_setup(w: f64, h: f64) = "snom_window_setup"
-    fn window_title(text: [u8]) = "snom_window_title"
     fn visible() -> u64 = "snom_visible"
     fn reduce_motion() -> u64 = "snom_reduce_motion"
     fn system_dark() -> u64 = "snom_system_dark"
@@ -14,8 +13,11 @@ pub extern service Shell {
     fn try_click(x: f64, y: f64) = "snom_try_click"
     fn reveal(path: [u8]) = "snom_reveal"
     fn open_text(path: [u8]) = "snom_open_text"
-    fn pick_file(mut out: [u8]) -> u64 = "snom_pick_file"
-    fn save_file(name: [u8], mut out: [u8]) -> u64 = "snom_save_file"
+    /// Both open a dialog, and `picked` says later what came of it.
+    fn pick_file() = "snom_pick_file"
+    fn save_file(name: [u8]) = "snom_save_file"
+    /// The length of the path, 0 when nothing was chosen, `DIALOG_OPEN` or `NO_DIALOG`.
+    fn picked(mut out: [u8]) -> u64 = "snom_picked"
     fn drop_setup() = "snom_drop_setup"
     fn drop_take(mut out: [u8]) -> u64 = "snom_drop_take"
     /// Seconds from UTC to the time here, and a whole day more so that it is never below zero.
@@ -33,8 +35,20 @@ pub extern service Shell {
 priv fn text_of(mut b: Vec<u8>, n: u64) -> str { std.text.from_utf8_lossy(b.view_of()[0..n]) }
 
 pub fn app_folder() -> str needs { Shell } { let b: Vec<u8> = Vec.filled(2048, 0u8); let n = { let into: [u8] = b.slice_mut(0, 2048); Shell.folder(mut into) }; text_of(mut b, n) }
-pub fn choose_file() -> str needs { Shell } { let b: Vec<u8> = Vec.filled(4096, 0u8); let n = { let into: [u8] = b.slice_mut(0, 4096); Shell.pick_file(mut into) }; text_of(mut b, n) }
-pub fn choose_place(name: str) -> str needs { Shell } { let b: Vec<u8> = Vec.filled(4096, 0u8); let n = { let into: [u8] = b.slice_mut(0, 4096); Shell.save_file(name, mut into) }; text_of(mut b, n) }
+
+priv const DIALOG_OPEN: u64 = 0xffffffffffffffff
+priv const NO_DIALOG: u64 = 0xfffffffffffffffe
+
+/// What came of the last dialog.
+@derive(Eq, Show)
+pub enum Picked { Waiting, Nothing, Missing, File(str) }
+
+pub fn take_picked() -> Picked needs { Shell } {
+    let b: Vec<u8> = Vec.filled(4096, 0u8)
+    let n = { let into: [u8] = b.slice_mut(0, 4096); Shell.picked(mut into) }
+    if n == DIALOG_OPEN { .Waiting } else if n == NO_DIALOG { .Missing } else if n == 0 { .Nothing } else { .File(text_of(mut b, n)) }
+}
+
 pub fn take_drop() -> str needs { Shell } { let b: Vec<u8> = Vec.filled(4096, 0u8); let n = { let into: [u8] = b.slice_mut(0, 4096); Shell.drop_take(mut into) }; text_of(mut b, n) }
 
 pub fn read_secret(name: str) -> str needs { Shell } { let b: Vec<u8> = Vec.filled(65536, 0u8); let n = { let into: [u8] = b.slice_mut(0, 65536); Shell.secret_get(name, mut into) }; text_of(mut b, n) }

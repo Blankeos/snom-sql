@@ -110,8 +110,6 @@ void snom_window_setup(double wide, double tall) {
     [w center];
 }
 
-void snom_window_title(const uint8_t *s, size_t n) { window().title = text(s, n); }
-
 // A double click where the title bar would be does what the person set for title bars.
 void snom_window_zoom(void) { [window() performZoom:nil]; }
 
@@ -137,21 +135,25 @@ void snom_open_text(const uint8_t *s, size_t n) {
     [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:text(s, n)]];
 }
 
-// ---- Panels
+// ---- Panels. They stay in front until they are answered, so the answer is always there right away.
 
-size_t snom_pick_file(uint8_t *out, size_t cap) {
+static NSString *picked;
+
+void snom_pick_file(void) {
     NSOpenPanel *p = [NSOpenPanel openPanel];
     p.allowsOtherFileTypes = YES;
     p.treatsFilePackagesAsDirectories = YES;
-    return [p runModal] == NSModalResponseOK ? put(p.URL.path, out, cap) : 0;
+    picked = [p runModal] == NSModalResponseOK ? p.URL.path : nil;
 }
 
-size_t snom_save_file(const uint8_t *name, size_t n, uint8_t *out, size_t cap) {
+void snom_save_file(const uint8_t *name, size_t n) {
     NSSavePanel *p = [NSSavePanel savePanel];
     p.nameFieldStringValue = text(name, n);
     p.canCreateDirectories = YES;
-    return [p runModal] == NSModalResponseOK ? put(p.URL.path, out, cap) : 0;
+    picked = [p runModal] == NSModalResponseOK ? p.URL.path : nil;
 }
+
+size_t snom_picked(uint8_t *out, size_t cap) { return picked ? put(picked, out, cap) : 0; }
 
 // ---- Dropped files
 
