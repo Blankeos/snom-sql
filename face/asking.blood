@@ -86,7 +86,7 @@ priv fn ask_wall(mut v: ui.View<Msg>, l: Look, text: str, go: str, move msg: Msg
 }
 
 /// Quiet words that can be pressed.
-priv fn small_link(mut v: ui.View<Msg>, l: Look, key: str, text: str, name: str, move msg: Msg) {
+pub fn small_link(mut v: ui.View<Msg>, l: Look, key: str, text: str, name: str, move msg: Msg) {
     let id = v.scope_id().child(key)
     v.button_box(key, text, .Hug, .Fixed { pt: 20.0 }, v.style(ui.Style { font: face(12.0, ui.FACE_REGULAR), color: .Some(l.faint), hover_color: .Some(l.ink), bg: .Some(ui.Color.clear()), radius: l.r1, pad: ui.Insets.xy(0.0, 2.5), focus_for: id }), move msg)
     let _ = name

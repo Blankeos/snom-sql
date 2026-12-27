@@ -166,10 +166,11 @@ pub fn draw_form(mut v: ui.View<Msg>, a: App, f: Form) {
                 }
             }
             let untried = p.engine.untried()
-            if untried.len() > 0 && !(a.menu is .Engine) { labelled(mut v, l, "untried", "") { mut v => words_fill(mut v, "text", untried, 12.0, ui.FACE_REGULAR, l.dim) } }
+            if untried.len() > 0 && !f.local && !(a.menu is .Engine) { labelled(mut v, l, "untried", "") { mut v => words_fill(mut v, "text", untried, 12.0, ui.FACE_REGULAR, l.dim) } }
             if a.menu is .Engine { engine_grid(mut v, l, 3, |e| -> Msg { .FormEngine(e) }); return }
             labelled(mut v, l, "name", "Name") { mut v => input(mut v, l, "text", p.label(), p.name, |move s| -> Msg { .Fill(.Name, s) }) }
-            if t.file {
+            if p.engine is .D1 { draw_d1(mut v, l, a, f) }
+            else if t.file {
                 labelled(mut v, l, "path", "File") { mut v =>
                     input(mut v, l, "text", "~/data/app.db", p.path, |move s| -> Msg { .Fill(.Path, s) })
                     press(mut v, l, "choose", "Choose…", .Soft, .FormFile)
@@ -196,7 +197,7 @@ pub fn draw_form(mut v: ui.View<Msg>, a: App, f: Form) {
             }
             switch_row(mut v, l, "only", "Read-only", "Refuses everything that would change data", p.read_only, .FormFlag(.ReadOnly))
             switch_row(mut v, l, "asks", "Let agents help here", "Names and types of tables may be sent, never rows", p.may_ask(), .FormFlag(.Asks))
-            if !t.file {
+            if !t.file && !(p.engine is .D1) {
                 switch_row(mut v, l, "tunnel", "Through SSH", "Uses your own ssh, with its keys and config", p.tunnel.on, .FormFlag(.Tunnel))
                 if p.tunnel.on {
                     labelled(mut v, l, "ssh-host", "SSH host") { mut v =>
@@ -212,7 +213,7 @@ pub fn draw_form(mut v: ui.View<Msg>, a: App, f: Form) {
         }
         v.row("foot", ui.Box { align: .Center, gap: S2, pad: ui.Insets { left: S5, top: S3, right: S5, bottom: S5 } }) { mut v =>
             v.col("said", ui.Box { gap: 2.0 }) { mut v =>
-                if f.testing { words_fill(mut v, "wait", "Connecting…", 12.0, ui.FACE_REGULAR, l.dim) }
+                if f.testing || f.looking { words_fill(mut v, "wait", if f.looking { "Looking…" } else { "Connecting…" }, 12.0, ui.FACE_REGULAR, l.dim) }
                 else if f.fault is .Some(x) { words_fill(mut v, "bad", x.text, 12.0, ui.FACE_MEDIUM, l.bad); if x.hint.len() > 0 { words_fill(mut v, "hint", x.hint, 11.5, ui.FACE_REGULAR, l.dim) } }
                 else if f.tried is .Some(g) { mark(mut v, l, "good", "Works: ${g}", l.good) }
             }
@@ -220,6 +221,45 @@ pub fn draw_form(mut v: ui.View<Msg>, a: App, f: Form) {
             press(mut v, l, "save", "Save", .Soft, .FormSave)
             press(mut v, l, "go", "Connect", .Main, .FormGo)
         }
+    }
+}
+
+/// D1 has an account and a token where others have a server, or a project's folder on this Mac.
+priv fn draw_d1(mut v: ui.View<Msg>, l: Look, a: App, f: Form) {
+    let p: view Profile = f.profile
+    labelled(mut v, l, "where", "Where") { mut v => choices(mut v, l, "pick", ["Cloudflare", "This Mac"], if f.local { 1 } else { 0 }) { i => .FormLocal(i == 1) } }
+    if f.local {
+        labelled(mut v, l, "folder", "Project") { mut v =>
+            input(mut v, l, "text", "The folder with wrangler.toml or .json", home_short(f.folder), |move s| -> Msg { .Fill(.Folder, s) })
+            press(mut v, l, "choose", "Choose…", .Soft, .FormFolder)
+        }
+        draw_bases(mut v, l, f)
+        return
+    }
+    if p.host.len() > 0 { labelled(mut v, l, "host", "Server") { mut v => input(mut v, l, "text", "api.cloudflare.com", p.host, |move s| -> Msg { .Fill(.Host, s) }) } }
+    labelled(mut v, l, "user", "Account ID") { mut v => input(mut v, l, "text", "32 letters and digits, from the dashboard's address", p.user, |move s| -> Msg { .Fill(.User, s) }) }
+    labelled(mut v, l, "password", "API token") { mut v =>
+        secret_field(mut v, l, if f.keep { "Unchanged" } else { "Kept in the Keychain" }, f.password, f.show, .Password)
+        knob(mut v, l, "show", if f.show { "Hide the token" } else { "Show the token" }, if f.show { "eye.slash" } else { "eye" }, CONTROL, false, .FormFlag(.Show))
+    }
+    labelled(mut v, l, "token", "") { mut v =>
+        words_fill(mut v, "text", "Needs D1: Read, or D1: Edit to change things", 12.0, ui.FACE_REGULAR, l.dim)
+        small_link(mut v, l, "make", "Make a token", "", .OpenPage(D1_TOKENS))
+    }
+    labelled(mut v, l, "database", "Database") { mut v =>
+        input(mut v, l, "text", "Its name or ID", p.database, |move s| -> Msg { .Fill(.Database, s) })
+        press(mut v, l, "choose", if f.bases is .Some(_) { "Close" } else { "Choose…" }, .Soft, .FormBases)
+    }
+    draw_bases(mut v, l, f)
+}
+
+/// The databases to choose from, right under the field they are for.
+priv fn draw_bases(mut v: ui.View<Msg>, l: Look, f: Form) {
+    if f.bases is .None { return }
+    let some = f.offered()
+    labelled(mut v, l, "bases", "") { mut v =>
+        if some.is_empty() { words_fill(mut v, "none", "None has that in its name", 12.0, ui.FACE_REGULAR, l.dim); return }
+        v.scroll("list", ui.Box { h: .Hug, max_h: 180.0 }) { mut v => for x in some { menu_item(mut v, l, x.0, x.1.name, x.1.note, if f.local { x.1.id == f.profile.path } else { x.1.name == f.profile.database }, .FormBase(x.0)) } }
     }
 }
 

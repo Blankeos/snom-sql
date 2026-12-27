@@ -13,6 +13,8 @@ pub fn App.hear_note(mut a: App, move n: Note) {
     match move n.news {
         .Opened { greeting, databases } => if n.lane == a.sessions[at].lanes {
             a.sessions[at].link = .Up
+            // An account may be asked for a database by its number, or for the only one it has. Here it goes by its name.
+            if a.sessions[at].profile.engine is .D1 && cut_at(greeting, ", ") is .Some((_, name)) { a.sessions[at].profile.database = name.clone() }
             a.sessions[at].greeting = greeting
             a.sessions[at].databases = databases
             a.sessions[at].fault = .None
@@ -130,11 +132,12 @@ pub fn App.hear_note(mut a: App, move n: Note) {
         .Progress { text } => { a.tell(text, false) }
         .Chart { to, chore } => if a.tab_of(at, to) is .Some(_) { a.job(PAINT_LANE, .Paint { chore }) }
         .Drawn { .. } => {}
-        .Said { .. } | .Answered { .. } | .Agents { .. } | .Newest { .. } | .Tools { .. } | .Copying { .. } | .CopyHeld { .. } | .Copied { .. } | .Peeked { .. } => {}
+        .Said { .. } | .Answered { .. } | .Agents { .. } | .Bases { .. } | .Newest { .. } | .Tools { .. } | .Copying { .. } | .CopyHeld { .. } | .Copied { .. } | .Peeked { .. } => {}
     }
 }
 
 priv fn App.hear_test(mut a: App, move n: News) {
+    if n is .Bases { found, fault } { a.hear_bases(found, fault); return }
     let f: Form = match a.sheet { .Form { form } => form.clone(), _ => return }
     if !f.testing { return }
     match move n {
