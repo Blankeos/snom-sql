@@ -53,7 +53,7 @@ The connection form says so too.
 | DuckDB | the app, with DuckDB's own copy | the app | 2.0.1 |
 | Oracle | Data Pump, on the server, fetched by the app | Data Pump | 23ai Free. The user needs a directory it may write to. |
 | CockroachDB | the app | the app | 25.4 |
-| ClickHouse | the app | the app | 25.8 |
+| ClickHouse | the app | the app | 26.12 |
 | Cassandra | the app, one keyspace | the app | 5.0 |
 | ScyllaDB | the app, one keyspace | the app | 6.2.3. Decimals keep their value, not their trailing zeros. |
 | libSQL, Turso | the app | the app, into an empty one | sqld. Turso's own service is untested. |

@@ -286,7 +286,8 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
         let woke = std.sys.Clock.now()
         if glide > 0 { scene.input(mut a, .Wheel { x: a.w * 0.6, y: a.h * 0.7, dy: slide, dx: 0.0, precise: true }); touched = true }
         if (watching || cue < start.script.len()) && glide == 0 && shot.len() == 0 && (rush || !(a.awaits() && now < pause + 20 * SECOND)) && now >= pause {
-            if cue >= start.script.len() { break }
+            // The end of a script is somebody quitting.
+            if cue >= start.script.len() { if a.copy_works() { a.need(.Quit) } else { break } }
             else {
                 let s: view Cue = start.script[cue]
                 cue += 1
