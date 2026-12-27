@@ -1,9 +1,10 @@
 #!/bin/bash
-# Builds dist/snom-sql.app for this Mac. Signed ad hoc only: it is not notarised.
+# Builds dist/snom-sql.app. Signed ad hoc, which names no developer: it is not notarised.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export PATH="$HOME/.blood/toolchains/v0.0.25:$PATH"
-version=$(sed -n 's/.*APP_VERSION.*"\(.*\)".*/\1/p' main.blood | head -1)
+export PATH="$PATH:$HOME/.blood/bin"
+command -v blood >/dev/null || { echo "Blood is not installed. See https://github.com/anomalyco/blood" >&2; exit 1; }
+version=$(scripts/version.sh)
 app=dist/snom-sql.app
 work=$(mktemp -d); trap 'rm -r "$work"' EXIT
 mkdir -p build
@@ -14,6 +15,13 @@ for s in 16 32 128 256 512; do
     sips -s format png -z $((s * 2)) $((s * 2)) art/icon.svg --out "$work/icon.iconset/icon_${s}x$s@2x.png" >/dev/null
 done
 iconutil -c icns "$work/icon.iconset" -o "$app/Contents/Resources/icon.icns"
+# The terms of this app, and of Blood, whose library is built into it.
+blood_home="$HOME/.blood/toolchains/v$(sed -n 's/^    toolchain: "\(.*\)"$/\1/p' package.blood)"
+cp LICENSE "$app/Contents/Resources/LICENSE.txt"
+cp docs/credits.md "$app/Contents/Resources/credits.md"
+cp "$blood_home/LICENSE" "$app/Contents/Resources/blood-LICENSE.txt"
+cp "$blood_home/THIRD-PARTY-NOTICES.md" "$app/Contents/Resources/blood-notices.md"
+cp "$blood_home/UNICODE-LICENSE.txt" "$app/Contents/Resources/blood-unicode-LICENSE.txt"
 # Written beside the old one and moved over it, so a copy that is running keeps its own.
 cp build/snom-sql "$app/Contents/MacOS/snom-sql.new"
 strip -x "$app/Contents/MacOS/snom-sql.new" 2>/dev/null || true
@@ -43,4 +51,5 @@ cat >"$app/Contents/Info.plist" <<P
 </dict></plist>
 P
 codesign --force --sign - "$app"
+codesign --verify --strict "$app"
 du -sh "$app"

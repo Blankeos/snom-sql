@@ -6,4 +6,4 @@ The logos and names are trademarks of their owners. They are only used to say wh
 
 **How the controls move** follows [Fluid Functionalism](https://www.fluidfunctionalism.com) by Micka Touillaud ([source](https://github.com/mickadesign/fluid-functionalism), MIT): the thumb of a switch that stretches and can be drawn across, one highlight that glides through a list, springs instead of durations. The code here is our own.
 
-**Made with** [Blood](https://github.com/anomalyco/blood), its `ui` and its icons.
+**Made with** [Blood](https://github.com/anomalyco/blood) (MIT), its `ui` and its icons. Its terms and the notices it passes on are in the app, under `Contents/Resources`.
