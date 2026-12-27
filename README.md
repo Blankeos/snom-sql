@@ -6,6 +6,22 @@ A small, quick database app for the Mac. One window for 23 databases, usable wit
 
 ![Rows of a table](docs/pictures/grid.png)
 
+## Install
+
+Needs an Apple silicon Mac with macOS 15 or later.
+
+```sh
+brew install --cask blankeos/tap/snom-sql
+```
+
+Or [download the app](https://github.com/Blankeos/snom-sql/releases/latest/download/snom-sql-aarch64-apple-darwin.zip), or [build it yourself](#build-it-yourself). DuckDB files also need its library: `brew install duckdb`.
+
+**First launch.** snom-sql is not notarized by Apple, so macOS blocks it. Open it once and close the warning, then go to **System Settings > Privacy & Security** and click **Open Anyway**. macOS asks again after each update.
+
+**Removing it.** `brew uninstall --zap snom-sql` also removes its settings. Saved passwords stay in the Keychain, as "snom-sql connection".
+
+## What it does
+
 - **Connections.** Paste a URL. TLS, SSH tunnels through your own `ssh`, passwords in the Keychain.
 - **Rows.** Sort, filter, follow foreign keys, edit in place. Changes wait until you have read the SQL, then run in one transaction where the database has them.
 - **Queries.** Highlighting, completion, tabs that come back, history, saved queries, several results, stop.
@@ -19,16 +35,15 @@ A small, quick database app for the Mac. One window for 23 databases, usable wit
 
 [Which databases, and how well each was tried](docs/databases.md)
 
-## Run it
+## Build it yourself
 
-Needs macOS 15 and Blood 0.0.25.
+Needs [Blood](https://github.com/anomalyco/blood) 0.0.25. An app you build on your own Mac opens without the warning.
 
 ```sh
+blood pkg fetch                # once
 just build && build/snom-sql   # or: blood run
-scripts/bundle.sh              # dist/snom-sql.app, signed for this Mac only
+scripts/bundle.sh              # dist/snom-sql.app
 ```
-
-DuckDB files also need its library: `brew install duckdb`.
 
 ## Work on it
 
