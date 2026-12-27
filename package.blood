@@ -1,7 +1,7 @@
 /// snom-sql: a small, keyboard-first database app.
 Package {
     name: "snom"
-    version: "0.1.0"
+    version: "0.2.0"
     toolchain: "0.0.25"
     entry: "snom.main"
     ffi: Ffi {
