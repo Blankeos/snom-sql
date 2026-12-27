@@ -8,7 +8,8 @@ pub fn draw_side(mut v: ui.View<Msg>, a: App, w: f32) {
         v.row("top", ui.Box { h: .Fixed { pt: TOP }, align: .Center, justify: .End }) { mut v => knob(mut v, l, "side", "Hide the sidebar", "sidebar.left", CONTROL, false, .Do(.SideBar)) }
         v.stack("who", ui.Box { h: .Fixed { pt: 36.0 } }) { mut v =>
             let id = v.scope_id().child("press")
-            v.button_box("press", "${s.profile.label()}. Switch connection", .Fill, .Fill, v.style(ui.Style { font: face(0.0, 0), radius: l.r2, bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hush), pressed_bg: .Some(l.pick), pad: ui.Insets.zero(), focus_for: id }), .ShowMenu(.Session))
+            skin(mut v, l, id, ui.Style { radius: l.r2, bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hush), pressed_bg: .Some(l.pick) })
+            v.button_box("press", "${s.profile.label()}. Switch connection", .Fill, .Fill, v.style(unworn()), .ShowMenu(.Session))
             let over = v.hover_within(v.scope_id())
             v.row("over", ui.Box { h: .Fill, align: .Center, gap: S2, pad: ui.Insets.xy(S2, 0.0) }) { mut v =>
                 v.decorative()
@@ -31,7 +32,8 @@ pub fn draw_side(mut v: ui.View<Msg>, a: App, w: f32) {
             if s.databases.len() > 1 && s.link is .Up {
                 v.stack("base", ui.Box { h: .Fixed { pt: CONTROL } }) { mut v =>
                     let id = v.scope_id().child("press")
-                    v.button_box("press", "Database ${what}. Switch", .Fill, .Fill, v.style(ui.Style { font: face(0.0, 0), radius: l.r2, bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hush), pad: ui.Insets.zero(), focus_for: id }), .ShowMenu(.Database))
+                    skin(mut v, l, id, ui.Style { radius: l.r2, bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hush), pressed_bg: .Some(l.pick) })
+                    v.button_box("press", "Database ${what}. Switch", .Fill, .Fill, v.style(unworn()), .ShowMenu(.Database))
                     v.row("over", ui.Box { h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets.xy(S2, 0.0) }) { mut v =>
                         v.decorative()
                         words(mut v, "name", fit(mut v, if what.len() > 0 { what } else { "No database" }, face(12.0, ui.FACE_REGULAR), w - 84.0), 12.0, ui.FACE_REGULAR, l.dim)
@@ -77,12 +79,14 @@ priv fn side_list(mut v: ui.View<Msg>, a: App, s: Session, w: f32) {
         }
         v.row("shift", ui.Box { h: .Fixed { pt: tall - dy }, align: .End }) { mut v =>
             v.col("rows", ui.Box { h: .Fixed { pt: tall } }) { mut v =>
+                let list = "${v.scope_id()}"
                 for r in r0..r1 {
                     match all[r] {
                         .Schema { name, shut, count } => {
                             v.stack_ix(r, ui.Box { h: .Fixed { pt: SIDE_ROW } }) { mut v =>
                                 let id = v.scope_id().child("item")
-                                v.button_box("item", "${name}, ${count}", .Fill, .Fill, v.style(ui.Style { font: face(0.0, 0), radius: l.r2, bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hush), pad: ui.Insets.zero(), focus_for: id }), .Schema(name.clone()))
+                                under(mut v, l, list, false, v.is_hovered(id), l.r2, ui.Insets.zero())
+                                v.button_box("item", "${name}, ${count}", .Fill, .Fill, v.style(ui.Style { radius: l.r2, focus_for: id, ..unworn() }), .Schema(name.clone()))
                                 v.row("over", ui.Box { h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets.xy(S2, 0.0) }) { mut v =>
                                     v.decorative()
                                     words_fill(mut v, "name", if name.len() > 0 { fit(mut v, name, face(12.0, ui.FACE_REGULAR), w - 76.0) } else { "Everything else" }, 12.0, ui.FACE_REGULAR, l.faint)
@@ -98,8 +102,9 @@ priv fn side_list(mut v: ui.View<Msg>, a: App, s: Session, w: f32) {
                             let deep: f32 = if finding || !s.profile.engine.traits().schemas && t.schema.len() == 0 { S2 } else { S2 }
                             v.stack_ix(r, ui.Box { h: .Fixed { pt: SIDE_ROW } }) { mut v =>
                                 let id = v.scope_id().child("item")
-                                v.button_box("item", t.name, .Fill, .Fill, v.style(ui.Style { font: face(0.0, 0), radius: l.r2, bg: .Some(if on { l.pick } else if at { l.hush } else { ui.Color.clear() }), hover_bg: .Some(if on { l.pick } else { l.hush }), pad: ui.Insets.zero(), focus_for: id }), .OpenThing(ix))
                                 let over = v.hover_within(v.scope_id())
+                                if at && !on && !over { glider(mut v, list, "at", l.hush, l.r2, QUICK, ui.Insets.zero()) } else { under(mut v, l, list, on, over, l.r2, ui.Insets.zero()) }
+                                v.button_box("item", t.name, .Fill, .Fill, v.style(ui.Style { radius: l.r2, focus_for: id, ..unworn() }), .OpenThing(ix))
                                 v.row("over", ui.Box { h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets.xy(deep, 0.0) }) { mut v =>
                                     v.decorative()
                                     let note = if finding && t.schema.len() > 0 { t.schema.clone() } else if over { if t.about is .Some(n) { "~${short_count(n)}" } else { "" } } else { "" }

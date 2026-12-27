@@ -102,10 +102,10 @@ priv fn draw_tabs(mut v: ui.View<Msg>, a: App, w: f32) {
             let on = i == s.tab
             v.stack_ix(t.id, ui.Box { w: .Fixed { pt: wide[i] }, h: .Fixed { pt: CONTROL }, style: v.style(ui.Style { animate: true }) }) { mut v =>
                 let id = v.scope_id().child("item")
-                let st = ui.Style { font: face(0.0, 0), radius: l.r2, bg: .Some(if on { l.pick } else { ui.Color.clear() }), hover_bg: .Some(if on { l.pick } else { l.hush }), pad: ui.Insets.zero(), focus_for: id, animate: true }
-                v.button_box("item", t.title, .Fill, .Fill, v.style(st), .Pick(i))
-                v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
                 let over = v.hover_within(v.scope_id())
+                under(mut v, l, "tabs", on, over, l.r2, ui.Insets.zero())
+                v.button_box("item", t.title, .Fill, .Fill, v.style(ui.Style { radius: l.r2, focus_for: id, ..unworn() }), .Pick(i))
+                v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
                 let dirty = t.draft.count() > 0 || t.kept > 0 && t.kept_text != t.script.text
                 let shut = over && wide[i] > 58.0
                 v.row("over", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 6.0, pad: ui.Insets { left: S3, top: 0.0, right: if shut { 5.0 } else { S3 }, bottom: 0.0 } }) { mut v =>
