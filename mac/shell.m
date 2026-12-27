@@ -154,6 +154,13 @@ size_t snom_pick_file(uint8_t *out, size_t cap) {
     return [p runModal] == NSModalResponseOK ? put(p.URL.path, out, cap) : 0;
 }
 
+size_t snom_pick_folder(uint8_t *out, size_t cap) {
+    NSOpenPanel *p = [NSOpenPanel openPanel];
+    p.canChooseFiles = NO;
+    p.canChooseDirectories = YES;
+    return [p runModal] == NSModalResponseOK ? put(p.URL.path, out, cap) : 0;
+}
+
 size_t snom_save_file(const uint8_t *name, size_t n, uint8_t *out, size_t cap) {
     NSSavePanel *p = [NSSavePanel savePanel];
     p.nameFieldStringValue = text(name, n);

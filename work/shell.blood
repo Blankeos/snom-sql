@@ -15,6 +15,7 @@ pub extern service Shell {
     fn reveal(path: [u8]) = "snom_reveal"
     fn open_text(path: [u8]) = "snom_open_text"
     fn pick_file(mut out: [u8]) -> u64 = "snom_pick_file"
+    fn pick_folder(mut out: [u8]) -> u64 = "snom_pick_folder"
     fn save_file(name: [u8], mut out: [u8]) -> u64 = "snom_save_file"
     fn drop_setup() = "snom_drop_setup"
     fn drop_take(mut out: [u8]) -> u64 = "snom_drop_take"
@@ -34,6 +35,7 @@ priv fn text_of(mut b: Vec<u8>, n: u64) -> str { std.text.from_utf8_lossy(b.view
 
 pub fn app_folder() -> str needs { Shell } { let b: Vec<u8> = Vec.filled(2048, 0u8); let n = { let into: [u8] = b.slice_mut(0, 2048); Shell.folder(mut into) }; text_of(mut b, n) }
 pub fn choose_file() -> str needs { Shell } { let b: Vec<u8> = Vec.filled(4096, 0u8); let n = { let into: [u8] = b.slice_mut(0, 4096); Shell.pick_file(mut into) }; text_of(mut b, n) }
+pub fn choose_folder() -> str needs { Shell } { let b: Vec<u8> = Vec.filled(4096, 0u8); let n = { let into: [u8] = b.slice_mut(0, 4096); Shell.pick_folder(mut into) }; text_of(mut b, n) }
 pub fn choose_place(name: str) -> str needs { Shell } { let b: Vec<u8> = Vec.filled(4096, 0u8); let n = { let into: [u8] = b.slice_mut(0, 4096); Shell.save_file(name, mut into) }; text_of(mut b, n) }
 pub fn take_drop() -> str needs { Shell } { let b: Vec<u8> = Vec.filled(4096, 0u8); let n = { let into: [u8] = b.slice_mut(0, 4096); Shell.drop_take(mut into) }; text_of(mut b, n) }
 
