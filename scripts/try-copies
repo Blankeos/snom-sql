@@ -53,7 +53,7 @@ class Server:
     def __enter__(self):
         end = time.time() + self.wait
         while time.time() < end:
-            if self.ready == "true" or subprocess.run(["docker", "exec", self.name, "sh", "-c", self.ready], capture_output=True).returncode == 0: return self
+            if self.ready == "true" or subprocess.run(["docker", "exec", self.name, *(self.ready if isinstance(self.ready, list) else ["sh", "-c", self.ready])], capture_output=True).returncode == 0: return self
             if not sh("docker", "ps", "-q", "-f", f"name={self.name}"): break
             time.sleep(0.5)
         said = subprocess.run(["docker", "logs", "--tail", "20", self.name], capture_output=True, text=True)
@@ -334,7 +334,7 @@ def full_disk(url, ext, *how):
 
 def clickhouse():
     pw, enc = "p:a s'\"w", "p%3Aa%20s%27%22w"
-    with Server("clickhouse/clickhouse-server:latest", 8123, ready="clickhouse-client --user me --password 'p:a s'\\''\"w' -q 'SELECT 1'", env=["CLICKHOUSE_USER=me", f"CLICKHOUSE_PASSWORD={pw}", "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1"], mem="1500m", more=("--ulimit", "nofile=65536:65536")) as s:
+    with Server("clickhouse/clickhouse-server:latest", 8123, ready=["clickhouse-client", "--user", "me", "--password", pw, "-q", "SELECT 1"], env=["CLICKHOUSE_USER=me", f"CLICKHOUSE_PASSWORD={pw}", "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1"], mem="1500m", more=("--ulimit", "nofile=65536:65536")) as s:
         sql = lambda d, text: s.run("clickhouse-client", "--user", "me", "--password", pw, "-d", d, "--multiquery", text=text)
         sql("default", "CREATE DATABASE `sh-op`")
         sql("sh-op", data("click.sql"))
@@ -342,7 +342,7 @@ def clickhouse():
         def finger(d):
             names = sql(d, "SELECT name FROM system.tables WHERE database=currentDatabase() AND name NOT LIKE '.inner%' ORDER BY 1 FORMAT TSVRaw").split("\n")[:-1]
             out = sql(d, "SELECT name, engine, create_table_query FROM system.tables WHERE database=currentDatabase() AND name NOT LIKE '.inner%' ORDER BY 1 FORMAT TSVRaw")
-            for n in names: out += n + sql(d, f"SELECT count(), sum(cityHash64(*)) FROM `{n}`".replace("cityHash64(*)", "sipHash64(toString(tuple(*)))"))
+            for n in names: out += n + sql(d, "SELECT count(), sum(sipHash64(toString(tuple(*)))) FROM `" + n.replace("`", "\\`") + "`" + (" FINAL" if "sums" in n and not n.startswith("to_") else ""))
             return out.replace("`" + d + "`", "X").replace(d + ".", "X.").replace("'" + d + "'", "X")
         f = there_and_back("tar", url, "sh-op", finger, "tar", into="new one")
         ok("a tar others can read", "structure.sql" in sh("tar", "tf", str(f)) and "CREATE TABLE" in sh("tar", "xOf", str(f), "structure.sql"))

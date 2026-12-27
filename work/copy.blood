@@ -35,7 +35,7 @@ pub struct CopyStep {
 pub struct CopyEnd { restore: bool, path: str, into: str = "", bytes: u64 = 0, rows: u64 = 0, took_ns: u64 = 0, note: str = "", fault: Option<Fault> = .None, log: str = "" }
 
 /// Tells the window how it goes, no more than ten times a second.
-pub struct Teller { lane: u64, step: CopyStep = CopyStep {}, rows: u64 = 0, last: u64 = 0, began: u64 = 0 }
+pub struct Teller { lane: u64, step: CopyStep = CopyStep {}, note: str = "", rows: u64 = 0, last: u64 = 0, began: u64 = 0 }
 
 pub fn Teller.tell(mut t: Teller, out: std.sync.Channel<Note>, now: bool) needs { std.sys.Clock } {
     let at = std.sys.Clock.now()
@@ -181,6 +181,7 @@ pub fn Seat.carry(mut s: Seat, id: u64, ask: CopyAsk, tool: str, sure: bool, out
     end.took_ns = std.sys.Clock.now() - t.began
     end.log = t.step.log.clone()
     end.rows = t.rows
+    if t.note.len() > 0 { end.note = t.note.clone() }
     send_news(out, id, .Copied { end })
 }
 

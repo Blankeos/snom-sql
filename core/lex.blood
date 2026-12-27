@@ -107,7 +107,7 @@ pub fn lex(text: str, engine: Engine) -> Vec<Piece> {
             i = quoted_end(b, i, '"', slashes || speech is .Mongo)
             part = if speech is .MySql | .Mongo | .Big | .Surreal | .Redis { .Text } else { .Name }
         } else if c == '`' {
-            i = quoted_end(b, i, '`', false)
+            i = quoted_end(b, i, '`', speech is .Click | .Big)
             part = .Name
         } else if c == '[' && speech is .Tds {
             i = quoted_end(b, i, ']', false)

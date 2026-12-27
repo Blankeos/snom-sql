@@ -244,7 +244,7 @@ priv fn Db.cock_out(mut d: Db, ask: CopyAsk, mut s: Sink, out: std.sync.Channel<
             for x in making {
                 let low = std.text.ascii_lower_str(x)
                 if low.starts_with("create schema public") { continue }
-                let made = cock_name(x)
+                let made = made_name(x, e)
                 if made.1.len() > 0 && !ask.has(made.0, made.1) && !low.starts_with("create sequence") { continue }
                 let line = if x.trim().ends_with(";") { x.clone() } else { "${x};" }
                 // Views can need functions, and foreign keys need the rows they point at.
@@ -303,10 +303,10 @@ priv fn Db.cock_out(mut d: Db, ask: CopyAsk, mut s: Sink, out: std.sync.Channel<
     if wrong is .Some(f) { fail f }
 }
 
-/// The schema and name in `CREATE TABLE public."a b" (` or `ALTER TABLE …`. Empty for what is no table.
-pub fn cock_name(sql: str) -> (str, str) {
+/// The schema (or database) and name in `CREATE TABLE public."a b" (` or `ALTER TABLE …`. Empty for what is no table.
+pub fn made_name(sql: str, e: Engine) -> (str, str) {
     let words: Vec<str> = []
-    for p in lex(sql, .Cockroach) {
+    for p in lex(sql, e) {
         if p.part is .Space | .Note { continue }
         let w = std.text.from_utf8_lossy(sql[p.at..p.end])
         if words.len() > 7 { break }
@@ -319,7 +319,9 @@ pub fn cock_name(sql: str) -> (str, str) {
 }
 
 
-priv fn open_name(w: str) -> str { if w.len() < 2 || !w.starts_with("\"") { return w.clone() }; "${w[1..w.len() - 1]}".replace("\"\"", "\"").clone() }
+priv fn open_name(w: str) -> str {
+    if w.len() > 1 && w.starts_with("`") { return "${w[1..w.len() - 1]}".replace("\\`", "`").replace("\\\\", "\\").clone() }
+    if w.len() < 2 || !w.starts_with("\"") { return w.clone() }; "${w[1..w.len() - 1]}".replace("\"\"", "\"").clone() }
 
 // ---- Cassandra and ScyllaDB
 
@@ -459,6 +461,8 @@ priv fn Db.click_out(mut d: Db, ask: CopyAsk, mut s: Sink, out: std.sync.Channel
         let name = r.rows.cell(i, 0)
         if !ask.has("", name) { continue }
         made.push(r.rows.cell(i, 2)); made.push(";\n\n")
+        // The server never says these again, not even to the one who set them.
+        if r.rows.cell(i, 2).contains("'[HIDDEN]'") { t.note = "${name} holds a password that ClickHouse does not give out. Set it again after a restore." }
         let how = r.rows.cell(i, 1)
         // A view that keeps its own rows gives and takes them like a table.
         if click_keeps(how) || how == "MaterializedView" && r.rows.cell(i, 3) != "1" { names.push(name) }
@@ -523,7 +527,7 @@ priv fn Db.click_in(mut d: Db, ask: CopyAsk, mut s: Source, out: std.sync.Channe
             let table = names[k - 1].clone()
             t.next(out, table)
             // A view fills itself from rows that arrive, which would double what it holds. So it comes after them.
-            let own_view = views.any { v => v.contains(e.path(into, table)) || v.contains("${into}.${table} ") }
+            let own_view = views.any { v => made_name(v, e).1 == table }
             if own_view && !views_done { d.run_in_any_order(views)?; views_done = true }
             if size > 0 {
                 d.click[0].import_begin(e.path(into, table), size)?

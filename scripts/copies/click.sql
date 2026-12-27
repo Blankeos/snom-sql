@@ -9,4 +9,4 @@ CREATE TABLE sums(m Int8, n UInt64) ENGINE = SummingMergeTree ORDER BY m;
 CREATE MATERIALIZED VIEW to_sums TO sums AS SELECT toInt8(id % 5) AS m, count() AS n FROM people GROUP BY m;
 CREATE MATERIALIZED VIEW own_sums ENGINE = SummingMergeTree ORDER BY m POPULATE AS SELECT toInt8(id % 4) AS m, count() AS n FROM people GROUP BY m;
 INSERT INTO people(id, name) SELECT number + 1000000, 'late' FROM numbers(10);
-CREATE DICTIONARY dict(id UInt64, name String) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'SELECT id, ifNull(name, \'\') FROM system.one, (SELECT 1 AS id, \'a\' AS name)')) LIFETIME(0) LAYOUT(FLAT());
+CREATE DICTIONARY dict(id UInt64, name String) PRIMARY KEY id SOURCE(NULL()) LIFETIME(0) LAYOUT(FLAT());
