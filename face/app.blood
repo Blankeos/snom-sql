@@ -493,7 +493,7 @@ pub fn App.end_cell(mut a: App, keep: bool, down: i64, right: i64) {
         let (r, c) = (a.sessions[s].tabs[i].grid.row, a.sessions[s].tabs[i].grid.col)
         let old = a.sessions[s].tabs[i].value(r, c)
         // Opening a NULL and leaving it alone does not turn it into an empty text.
-        if keep && !(old is .None && text.len() == 0) { a.sessions[s].tabs[i].write(r, c, .Text { text: "${text}" }) }
+        if keep && !(old is .None && text.len() == 0) { a.sessions[s].tabs[i].write(r, c, .Text { text: a.as_kept(r, c, "${text}") }) }
     }
     a.sessions[s].tabs[i].grid.typing = .None
     let n = a.sessions[s].tabs[i].count()

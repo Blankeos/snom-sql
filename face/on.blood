@@ -490,7 +490,7 @@ pub fn App.pasted(mut a: App, text: str) {
             if c < a.sessions[s].tabs[i].width() {
                 let text: str = "${part}"
                 // A pasted shape takes the form its column has. Anything else is left for the database to judge.
-                if a.shape_column(c) { try { let kept = a.shape_text(r0 + k, c, text)?; text = kept } catch { NotGeo { .. } => {} } }
+                if a.shape_column(c) { try { let kept = a.shape_text(r0 + k, c, text)?; text = kept } catch { NotGeo { .. } => {} } } else { text = a.as_kept(r0 + k, c, text) }
                 a.sessions[s].tabs[i].write(r0 + k, c, if part == "NULL" { .Null } else { .Text { text } })
             }
             c += 1
@@ -747,6 +747,7 @@ pub fn App.save_value(mut a: App) {
     if a.locked().len() > 0 || !a.edit_ok() { return }
     let s = a.here
     let i = a.sessions[s].tab
+    if !a.shape_column(c) { text = a.as_kept(r, c, text) }
     a.sessions[s].tabs[i].write(r, c, .Text { text })
 }
 
@@ -765,6 +766,22 @@ pub fn App.shape_in(a: App, row: u64, col: u64) -> Option<Geo> {
     let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
     let (kind, text, _) = t.cell(row, col)
     geo_cell(a.engine(), t.results[t.at].rows.cols[col].type_name, if kind == BYTES && !text.starts_with("0x") { TEXT } else { kind }, text)
+}
+
+/// WKT put where a document or a text keeps GeoJSON becomes GeoJSON. Everything else stays as it was typed.
+pub fn App.as_kept(a: App, row: u64, col: u64, typed: str) -> str {
+    let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+    let r: view Rows = t.results[t.at].rows
+    if typed.trim().starts_with("{") || r.map_at(col) is .None || geo_type(a.engine(), r.cols[col].type_name) { return typed.clone() }
+    let g = try { typed_geo(typed)? } catch { NotGeo { .. } => return typed.clone() }
+    if g.srid != 0 && g.srid != 4326 { return typed.clone() }
+    let look: Vec<u64> = [row]
+    for i in 0..std.num.min<u64>(r.count(), 200) { look.push(i) }
+    for i in look {
+        if i >= r.count() || r.kind(i, col) == NULL { continue }
+        if geo_cell(a.engine(), r.cols[col].type_name, r.kind(i, col), r.bytes(i, col)) is .Some(_) { return if r.bytes(i, col)[0] == '{' { g.geojson() } else { typed.clone() } }
+    }
+    typed.clone()
 }
 
 /// What to keep for a shape somebody typed: checked, in the SRID of its column, in the form the column has.
