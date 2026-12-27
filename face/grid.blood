@@ -342,6 +342,9 @@ pub fn draw_grid(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, h: f32) {
                                         let st = v.style(ui.Style { font: if right { mono_right(size) } else { mono(size) }, color: .Some(ink), pad: ui.Insets.xy(9.0, pad), skip_text_measure: true })
                                         let ground = v.style(ui.Style { bg: .Some(bg), radius: if here { l.r1 } else { 0.0 }, border_w: if here { 1.5 } else { 0.0 }, border: if here { .Some(l.accent) } else { .None } })
                                         if shape is .Some(_) { shape_box(mut v, l, c, t, r, one_line(text, std.num.max<f32>((cw - 18.0 - THUMB) / letter, 1.0).to_u64()), cw, ground, size, pad); continue }
+                                        // Bytes that are a picture say so, and a colour is shown beside its name.
+                                        if kind == BYTES { let word = bytes_word(text); if word.len() > 0 { text = "$word · ${size_words((text.len() - 2) / 2)}" } }
+                                        if kind == TEXT && swatch_of(text) is .Some(s) { swatch_box(mut v, l, c, s, text, cw, ground, size, pad); continue }
                                         cell_box(mut v, c, one_line(text, std.num.max<f32>((cw - 18.0) / letter, 1.0).to_u64()), cw, ROW, ground, st)
                                     }
                                 }
@@ -410,6 +413,21 @@ pub fn item_box(mut v: ui.View<Msg>, ix: u64, text: str, w: f32, h: f32, style: 
 /// The same with something painted behind it, which text alone cannot have.
 priv fn cell_box(mut v: ui.View<Msg>, ix: u64, text: str, w: f32, h: f32, ground: ui.StyleId, style: ui.StyleId) {
     v.stack_ix(ix, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: ground }) { mut v => v.text_box("t", text, .Fixed { pt: w }, .Fixed { pt: h }, style) }
+}
+
+/// A colour's name, with a little of the colour before it.
+priv fn swatch_box(mut v: ui.View<Msg>, l: Look, ix: u64, s: (u32, f32), text: str, w: f32, ground: ui.StyleId, size: f32, pad: f32) {
+    v.stack_ix(ix, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: ROW }, style: ground }) { mut v =>
+        v.row("in", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: ROW }, align: .Center, gap: 7.0, pad: ui.Insets { left: 9.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            swatch_dot(mut v, l, s, 10.0)
+            v.text_box("t", text, .Fill, .Fixed { pt: ROW }, v.style(ui.Style { font: mono(size), color: .Some(l.ink), pad: ui.Insets { left: 0.0, top: pad, right: 4.0, bottom: pad }, skip_text_measure: true }))
+        }
+    }
+}
+
+/// The colour itself. A thin line keeps it in sight on a ground of the same colour.
+pub fn swatch_dot(mut v: ui.View<Msg>, l: Look, s: (u32, f32), side: f32) {
+    v.rect("swatch", ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side }, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(s.0, s.1)), radius: side * 0.3, border_w: 0.5, border: .Some(l.line) }) })
 }
 
 priv fn grid_head(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, c0: u64, c1: u64, dx: f32, across: f32) {

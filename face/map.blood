@@ -194,6 +194,7 @@ pub fn App.map_tick(mut a: App) {
     let s = a.here
     let i = a.sessions[s].tab
     a.look_tick()
+    a.near_tick()
     if !a.sessions[s].tabs[i].on_map() { return }
     let .Some(f) = a.sessions[s].tabs[i].map_facts() else { return }
     let (w, h) = a.map_room()
@@ -279,7 +280,7 @@ pub fn App.hear_drawn(mut a: App, move n: News) {
         .Struck { key, row } => a.struck(key, row)
         .Found { key, near, box } => a.found_at(key, near, box)
         .Looked { turn, facts, .. } => if turn == a.maps.look_turn { a.maps.look_busy = false; a.maps.facts = .Some(facts) }
-        .Photographed { .. } => {}
+        .Photographed { turn, w, h, did } => a.photo_came(turn, w, h, match did { 1 => .Done, 2 => .Large, _ => .Broken })
     }
 }
 

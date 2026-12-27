@@ -393,6 +393,16 @@ pub fn draw_menus(mut v: ui.View<Msg>, a: App) {
             }
         }
         .Tint { x, y } => draw_tint_menu(mut v, a, x, y, move close)
+        .Choice { x, y, at } => {
+            let all = a.choices()
+            let tall = std.num.min<f32>(all.len().to_f32() * (LINE + 1.0) + 9.0, 330.0)
+            popup(mut v, l, "menu", std.num.min<f32>(std.num.max<f32>(x, S2), a.w - 220.0), if y + tall > a.h - S2 { std.num.max<f32>(y - tall - ROW - 4.0, 40.0) } else { y }, 200.0, tall, move close) { mut v =>
+                v.key(.Down, ui.Mods {}, .ChooseMove(1))
+                v.key(.Up, ui.Mods {}, .ChooseMove(-1))
+                v.key(.Enter, ui.Mods {}, .Choose(at))
+                for i in 0..std.num.min<u64>(all.len(), 500) { menu_item(mut v, l, i, if all[i] is .Some(w) { fit(mut v, w, face(BODY, ui.FACE_REGULAR), 170.0) } else { "NULL" }, "", i == at, .Choose(i)) }
+            }
+        }
         .MapTo { col, x, y } => if a.sheet is .Import { rows, map, .. } {
             popup(mut v, l, "menu", x, y, 230.0, std.num.max<f32>(a.h - y - 20.0, 120.0), move close) { mut v =>
                 menu_item(mut v, l, 0, "Nothing", "", map[col] is .None, .MapTo(col, .None))

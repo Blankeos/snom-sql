@@ -194,7 +194,7 @@ pub enum Sheet {
 }
 
 @derive(Eq, Show)
-pub enum Menu { None, More, Column { filter: u64, x: f32, y: f32 }, Op { filter: u64, x: f32, y: f32 }, Session, Database, Engine, Thing { ix: u64, x: f32, y: f32 }, Cell { x: f32, y: f32 }, Tint { x: f32, y: f32 }, MapTo { col: u64, x: f32, y: f32 } }
+pub enum Menu { None, More, Column { filter: u64, x: f32, y: f32 }, Op { filter: u64, x: f32, y: f32 }, Session, Database, Engine, Thing { ix: u64, x: f32, y: f32 }, Cell { x: f32, y: f32 }, Tint { x: f32, y: f32 }, Choice { x: f32, y: f32, at: u64 }, MapTo { col: u64, x: f32, y: f32 } }
 
 @derive(Copy, Eq, Show)
 pub enum PasteTo { Editor, Grid }
@@ -231,6 +231,7 @@ pub enum Msg {
     // Query
     RunHere, RunAll, Stop, Format2, Result(u64), Hint(u64), FindText(str), FindNext(bool), KeepName(str), KeepDone, DropKept(u64)
     // Table
+    Twig(u64), CopyCell(u64), KeepBytes(u64), ChooseMove(i64), Choose(u64)
     Show2(Side), Filters, AddFilter, DropFilter(u64), FilterCol(u64, str), FilterOp(u64, Op), FilterText(u64, str), WhereText(str), Filter2, ClearFilters, Reload
     AddRow, DropRows, SetNull, SetDefault, Undo2, Review, Discard, Apply, CellText(str), CellDone(i64, i64), Follow, OpenValue, SaveValue
     CopyCells(Format), FilterByCell, Alter2(Alter, str), AlterField(str), AlterName(str), AlterType(str), AlterDefault(str), AlterNull, AlterDo, FollowBond(u64, bool)
@@ -284,4 +285,7 @@ pub struct App {
     agents: Option<Vec<u64>> = .None
     side_from: f32 = 0.0
     maps: Maps = Maps {}
+    near: Near = Near {}
+    /// The cell whose bytes go to the file that is being chosen.
+    keeping: Option<(u64, u64)> = .None
 }

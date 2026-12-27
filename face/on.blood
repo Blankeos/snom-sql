@@ -269,6 +269,16 @@ pub fn App.hear_msg(mut a: App, msg: Msg) {
         .CellText(t) => if has { a.sessions[s].tabs[i].grid.typing = .Some(t.clone()) }
         .CellDone(d, r) => a.end_cell(true, d, r)
         .Follow => { a.menu = .None; a.follow() }
+        .Twig(k) => a.turn_twig(k)
+        .CopyCell(c) => if has && c < a.sessions[s].tabs[i].width() { let text = a.sessions[s].tabs[i].value(a.sessions[s].tabs[i].grid.row, c) ?? ""; a.hear_msg(.CopyText(text)) }
+        .KeepBytes(c) => if has && c < a.sessions[s].tabs[i].width() {
+            let t: view Tab = a.sessions[s].tabs[i]
+            let word = if c < a.near.items.len() { match a.near.items[c] { .Photo { word, .. } => word.clone(), .Raw { word, .. } => word.clone(), _ => "" } } else { "" }
+            a.keeping = .Some((t.grid.row, c))
+            a.need(.ExportFile { name: "${t.results[t.at].rows.cols[c].name.replace("/", "-").replace(":", "-")}-${t.grid.row + 1}.${bytes_ext(word)}" })
+        }
+        .ChooseMove(d) => if a.menu is .Choice { x, y, at } { let n = a.choices().len().to_i64(); if n > 0 { a.menu = .Choice { x, y, at: ((at.to_i64() + d + n) % n).to_u64() } } }
+        .Choose(k) => { a.menu = .None; let all = a.choices(); if has && k < all.len() { let (r, c) = (a.sessions[s].tabs[i].grid.row, a.sessions[s].tabs[i].grid.col); let v: Value = match all[k] { .Some(text) => .Text { text: text.clone() }, .None => .Null }; a.sessions[s].tabs[i].write(r, c, v) }; a.refocus() }
         .OpenValue => { a.menu = .None; a.open_value() }
         .SaveValue => a.save_value()
         .CopyCells(f) => { a.menu = .None; a.copy_cells(.Some(f)) }
@@ -300,6 +310,7 @@ pub fn App.hear_msg(mut a: App, msg: Msg) {
         .Yes => a.yes()
         .ExportAs(f) => a.sheet = .Export { format: f }
         .ExportGo => if a.sheet is .Export { format } && has {
+            a.keeping = .None
             let name = if a.sessions[s].tabs[i].kind is .Table { a.sessions[s].tabs[i].thing.name.clone() } else { a.sessions[s].tabs[i].title.clone() }
             a.need(.ExportFile { name: "${name.replace("/", "-").replace(":", "-")}.${format.ext()}" })
         }
@@ -900,6 +911,13 @@ pub fn App.import_go(mut a: App) {
 
 /// The person chose where an export goes.
 pub fn App.save_to(mut a: App, path: str) {
+    if a.keeping is .Some(at) && a.has_tab() {
+        a.keeping = .None
+        let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+        let j: Job = .Keep { raw: bytes_of(t.value(at.0, at.1) ?? ""), path: path.clone() }
+        a.job(a.sessions[a.here].lanes, move j)
+        return
+    }
     let f: Format = match a.sheet { .Export { format } => format, _ => return }
     if !a.has_tab() { return }
     let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]

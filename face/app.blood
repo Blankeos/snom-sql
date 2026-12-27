@@ -468,6 +468,15 @@ pub fn App.begin_cell(mut a: App, text: str, fresh: bool) {
     if t.count() == 0 { return }
     let old = t.value(t.grid.row, t.grid.col) ?? ""
     if a.shape_column(t.grid.col) { a.open_value(); return }
+    if !fresh && !a.choices().is_empty() {
+        let f = a.frame()
+        let all = a.choices()
+        let now = t.value(t.grid.row, t.grid.col)
+        let at: u64 = 0
+        for k in 0..all.len() { if all[k] == now { at = k } }
+        a.menu = .Choice { x: f.x + GUTTER + (t.grid.left_of(t.grid.col) - t.grid.x).to_f32(), y: f.y + f.h - FOOT - f.grid + HEAD + ((t.grid.row + 1).to_f64() * ROW.to_f64() - t.grid.y).to_f32() + 2.0, at }
+        return
+    }
     // Long values and values with lines in them get room of their own.
     if !fresh && (old.contains("\n") || old.len() > 200) { a.open_value(); return }
     a.sessions[s].tabs[i].grid.typing = .Some(if fresh { text.clone() } else { old })
@@ -490,6 +499,25 @@ pub fn App.end_cell(mut a: App, keep: bool, down: i64, right: i64) {
     let n = a.sessions[s].tabs[i].count()
     if down != 0 || right != 0 { a.sessions[s].tabs[i].grid.go(a.sessions[s].tabs[i].grid.row.to_i64() + down, a.sessions[s].tabs[i].grid.col.to_i64() + right, false, n) }
     a.focus = .Some(grid_id(.Table))
+}
+
+/// What the current cell can be, when its type is a short list of words. `.None` is NULL.
+pub fn App.choices(a: App) -> Vec<Option<str>> {
+    if !a.has_tab() { return [] }
+    let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+    if !(t.kind is .Table) || t.at >= t.results.len() || t.grid.col >= t.width() { return [] }
+    let .Some(s) = t.shape else { return [] }
+    let col: view Column = t.results[t.at].rows.cols[t.grid.col]
+    for f in s.fields {
+        if f.name != col.name { continue }
+        let words: Vec<str> = if f.choices.is_empty() { type_choices(f.type_name) } else { f.choices.clone() }
+        if words.is_empty() { return [] }
+        let out: Vec<Option<str>> = []
+        for w in words { out.push(.Some(w.clone())) }
+        if f.nullable { out.push(.None) }
+        return out.clone()
+    }
+    []
 }
 
 pub fn App.open_value(mut a: App) {
