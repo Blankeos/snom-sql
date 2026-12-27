@@ -45,29 +45,45 @@ pub fn fit_end(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) -> str
 pub fn tone_style(l: Look, tone: Tone) -> ui.Style {
     match tone {
         .Main => ui.Style { bg: .Some(l.accent), hover_bg: .Some(ui.Color.over_srgb(l.accent, l.on_accent, 0.12)), pressed_bg: .Some(ui.Color.over_srgb(l.accent, l.on_accent, 0.22)), color: .Some(l.on_accent) }
-        .Soft => ui.Style { bg: .Some(l.hush), hover_bg: .Some(l.pick), pressed_bg: .Some(ui.Color.with_alpha(l.ink, if l.dark { 0.04 } else { 0.18 })), color: .Some(l.ink) }
+        .Soft => ui.Style { bg: .Some(l.hush), hover_bg: .Some(l.pick), pressed_bg: .Some(l.held), color: .Some(l.ink) }
         .Bare => ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hush), pressed_bg: .Some(l.pick), color: .Some(l.dim), hover_color: .Some(l.ink) }
-        .Danger => ui.Style { bg: .Some(l.bad), hover_bg: .Some(ui.Color.over_srgb(l.bad, l.card, 0.12)), pressed_bg: .Some(ui.Color.over_srgb(l.bad, l.card, 0.22)), color: .Some(if l.dark { l.paper } else { l.card }) }
+        .Danger => ui.Style { bg: .Some(l.bad), hover_bg: .Some(ui.Color.over_srgb(l.bad, l.on_bad, 0.12)), pressed_bg: .Some(ui.Color.over_srgb(l.bad, l.on_bad, 0.22)), color: .Some(l.on_bad) }
     }
 }
 
 /// A button with words on it.
 pub fn press(mut v: ui.View<Msg>, l: Look, key: str, label: str, tone: Tone, move msg: Msg) {
     let id = v.scope_id().child(key)
-    let st = ui.Style { font: centred(12.5, ui.FACE_MEDIUM), radius: 7.0, pad: ui.Insets.xy(12.0, 6.0), focus_for: id, ..tone_style(l, tone) }
-    v.button_box(key, label, .Hug, .Fixed { pt: 28.0 }, v.style(st), move msg)
+    let st = ui.Style { font: centred(BODY, ui.FACE_MEDIUM), radius: l.r2, pad: ui.Insets.xy(S3, 5.5), focus_for: id, ..tone_style(l, tone) }
+    v.button_box(key, label, .Hug, .Fixed { pt: CONTROL }, v.style(st), move msg)
+}
+
+/// A button with words and, quieter, the keys that do the same.
+pub fn press_key(mut v: ui.View<Msg>, l: Look, key: str, label: str, keys: str, tone: Tone, move msg: Msg) {
+    let wide = v.measure_text(label, face(BODY, ui.FACE_MEDIUM)) + v.measure_text(keys, face(SMALL, ui.FACE_MEDIUM)) + 6.0 + S3 * 2.0
+    v.stack(key, ui.Box { w: .Fixed { pt: wide.ceil() }, h: .Fixed { pt: CONTROL } }) { mut v =>
+        let id = v.scope_id().child("press")
+        v.button_box("press", label, .Fill, .Fill, v.style(ui.Style { radius: l.r2, pad: ui.Insets.zero(), font: face(0.0, 0), focus_for: id, ..tone_style(l, tone) }), move msg)
+        let ink = match tone { .Main => l.on_accent, .Danger => l.on_bad, .Soft => l.ink, .Bare => l.dim }
+        v.row("over", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+            v.decorative()
+            words(mut v, "label", label, BODY, ui.FACE_MEDIUM, ink)
+            words(mut v, "keys", keys, SMALL, ui.FACE_MEDIUM, match tone { .Main | .Danger => ui.Color.with_alpha(ink, 0.72), _ => l.faint })
+        }
+    }
 }
 
 /// A button with a symbol on it. `name` is what it says to a screen reader.
 pub fn knob(mut v: ui.View<Msg>, l: Look, key: str, name: str, symbol: str, side: f32, on: bool, move msg: Msg) {
     let base = tone_style(l, .Bare)
+    if on { base.bg = .Some(l.hush) }
     v.stack(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side } }) { mut v =>
         let id = v.scope_id().child("press")
-        let st = v.style(ui.Style { font: ui.Font.sized(0.0, 0), radius: 7.0, pad: ui.Insets.zero(), focus_for: id, ..base })
+        let st = v.style(ui.Style { font: ui.Font.sized(0.0, 0), radius: l.r2, pad: ui.Insets.zero(), focus_for: id, ..base })
         v.button_box("press", name, .Fill, .Fill, st, move msg)
         v.row("over", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.decorative()
-            v.system_symbol("symbol", symbol, side * 0.6, side * 0.46, ui.FACE_MEDIUM, ui.IconTint.Color { color: if on { l.accent } else { l.dim } })
+            v.system_symbol("symbol", symbol, side * 0.6, side * 0.45, ui.FACE_MEDIUM, ui.IconTint.Color { color: if on { l.ink } else { l.dim } })
         }
     }
 }
@@ -81,40 +97,71 @@ pub fn glyph(mut v: ui.View<Msg>, key: str, symbol: str, size: f32, color: ui.Co
 /// The look of a field to type in. An empty one shows its hint, which is quieter than a value.
 pub fn field_style(l: Look, value: str) -> ui.Style {
     ui.Style {
-        bg: .Some(l.hush), color: .Some(if value.len() == 0 { l.faint } else { l.ink }), caret_ink: .Some(l.accent), radius: 7.0, pad: ui.Insets.xy(9.0, 6.0), font: face(12.5, ui.FACE_REGULAR),
-        border_w: 1.0, border: .Some(ui.Color.clear()), hover_border: .Some(l.line),
+        bg: .Some(l.hush), hover_bg: .Some(l.hush), color: .Some(if value.len() == 0 { l.faint } else { l.ink }), caret_ink: .Some(l.accent), radius: l.r2, pad: ui.Insets.xy(10.0, 5.5), font: face(BODY, ui.FACE_REGULAR),
+        border_w: 1.0, border: .Some(ui.Color.clear()),
     }
 }
 
+/// A field that is only its words, for places that are about nothing else.
+pub fn bare_style(l: Look, value: str, size: f32) -> ui.Style {
+    ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), color: .Some(if value.len() == 0 { l.faint } else { l.ink }), caret_ink: .Some(l.accent), pad: ui.Insets.xy(0.0, 5.5), font: face(size, ui.FACE_REGULAR) }
+}
+
 pub fn input(mut v: ui.View<Msg>, l: Look, key: str, hint: str, value: str, send: |move str| -> Msg) {
-    v.field(key, hint, value, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: v.style(field_style(l, value)) }, send)
+    v.field(key, hint, value, ui.FieldSpec { h: .Fixed { pt: CONTROL }, style: v.style(field_style(l, value)) }, send)
 }
 
 pub fn line_across(mut v: ui.View<Msg>, l: Look, key: str) { v.rect(key, ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(l.line) }) }) }
 pub fn line_down(mut v: ui.View<Msg>, l: Look, key: str) { v.rect(key, ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(l.line) }) }) }
 
-/// The two letters that stand for an engine, in its colour.
+/// How many triangles one canvas takes.
+priv const CANVAS_MOST: u64 = 128
+
+/// Which of the letters of a logo this one is. Quotes, dollars and backslashes are left out of them.
+priv fn logo_digit(c: u8) -> u32 { (c - 33).to_u32() - (if c > 34 { 1u32 } else { 0u32 }) - (if c > 36 { 1u32 } else { 0u32 }) - (if c > 92 { 1u32 } else { 0u32 }) }
+priv fn logo_number(b: str, at: u64) -> f32 { (logo_digit(b.byte(at)) * 85 + logo_digit(b.byte(at + 1))).to_f32() / 300.0 }
+
+/// An engine's own logo where there is a free one, and otherwise the two letters that stand for it.
 pub fn badge(mut v: ui.View<Msg>, l: Look, key: str, e: Engine, side: f32) {
     let t = e.traits()
-    let c = ui.Color.from_rgb(t.tint, 1.0)
-    let bg = if l.dark { ui.Color.over_srgb(l.card, c, 0.24) } else { ui.Color.over_srgb(l.card, c, 0.16) }
-    let ink = if l.dark { ui.Color.over_srgb(c, l.ink, 0.35) } else { ui.Color.over_srgb(c, l.ink, 0.38) }
-    let size = side * 0.42
-    v.row(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side }, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(bg), radius: side * 0.27, squircle: true }) }) { mut v => words(mut v, "mark", t.mark, size, ui.FACE_SEMIBOLD, ink) }
-    v.decorative()
+    let ink = logo_ink(l, t.tint)
+    let shape = logo_of(e)
+    if shape.len() == 0 {
+        v.row(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side }, align: .Center, justify: .Center }) { mut v => words(mut v, "mark", t.mark, side * 0.62, ui.FACE_SEMIBOLD, ink) }
+        v.decorative()
+        return
+    }
+    let n = shape.len() / 13
+    let k = side / 24.0
+    v.stack(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side } }) { mut v =>
+        let part: u64 = 0
+        while part * CANVAS_MOST < n {
+            v.stack_ix(part, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side } }) { mut v =>
+                v.canvas_static("ink", ui.Size { w: side, h: side }) { mut c =>
+                    for i in part * CANVAS_MOST..std.num.min<u64>((part + 1) * CANVAS_MOST, n) {
+                        let o = i * 13
+                        let inner = (shape.byte(o + 12) - '0').to_u32()
+                        let flags = (if inner & 1 != 0 { ui.engine.TRI_SHARP_AB } else { 0u32 }) | (if inner & 2 != 0 { ui.engine.TRI_SHARP_BC } else { 0u32 }) | (if inner & 4 != 0 { ui.engine.TRI_SHARP_CA } else { 0u32 })
+                        c.tri_solid(ui.canvas.Pt.new(logo_number(shape, o) * k, logo_number(shape, o + 2) * k), ui.canvas.Pt.new(logo_number(shape, o + 4) * k, logo_number(shape, o + 6) * k), ui.canvas.Pt.new(logo_number(shape, o + 8) * k, logo_number(shape, o + 10) * k), ink, flags)
+                    }
+                }
+                v.decorative()
+            }
+            part += 1
+        }
+    }
 }
 
 /// A few choices next to each other. One is on.
 pub fn choices(mut v: ui.View<Msg>, l: Look, key: str, labels: [str], at: u64, pick: |u64| -> Msg) {
-    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 2.0, style: v.style(ui.Style { bg: .Some(l.hush), radius: 7.0, pad: ui.Insets.all(2.0) }) }) { mut v =>
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: CONTROL }, gap: 2.0 }) { mut v =>
         for i in 0..labels.len() {
             let on = i == at
             v.stack_ix(i, ui.Box { w: .Hug, h: .Fill }) { mut v =>
                 let id = v.scope_id().child("item")
                 let st = ui.Style {
-                    font: centred(12.0, ui.FACE_MEDIUM), radius: 5.5, pad: ui.Insets.xy(11.0, 4.5), focus_for: id, animate: true,
-                    bg: .Some(if on { if l.dark { ui.Color.with_alpha(l.ink, 0.038) } else { l.card } } else { ui.Color.clear() }), color: .Some(if on { l.ink } else { l.dim }), hover_color: .Some(l.ink),
-                    shadow_blur: if on && !l.dark { 3.0 } else { 0.0 }, shadow_dy: if on && !l.dark { 1.0 } else { 0.0 }, shadow_alpha: if on && !l.dark { 0.12 } else { 0.0 },
+                    font: centred(BODY, ui.FACE_MEDIUM), radius: l.r2, pad: ui.Insets.xy(10.0, 5.5), focus_for: id, animate: true,
+                    bg: .Some(if on { l.pick } else { ui.Color.clear() }), hover_bg: .Some(if on { l.pick } else { l.hush }), color: .Some(if on { l.ink } else { l.dim }), hover_color: .Some(l.ink),
                 }
                 v.button_box("item", labels[i], .Hug, .Fill, v.style(st), pick(i))
                 v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
@@ -127,12 +174,12 @@ pub fn choices(mut v: ui.View<Msg>, l: Look, key: str, labels: [str], at: u64, p
 pub fn switch_row(mut v: ui.View<Msg>, l: Look, key: str, name: str, hint: str, on: bool, move msg: Msg) {
     v.row(key, ui.Box { min_h: 30.0, align: .Center, gap: 12.0 }) { mut v =>
         v.col("text", ui.Box { gap: 2.0 }) { mut v =>
-            words_fill(mut v, "name", name, 12.5, ui.FACE_REGULAR, l.ink)
-            if hint.len() > 0 { words_fill(mut v, "hint", hint, 11.5, ui.FACE_REGULAR, l.dim) }
+            words_fill(mut v, "name", name, BODY, ui.FACE_REGULAR, l.ink)
+            if hint.len() > 0 { words_fill(mut v, "hint", hint, 12.0, ui.FACE_REGULAR, l.dim) }
         }
         let id = v.scope_id().child("track").child("press")
         v.stack("track", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 20.0 } }) { mut v =>
-            let st = v.style(ui.Style { font: ui.Font.sized(0.0, 0), radius: 10.0, bg: .Some(if on { l.accent } else { ui.Color.over_srgb(l.card, l.ink, 0.20) }), pad: ui.Insets.zero(), animate: true, focus_for: id })
+            let st = v.style(ui.Style { font: ui.Font.sized(0.0, 0), radius: 10.0, bg: .Some(if on { l.accent } else { l.held }), pad: ui.Insets.zero(), animate: true, focus_for: id })
             v.button_box("press", name, .Fill, .Fill, st, move msg)
             v.describe_switch(on)
             v.row("over", ui.Box { h: .Fill, pad: ui.Insets { left: if on { 16.0 } else { 2.0 }, top: 2.0, right: 0.0, bottom: 0.0 }, style: v.style(ui.Style { animate: true }) }) { mut v =>
@@ -147,13 +194,13 @@ pub fn switch_row(mut v: ui.View<Msg>, l: Look, key: str, name: str, hint: str, 
 pub fn sheet(mut v: ui.View<Msg>, l: Look, key: str, width: f32, max_h: f32, move close: Msg, body: |mut ui.View<Msg>| -> ()) {
     v.stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true, fade_enter: true, fade_exit: true }) }) { mut v =>
         over_keys(mut v)
-        v.rect("away", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(if l.dark { ui.Color.srgb(0, 0, 0, 0.5) } else { ui.Color.srgb(30, 34, 38, 0.22) }) }) })
+        v.rect("away", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(l.veil) }) })
         v.on_click(move close)
         v.decorative()
-        v.col("frame", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
+        v.col("frame", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(S5) }) { mut v =>
             let panel = ui.Style {
-                bg: .Some(if l.dark { ui.Color.over_srgb(l.card, l.ink, 0.045) } else { l.card }), radius: 14.0, squircle: true, border_w: if l.dark { 1.0 } else { 0.0 }, border: .Some(l.line),
-                shadow_blur: 44.0, shadow_dy: 18.0, shadow_alpha: if l.dark { 0.55 } else { 0.20 }, overlay: true, blocks_input: true, clip_children: true, enter_dy: 8.0, fade_enter: true,
+                bg: .Some(l.lift), radius: l.r3, squircle: true,
+                shadow_blur: 44.0, shadow_dy: 16.0, shadow_alpha: std.num.min<f32>(0.18 * l.shade, 0.6), overlay: true, blocks_input: true, clip_children: true, enter_dy: 8.0, fade_enter: true,
             }
             v.col("panel", ui.Box { w: .Fixed { pt: width }, h: .Hug, max_h, style: v.style(panel) }) { mut v => body(mut v) }
         }
@@ -183,23 +230,23 @@ pub fn popup(mut v: ui.View<Msg>, l: Look, key: str, x: f32, y: f32, width: f32,
 
 pub fn float_style(l: Look) -> ui.Style {
     ui.Style {
-        pad: ui.Insets.all(5.0), radius: 10.0, squircle: true, bg: .Some(if l.dark { ui.Color.over_srgb(l.card, l.ink, 0.07) } else { l.card }),
-        border_w: 1.0, border: .Some(l.line), shadow_blur: 26.0, shadow_dy: 10.0, shadow_alpha: if l.dark { 0.5 } else { 0.16 }, overlay: true, blocks_input: true, clip_children: true,
+        pad: ui.Insets.all(5.0), radius: l.r3 * 0.8, squircle: true, bg: .Some(l.lift),
+        shadow_blur: 28.0, shadow_dy: 8.0, shadow_alpha: std.num.min<f32>(0.18 * l.shade, 0.6), overlay: true, blocks_input: true, clip_children: true,
     }
 }
 
 /// One line of a list that can be chosen: a name and a quieter note at its right.
 pub fn menu_item(mut v: ui.View<Msg>, l: Look, ix: u64, name: str, note: str, on: bool, move msg: Msg) {
-    v.stack_ix(ix, ui.Box { h: .Fixed { pt: 27.0 } }) { mut v =>
+    v.stack_ix(ix, ui.Box { h: .Fixed { pt: LINE } }) { mut v =>
         let id = v.scope_id().child("item")
-        let st = ui.Style { font: face(12.5, ui.FACE_REGULAR), pad: ui.Insets.xy(9.0, 5.5), radius: 6.0, bg: .Some(if on { l.pick } else { ui.Color.clear() }), hover_bg: .Some(if on { l.pick } else { l.hush }), color: .Some(l.ink), focus_for: id }
+        let st = ui.Style { font: face(BODY, ui.FACE_REGULAR), pad: ui.Insets.xy(9.0, 5.5), radius: l.r2, bg: .Some(if on { l.pick } else { ui.Color.clear() }), hover_bg: .Some(if on { l.pick } else { l.hush }), color: .Some(l.ink), focus_for: id }
         v.button_box("item", name, .Fill, .Fill, v.style(st), move msg)
         v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
         if note.len() > 0 {
             v.row("note", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
                 v.decorative()
                 v.spacer("lead", .Fill, .Fill)
-                words(mut v, "text", note, 11.5, ui.FACE_REGULAR, l.faint)
+                words(mut v, "text", note, 12.0, ui.FACE_REGULAR, l.faint)
             }
         }
     }
@@ -207,8 +254,8 @@ pub fn menu_item(mut v: ui.View<Msg>, l: Look, ix: u64, name: str, note: str, on
 
 /// A name on the left and whatever belongs to it on the right.
 pub fn labelled(mut v: ui.View<Msg>, l: Look, key: str, name: str, body: |mut ui.View<Msg>| -> ()) {
-    v.row(key, ui.Box { min_h: 28.0, align: .Center, gap: 12.0 }) { mut v =>
-        v.text_box("name", name, .Fixed { pt: 92.0 }, .Hug, v.style(ui.Style { font: face(12.5, ui.FACE_REGULAR), color: .Some(l.dim) }))
+    v.row(key, ui.Box { min_h: CONTROL, align: .Center, gap: 12.0 }) { mut v =>
+        v.text_box("name", name, .Fixed { pt: 96.0 }, .Hug, v.style(ui.Style { font: face(BODY, ui.FACE_REGULAR), color: .Some(l.dim) }))
         body(mut v)
     }
 }

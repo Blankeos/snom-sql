@@ -7,26 +7,27 @@ priv fn beside(all: f32, most: f32) -> f32 { std.num.max<f32>((all - most) * 0.5
 pub fn draw_home(mut v: ui.View<Msg>, a: App) {
     let l: view Look = a.look
     let find = a.home_text.trim().clone()
-    v.stack("face", ui.Box { h: .Fill }) { mut v =>
-        draw_strip(mut v, a, "")
+    v.stack("face", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(l.card) }) }) { mut v =>
         if a.store.profiles.is_empty() { draw_first(mut v, a); return }
-        v.scroll("home", ui.Box { h: .Fill, pad: ui.Insets { left: beside(a.w, 720.0), top: TOP + 34.0, right: beside(a.w, 720.0), bottom: 40.0 } }) { mut v =>
-            v.col("body", ui.Box { gap: 20.0 }) { mut v =>
-                v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                    v.text_box("title", "Connections", .Fill, .Hug, v.style(ui.Style { font: face(20.0, ui.FACE_SEMIBOLD), color: .Some(l.ink) }))
-                    v.describe_heading()
-                    if !a.sessions.is_empty() { press(mut v, l, "back", "Back to ${a.sessions[a.here].profile.label()}", .Soft, .Session(a.here)) }
-                    press(mut v, l, "new", "New connection", .Main, .Do(.NewConnection))
+        let side = beside(a.w, 600.0)
+        v.scroll("home", ui.Box { h: .Fill, pad: ui.Insets { left: side, top: TOP + S6, right: side, bottom: S6 } }) { mut v =>
+            v.col("body", ui.Box { gap: S4 }) { mut v =>
+                v.row("head", ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: S2, pad: ui.Insets { left: S3, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    v.field("find", "Search, or paste a connection URL", a.home_text, ui.FieldSpec { h: .Fixed { pt: 36.0 }, style: v.style(ui.Style { pad: ui.Insets.xy(0.0, 7.5), ..bare_style(l, a.home_text, 16.0) }) }) { move t => if t.contains("://") { .Url(t) } else { .HomeText(t) } }
+                    let ids = a.shown_connections()
+                    let at = std.num.min<u64>(a.home_at, std.num.max<u64>(ids.len(), 1) - 1)
+                    v.on_key(.Enter, ui.Mods {}, if at < ids.len() { .Connect(ids[at]) } else { .None })
+                    v.on_key(.Down, ui.Mods {}, .HomeMove(1))
+                    v.on_key(.Up, ui.Mods {}, .HomeMove(-1))
+                    if !a.sessions.is_empty() { press(mut v, l, "back", "Back to ${a.sessions[a.here].profile.label()}", .Bare, .Session(a.here)) }
+                    knob(mut v, l, "new", "New connection ⌘N", "plus", CONTROL, false, .Do(.NewConnection))
+                    knob(mut v, l, "prefs", "Settings ⌘,", "gearshape", CONTROL, false, .Do(.Settings))
                 }
-                v.field("find", "Search, or paste a connection URL", a.home_text, ui.FieldSpec { h: .Fixed { pt: 34.0 }, style: v.style(ui.Style { font: face(13.0, ui.FACE_REGULAR), pad: ui.Insets.xy(12.0, 8.5), radius: 9.0, ..field_style(l, a.home_text) }) }) { move t => if t.contains("://") { .Url(t) } else { .HomeText(t) } }
                 let ids = a.shown_connections()
                 let at = std.num.min<u64>(a.home_at, std.num.max<u64>(ids.len(), 1) - 1)
-                v.on_key(.Enter, ui.Mods {}, if at < ids.len() { .Connect(ids[at]) } else { .None })
-                v.on_key(.Down, ui.Mods {}, .HomeMove(1))
-                v.on_key(.Up, ui.Mods {}, .HomeMove(-1))
                 v.col("list", ui.Box { gap: 2.0 }) { mut v =>
-                    for i in 0..ids.len() { if a.profile(ids[i]) is .Some(p) { connection_row(mut v, a, p, i == at) } }
-                    if ids.is_empty() { words(mut v, "none", "No connection called ${find}", 12.5, ui.FACE_REGULAR, l.faint) }
+                    for i in 0..ids.len() { if a.profile(ids[i]) is .Some(p) { connection_row(mut v, a, p, i == at, std.num.min<f32>(a.w - side * 2.0, 600.0)) } }
+                    if ids.is_empty() { v.row("none", ui.Box { pad: ui.Insets.xy(S3, S2) }) { mut v => words(mut v, "text", "No connection called ${find}", BODY, ui.FACE_REGULAR, l.faint) } }
                 }
             }
         }
@@ -49,30 +50,34 @@ pub fn App.shown_connections(a: App) -> Vec<u64> {
     out
 }
 
-priv fn connection_row(mut v: ui.View<Msg>, a: App, p: Profile, on: bool) {
+priv fn connection_row(mut v: ui.View<Msg>, a: App, p: Profile, on: bool, w: f32) {
     let l: view Look = a.look
-    v.stack_ix(p.id, ui.Box { h: .Fixed { pt: 52.0 } }) { mut v =>
+    v.stack_ix(p.id, ui.Box { h: .Fixed { pt: 44.0 } }) { mut v =>
         let id = v.scope_id().child("open")
-        v.button_box("open", "Connect to ${p.label()}", .Fill, .Fill, v.style(ui.Style { font: face(0.0, 0), radius: 10.0, squircle: true, bg: .Some(if on { l.hush } else { ui.Color.clear() }), hover_bg: .Some(l.hush), pressed_bg: .Some(l.pick), pad: ui.Insets.zero(), focus_for: id }), .Connect(p.id))
+        v.button_box("open", "Connect to ${p.label()}", .Fill, .Fill, v.style(ui.Style { font: face(0.0, 0), radius: l.r3 * 0.75, squircle: true, bg: .Some(if on { l.hush } else { ui.Color.clear() }), hover_bg: .Some(l.hush), pressed_bg: .Some(l.pick), pad: ui.Insets.zero(), focus_for: id }), .Connect(p.id))
         let over = v.hover_within(v.scope_id())
-        v.row("over", ui.Box { h: .Fill, align: .Center, gap: 12.0, pad: ui.Insets { left: 9.0, top: 0.0, right: 9.0, bottom: 0.0 } }) { mut v =>
-            v.row("what", ui.Box { h: .Fill, align: .Center, gap: 12.0 }) { mut v =>
+        v.row("over", ui.Box { h: .Fill, align: .Center, gap: S3, pad: ui.Insets.xy(S3, 0.0) }) { mut v =>
+            v.row("what", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: S3 }) { mut v =>
                 v.decorative()
-                badge(mut v, l, "badge", p.engine, 34.0)
-                v.col("words", ui.Box { gap: 2.0 }) { mut v =>
-                    v.row("top", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
-                        words(mut v, "name", fit(mut v, p.label(), face(13.5, ui.FACE_MEDIUM), 330.0), 13.5, ui.FACE_MEDIUM, l.ink)
-                        stage_mark(mut v, l, p.stage)
-                        if p.read_only { mark(mut v, l, "only", "Read-only", l.dim) }
-                    }
-                    words(mut v, "place", fit_end(mut v, home_short(p.place()), face(12.0, ui.FACE_REGULAR), 480.0), 12.0, ui.FACE_REGULAR, l.dim)
+                badge(mut v, l, "badge", p.engine, 22.0)
+                let open = a.sessions.any { s => s.profile.id == p.id }
+                words(mut v, "name", fit(mut v, p.label(), face(14.0, ui.FACE_MEDIUM), w * 0.42), 14.0, ui.FACE_MEDIUM, l.ink)
+                if open { v.rect("live", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { bg: .Some(l.good), radius: 3.0 }) }) }
+                stage_mark(mut v, l, p.stage)
+                if p.read_only { mark(mut v, l, "only", "Read-only", l.dim) }
+                if !over {
+                    let used = v.measure_text(p.label(), face(14.0, ui.FACE_MEDIUM)) + (if p.stage is .None { 0.0 } else { 110.0 }) + (if p.read_only { 88.0 } else { 0.0 }) + 90.0
+                    let room = std.num.max<f32>(w - used, 0.0)
+                    if room > 60.0 { v.text_box("place", fit_end(mut v, home_short(p.place()), face(BODY, ui.FACE_REGULAR), room), .Fill, .Hug, v.style(ui.Style { font: ui.Font.aligned(BODY, ui.FACE_REGULAR, .Right), color: .Some(l.faint) })) }
                 }
             }
             if over {
-                knob(mut v, l, "edit", "Edit ${p.label()}", "slider.horizontal.3", 28.0, false, .Edit(p.id))
-                knob(mut v, l, "copy", "Duplicate ${p.label()}", "plus.square.on.square", 28.0, false, .Double(p.id))
-                knob(mut v, l, "remove", "Remove ${p.label()}", "trash", 28.0, false, .Forget(p.id))
-            } else if (a.sessions.any { s => s.profile.id == p.id }) { mark(mut v, l, "live", "Open", l.good) }
+                v.row("do", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                    knob(mut v, l, "edit", "Edit ${p.label()}", "slider.horizontal.3", CONTROL, false, .Edit(p.id))
+                    knob(mut v, l, "copy", "Duplicate ${p.label()}", "plus.square.on.square", CONTROL, false, .Double(p.id))
+                    knob(mut v, l, "remove", "Remove ${p.label()}", "trash", CONTROL, false, .Forget(p.id))
+                }
+            }
         }
     }
 }
@@ -88,15 +93,15 @@ pub fn home_short(path: str) -> str {
 /// Nothing saved yet: one field, and every engine to pick from.
 priv fn draw_first(mut v: ui.View<Msg>, a: App) {
     let l: view Look = a.look
-    v.scroll("first", ui.Box { h: .Fill, pad: ui.Insets { left: beside(a.w, 660.0), top: std.num.max<f32>((a.h - 520.0) * 0.5, TOP + 10.0), right: beside(a.w, 660.0), bottom: 30.0 } }) { mut v =>
-        v.col("body", ui.Box { gap: 22.0 }) { mut v =>
-            v.col("head", ui.Box { gap: 6.0 }) { mut v =>
-                v.text_box("title", "Open a database", .Fill, .Hug, v.style(ui.Style { font: face(24.0, ui.FACE_SEMIBOLD), color: .Some(l.ink) }))
+    let side = beside(a.w, 640.0)
+    v.scroll("first", ui.Box { h: .Fill, pad: ui.Insets { left: side, top: std.num.max<f32>((a.h - 440.0) * 0.5, TOP + S3), right: side, bottom: S5 } }) { mut v =>
+        v.col("body", ui.Box { gap: S5 }) { mut v =>
+            v.col("head", ui.Box { gap: S2, pad: ui.Insets.xy(S2, 0.0) }) { mut v =>
+                v.text_box("title", "Open a database", .Fill, .Hug, v.style(ui.Style { font: face(TITLE, ui.FACE_SEMIBOLD), color: .Some(l.ink) }))
                 v.describe_heading()
-                words_fill(mut v, "text", "Paste a URL, drop a file on the window, or pick what you have.", 13.0, ui.FACE_REGULAR, l.dim)
+                v.field("url", "Paste a URL, or drop a file here", a.home_text, ui.FieldSpec { h: .Fixed { pt: 36.0 }, style: v.style(ui.Style { pad: ui.Insets.xy(0.0, 7.5), ..bare_style(l, a.home_text, 16.0) }) }) { move t => if t.contains("://") { .Url(t) } else { .HomeText(t) } }
             }
-            v.field("url", "postgres://user@host/database", a.home_text, ui.FieldSpec { h: .Fixed { pt: 38.0 }, style: v.style(ui.Style { font: face(13.5, ui.FACE_REGULAR), pad: ui.Insets.xy(13.0, 10.0), radius: 10.0, ..field_style(l, a.home_text) }) }) { move t => if t.contains("://") { .Url(t) } else { .HomeText(t) } }
-            engine_grid(mut v, l, 4, |e| -> Msg { .Fresh(e) })
+            engine_grid(mut v, l, if a.w - side * 2.0 > 620.0 { 4 } else { 3 }, |e| -> Msg { .Fresh(e) })
         }
     }
 }
@@ -104,20 +109,20 @@ priv fn draw_first(mut v: ui.View<Msg>, a: App) {
 /// Every engine, a few to a row.
 pub fn engine_grid(mut v: ui.View<Msg>, l: Look, across: u64, pick: |Engine| -> Msg) {
     let all = engines()
-    v.col("engines", ui.Box { gap: 4.0 }) { mut v =>
+    v.col("engines", ui.Box { gap: 2.0 }) { mut v =>
         let i: u64 = 0
         while i < all.len() {
-            v.row_ix(i, ui.Box { gap: 4.0 }) { mut v =>
+            v.row_ix(i, ui.Box { gap: 2.0 }) { mut v =>
                 for k in i..i + across {
-                    if k >= all.len() { v.stack_ix(k, ui.Box { h: .Fixed { pt: 38.0 } }) { mut v => v.spacer("none", .Fill, .Fill) }; continue }
+                    if k >= all.len() { v.stack_ix(k, ui.Box { h: .Fixed { pt: 36.0 } }) { mut v => v.spacer("none", .Fill, .Fill) }; continue }
                     let e = all[k]
-                    v.stack_ix(k, ui.Box { h: .Fixed { pt: 38.0 } }) { mut v =>
+                    v.stack_ix(k, ui.Box { h: .Fixed { pt: 36.0 } }) { mut v =>
                         let id = v.scope_id().child("item")
-                        v.button_box("item", e.name(), .Fill, .Fill, v.style(ui.Style { font: face(0.0, 0), radius: 8.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hush), pressed_bg: .Some(l.pick), pad: ui.Insets.zero(), focus_for: id }), pick(e))
-                        v.row("over", ui.Box { h: .Fill, align: .Center, gap: 9.0, pad: ui.Insets.xy(7.0, 0.0) }) { mut v =>
+                        v.button_box("item", e.name(), .Fill, .Fill, v.style(ui.Style { font: face(0.0, 0), radius: l.r2, bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hush), pressed_bg: .Some(l.pick), pad: ui.Insets.zero(), focus_for: id }), pick(e))
+                        v.row("over", ui.Box { h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets.xy(S2, 0.0) }) { mut v =>
                             v.decorative()
-                            badge(mut v, l, "badge", e, 24.0)
-                            words(mut v, "name", e.name(), 12.5, ui.FACE_MEDIUM, l.ink)
+                            badge(mut v, l, "badge", e, 18.0)
+                            words(mut v, "name", e.name(), BODY, ui.FACE_REGULAR, l.ink)
                         }
                     }
                 }
@@ -134,23 +139,20 @@ pub fn draw_form(mut v: ui.View<Msg>, a: App, f: Form) {
     let p: view Profile = f.profile
     let t = p.engine.traits()
     sheet(mut v, l, "form", 500.0, a.h - 48.0, .Escape) { mut v =>
-        v.row("head", ui.Box { align: .Center, gap: 11.0, pad: ui.Insets { left: 22.0, top: 20.0, right: 18.0, bottom: 6.0 } }) { mut v =>
-            v.text_box("title", if p.id == 0 { "New connection" } else { "Edit connection" }, .Fill, .Hug, v.style(ui.Style { font: face(16.0, ui.FACE_SEMIBOLD), color: .Some(l.ink) }))
-            v.describe_heading()
-        }
-        v.scroll("body", ui.Box { h: .Hug, max_h: a.h - 190.0, gap: 9.0, pad: ui.Insets { left: 22.0, top: 8.0, right: 22.0, bottom: 14.0 } }) { mut v =>
+        v.row("head", ui.Box { pad: ui.Insets { left: S5, top: S5, right: S5, bottom: S2 } }) { mut v => sheet_title(mut v, l, if p.id == 0 { "New connection" } else { "Edit connection" }) }
+        v.scroll("body", ui.Box { h: .Hug, max_h: a.h - 190.0, gap: S2, pad: ui.Insets { left: S5, top: S2, right: S5, bottom: S4 } }) { mut v =>
             if p.id == 0 {
-                v.field("url", "Paste a URL to fill this in", f.url, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: v.style(ui.Style { pad: ui.Insets.xy(10.0, 8.0), radius: 8.0, ..field_style(l, f.url) }) }) { move s => .Url(s) }
-                v.spacer("gap", .Fill, .Fixed { pt: 4.0 })
+                v.field("url", "Paste a URL to fill this in", f.url, ui.FieldSpec { h: .Fixed { pt: CONTROL }, style: v.style(field_style(l, f.url)) }) { move s => .Url(s) }
+                v.spacer("gap", .Fill, .Fixed { pt: S1 })
             }
             labelled(mut v, l, "engine", "Type") { mut v =>
-                v.stack("pick", ui.Box { h: .Fixed { pt: 30.0 } }) { mut v =>
+                v.stack("pick", ui.Box { h: .Fixed { pt: CONTROL } }) { mut v =>
                     let id = v.scope_id().child("press")
-                    v.button_box("press", "${t.name}. Change", .Fill, .Fill, v.style(ui.Style { font: face(0.0, 0), radius: 7.0, bg: .Some(l.hush), hover_bg: .Some(l.pick), pad: ui.Insets.zero(), focus_for: id }), .ShowMenu(if a.menu is .Engine { .None } else { .Engine }))
-                    v.row("over", ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets { left: 6.0, top: 0.0, right: 9.0, bottom: 0.0 } }) { mut v =>
+                    v.button_box("press", "${t.name}. Change", .Fill, .Fill, v.style(ui.Style { font: face(0.0, 0), radius: l.r2, bg: .Some(l.hush), hover_bg: .Some(l.pick), pad: ui.Insets.zero(), focus_for: id }), .ShowMenu(if a.menu is .Engine { .None } else { .Engine }))
+                    v.row("over", ui.Box { h: .Fill, align: .Center, gap: S2, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
                         v.decorative()
-                        badge(mut v, l, "badge", p.engine, 20.0)
-                        words_fill(mut v, "name", t.name, 12.5, ui.FACE_MEDIUM, l.ink)
+                        badge(mut v, l, "badge", p.engine, 16.0)
+                        words_fill(mut v, "name", t.name, BODY, ui.FACE_REGULAR, l.ink)
                         glyph(mut v, "way", if a.menu is .Engine { "chevron.up" } else { "chevron.down" }, 9.0, l.faint)
                     }
                 }
@@ -167,12 +169,12 @@ pub fn draw_form(mut v: ui.View<Msg>, a: App, f: Form) {
             } else {
                 labelled(mut v, l, "host", host_word(p.engine)) { mut v =>
                     input(mut v, l, "text", host_hint(p.engine), p.host, |move s| -> Msg { .Fill(.Host, s) })
-                    if !(p.engine is .Snowflake | .BigQuery | .Dynamo) { v.field("port", "Port", f.port, ui.FieldSpec { w: .Fixed { pt: 72.0 }, h: .Fixed { pt: 28.0 }, style: v.style(field_style(l, f.port)) }) { move s => .Fill(.Port, s) } }
+                    if !(p.engine is .Snowflake | .BigQuery | .Dynamo) { v.field("port", "Port", f.port, ui.FieldSpec { w: .Fixed { pt: 72.0 }, h: .Fixed { pt: CONTROL }, style: v.style(field_style(l, f.port)) }) { move s => .Fill(.Port, s) } }
                 }
                 if !(p.engine is .LibSql | .BigQuery) { labelled(mut v, l, "user", user_word(p.engine)) { mut v => input(mut v, l, "text", if t.user.len() > 0 { t.user } else { "Optional" }, p.user, |move s| -> Msg { .Fill(.User, s) }) } }
                 labelled(mut v, l, "password", pass_word(p.engine)) { mut v =>
                     secret_field(mut v, l, if f.keep { "Unchanged" } else if p.engine is .BigQuery | .Snowflake { "A token, or the path of a key file" } else { "Optional" }, f.password, f.show, .Password)
-                    knob(mut v, l, "show", if f.show { "Hide passwords" } else { "Show passwords" }, if f.show { "eye.slash" } else { "eye" }, 28.0, false, .FormFlag(.Show))
+                    knob(mut v, l, "show", if f.show { "Hide passwords" } else { "Show passwords" }, if f.show { "eye.slash" } else { "eye" }, CONTROL, false, .FormFlag(.Show))
                 }
                 if !(p.engine is .LibSql) { labelled(mut v, l, "database", base_word(p.engine)) { mut v => input(mut v, l, "text", if t.database.len() > 0 { t.database } else { "Optional" }, p.database, |move s| -> Msg { .Fill(.Database, s) }) } }
                 if !t.web || p.engine is .ClickHouse | .Trino | .Surreal | .LibSql { labelled(mut v, l, "secure", "Encryption") { mut v =>
@@ -191,7 +193,7 @@ pub fn draw_form(mut v: ui.View<Msg>, a: App, f: Form) {
                 if p.tunnel.on {
                     labelled(mut v, l, "ssh-host", "SSH host") { mut v =>
                         input(mut v, l, "text", "bastion.example.com", p.tunnel.host, |move s| -> Msg { .Fill(.SshHost, s) })
-                        v.field("port", "Port", f.ssh_port, ui.FieldSpec { w: .Fixed { pt: 72.0 }, h: .Fixed { pt: 28.0 }, style: v.style(field_style(l, f.ssh_port)) }) { move s => .Fill(.SshPort, s) }
+                        v.field("port", "Port", f.ssh_port, ui.FieldSpec { w: .Fixed { pt: 72.0 }, h: .Fixed { pt: CONTROL }, style: v.style(field_style(l, f.ssh_port)) }) { move s => .Fill(.SshPort, s) }
                     }
                     labelled(mut v, l, "ssh-user", "SSH user") { mut v => input(mut v, l, "text", "From your ssh config", p.tunnel.user, |move s| -> Msg { .Fill(.SshUser, s) }) }
                     labelled(mut v, l, "ssh-key", "Key file") { mut v => input(mut v, l, "text", "From your ssh config or agent", p.tunnel.key, |move s| -> Msg { .Fill(.SshKey, s) }) }
@@ -200,14 +202,13 @@ pub fn draw_form(mut v: ui.View<Msg>, a: App, f: Form) {
                 labelled(mut v, l, "options", "Options") { mut v => input(mut v, l, "text", option_hint(p.engine), p.options, |move s| -> Msg { .Fill(.Options, s) }) }
             }
         }
-        line_across(mut v, l, "rule")
-        v.row("foot", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets { left: 22.0, top: 12.0, right: 16.0, bottom: 14.0 } }) { mut v =>
+        v.row("foot", ui.Box { align: .Center, gap: S2, pad: ui.Insets { left: S5, top: S3, right: S5, bottom: S5 } }) { mut v =>
             v.col("said", ui.Box { gap: 2.0 }) { mut v =>
                 if f.testing { words_fill(mut v, "wait", "Connecting…", 12.0, ui.FACE_REGULAR, l.dim) }
                 else if f.fault is .Some(x) { words_fill(mut v, "bad", x.text, 12.0, ui.FACE_MEDIUM, l.bad); if x.hint.len() > 0 { words_fill(mut v, "hint", x.hint, 11.5, ui.FACE_REGULAR, l.dim) } }
                 else if f.tried is .Some(g) { mark(mut v, l, "good", "Works: ${g}", l.good) }
             }
-            press(mut v, l, "test", "Test", .Soft, .FormTest)
+            press(mut v, l, "test", "Test", .Bare, .FormTest)
             press(mut v, l, "save", "Save", .Soft, .FormSave)
             press(mut v, l, "go", "Connect", .Main, .FormGo)
         }
@@ -215,7 +216,7 @@ pub fn draw_form(mut v: ui.View<Msg>, a: App, f: Form) {
 }
 
 priv fn secret_field(mut v: ui.View<Msg>, l: Look, hint: str, value: str, show: bool, b: Blank) {
-    v.field("text", hint, if show { value.clone() } else { masked(value) }, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: v.style(field_style(l, value)) }) { move s => .Fill(b, s) }
+    v.field("text", hint, if show { value.clone() } else { masked(value) }, ui.FieldSpec { h: .Fixed { pt: CONTROL }, style: v.style(field_style(l, value)) }) { move s => .Fill(b, s) }
 }
 
 priv fn host_word(e: Engine) -> str { match e { .Snowflake => "Account", .BigQuery => "Endpoint", .Dynamo => "Endpoint", _ => "Host" } }

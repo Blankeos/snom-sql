@@ -57,29 +57,29 @@ pub struct Traits {
 
 pub fn Engine.traits(e: Engine) -> Traits {
     match e {
-        .Postgres => Traits { id: "postgres", name: "PostgreSQL", speech: .Pg, port: 5432, mark: "Pg", tint: 0x4F86B8, schemas: true, user: "postgres", database: "postgres" }
-        .Cockroach => Traits { id: "cockroach", name: "CockroachDB", speech: .Pg, port: 26257, mark: "Cr", tint: 0x7C6BD6, schemas: true, user: "root", database: "defaultdb" }
+        .Postgres => Traits { id: "postgres", name: "PostgreSQL", speech: .Pg, port: 5432, mark: "Pg", tint: 0x4169E1, schemas: true, user: "postgres", database: "postgres" }
+        .Cockroach => Traits { id: "cockroach", name: "CockroachDB", speech: .Pg, port: 26257, mark: "Cr", tint: 0x6933FF, schemas: true, user: "root", database: "defaultdb" }
         .Redshift => Traits { id: "redshift", name: "Amazon Redshift", speech: .Pg, port: 5439, mark: "Rs", tint: 0x8A6FC9, schemas: true, user: "awsuser", database: "dev" }
         .Greengage => Traits { id: "greengage", name: "Greengage", speech: .Pg, port: 5432, mark: "Gg", tint: 0x5BA57A, schemas: true, user: "gpadmin", database: "postgres" }
-        .MySql => Traits { id: "mysql", name: "MySQL", speech: .MySql, port: 3306, mark: "My", tint: 0x3F8FA8, user: "root" }
-        .MariaDb => Traits { id: "mariadb", name: "MariaDB", speech: .MySql, port: 3306, mark: "Ma", tint: 0xA9784F, user: "root" }
-        .TiDb => Traits { id: "tidb", name: "TiDB", speech: .MySql, port: 4000, mark: "Ti", tint: 0xCB5A5E, user: "root" }
-        .Sqlite => Traits { id: "sqlite", name: "SQLite", speech: .Sqlite, mark: "Sq", tint: 0x5B9BD0, file: true, databases: false }
-        .LibSql => Traits { id: "libsql", name: "libSQL / Turso", speech: .Hrana, port: 443, mark: "Li", tint: 0x4FB79A, web: true, databases: false }
-        .DuckDb => Traits { id: "duckdb", name: "DuckDB", speech: .Duck, mark: "Dk", tint: 0xC9A227, file: true, databases: false, schemas: true }
-        .ClickHouse => Traits { id: "clickhouse", name: "ClickHouse", speech: .Click, port: 8123, mark: "Ch", tint: 0xC9A92E, web: true, transactions: false, user: "default", database: "default" }
-        .Mongo => Traits { id: "mongodb", name: "MongoDB", speech: .Mongo, port: 27017, mark: "Mo", tint: 0x55A35A, sql: false, transactions: false, alters: false, database: "test" }
+        .MySql => Traits { id: "mysql", name: "MySQL", speech: .MySql, port: 3306, mark: "My", tint: 0x4479A1, user: "root" }
+        .MariaDb => Traits { id: "mariadb", name: "MariaDB", speech: .MySql, port: 3306, mark: "Ma", tint: 0xC0765A, user: "root" }
+        .TiDb => Traits { id: "tidb", name: "TiDB", speech: .MySql, port: 4000, mark: "Ti", tint: 0xDC150B, user: "root" }
+        .Sqlite => Traits { id: "sqlite", name: "SQLite", speech: .Sqlite, mark: "Sq", tint: 0x3D8FCB, file: true, databases: false }
+        .LibSql => Traits { id: "libsql", name: "libSQL / Turso", speech: .Hrana, port: 443, mark: "Li", tint: 0x2FBFA5, web: true, databases: false }
+        .DuckDb => Traits { id: "duckdb", name: "DuckDB", speech: .Duck, mark: "Dk", tint: 0xE3B900, file: true, databases: false, schemas: true }
+        .ClickHouse => Traits { id: "clickhouse", name: "ClickHouse", speech: .Click, port: 8123, mark: "Ch", tint: 0xEFB700, web: true, transactions: false, user: "default", database: "default" }
+        .Mongo => Traits { id: "mongodb", name: "MongoDB", speech: .Mongo, port: 27017, mark: "Mo", tint: 0x47A248, sql: false, transactions: false, alters: false, database: "test" }
         .SqlServer => Traits { id: "sqlserver", name: "SQL Server", speech: .Tds, port: 1433, mark: "Ms", tint: 0xC4605C, schemas: true, user: "sa", database: "master" }
-        .Redis => Traits { id: "redis", name: "Redis", speech: .Redis, port: 6379, mark: "Re", tint: 0xCF5B4E, sql: false, transactions: false, alters: false, database: "0" }
-        .Cassandra => Traits { id: "cassandra", name: "Cassandra", speech: .Cql, port: 9042, mark: "Ca", tint: 0x5E9FC4, transactions: false, user: "cassandra" }
-        .Scylla => Traits { id: "scylla", name: "ScyllaDB", speech: .Cql, port: 9042, mark: "Sc", tint: 0x4FA3B5, transactions: false, user: "cassandra" }
+        .Redis => Traits { id: "redis", name: "Redis", speech: .Redis, port: 6379, mark: "Re", tint: 0xFF4438, sql: false, transactions: false, alters: false, database: "0" }
+        .Cassandra => Traits { id: "cassandra", name: "Cassandra", speech: .Cql, port: 9042, mark: "Ca", tint: 0x1287B1, transactions: false, user: "cassandra" }
+        .Scylla => Traits { id: "scylla", name: "ScyllaDB", speech: .Cql, port: 9042, mark: "Sc", tint: 0x3FA9BC, transactions: false, user: "cassandra" }
         .Firebird => Traits { id: "firebird", name: "Firebird", speech: .Fire, port: 3050, mark: "Fb", tint: 0xD07B3F, databases: false, user: "SYSDBA" }
         .Oracle => Traits { id: "oracle", name: "Oracle", speech: .Oracle, port: 1521, mark: "Or", tint: 0xC25548, schemas: true, databases: false, user: "system", database: "FREEPDB1" }
-        .Trino => Traits { id: "trino", name: "Trino", speech: .Trino, port: 8080, mark: "Tr", tint: 0xB55AA0, web: true, schemas: true, edits: false, transactions: false, alters: false, user: "trino" }
-        .Surreal => Traits { id: "surrealdb", name: "SurrealDB", speech: .Surreal, port: 8000, mark: "Su", tint: 0xC44F9B, web: true, transactions: true, alters: false, user: "root", database: "test/test" }
+        .Trino => Traits { id: "trino", name: "Trino", speech: .Trino, port: 8080, mark: "Tr", tint: 0xDD00A1, web: true, schemas: true, edits: false, transactions: false, alters: false, user: "trino" }
+        .Surreal => Traits { id: "surrealdb", name: "SurrealDB", speech: .Surreal, port: 8000, mark: "Su", tint: 0xFF00A0, web: true, transactions: true, alters: false, user: "root", database: "test/test" }
         .Dynamo => Traits { id: "dynamodb", name: "DynamoDB", speech: .Dynamo, port: 443, mark: "Dy", tint: 0x5673C8, web: true, databases: false, transactions: true, alters: false, database: "us-east-1" }
-        .Snowflake => Traits { id: "snowflake", name: "Snowflake", speech: .Snow, port: 443, mark: "Sf", tint: 0x4DAAD0, web: true, schemas: true, transactions: false }
-        .BigQuery => Traits { id: "bigquery", name: "BigQuery", speech: .Big, port: 443, mark: "Bq", tint: 0x5B87D6, web: true, schemas: true, databases: false, transactions: false }
+        .Snowflake => Traits { id: "snowflake", name: "Snowflake", speech: .Snow, port: 443, mark: "Sf", tint: 0x29B5E8, web: true, schemas: true, transactions: false }
+        .BigQuery => Traits { id: "bigquery", name: "BigQuery", speech: .Big, port: 443, mark: "Bq", tint: 0x669DF6, web: true, schemas: true, databases: false, transactions: false }
     }
 }
 

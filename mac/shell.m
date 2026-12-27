@@ -73,6 +73,11 @@ void snom_reveal(const uint8_t *s, size_t n) {
     [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:text(s, n)]]];
 }
 
+/// Opens a text file in whatever this person edits text with.
+void snom_open_text(const uint8_t *s, size_t n) {
+    [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:text(s, n)]];
+}
+
 // ---- Panels
 
 size_t snom_pick_file(uint8_t *out, size_t cap) {

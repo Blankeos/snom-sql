@@ -4,45 +4,46 @@ namespace snom
 pub fn draw_side(mut v: ui.View<Msg>, a: App, w: f32) {
     let l: view Look = a.look
     let s: view Session = a.sessions[a.here]
-    v.col("side", ui.Box { w: .Fixed { pt: w }, h: .Fill, pad: ui.Insets { left: 8.0, top: TOP, right: 8.0, bottom: 0.0 } }) { mut v =>
-        v.row("who", ui.Box { h: .Fixed { pt: 38.0 }, align: .Center, gap: 2.0 }) { mut v =>
-            v.stack("pick", ui.Box { h: .Fixed { pt: 32.0 } }) { mut v =>
-                let id = v.scope_id().child("press")
-                v.button_box("press", "${s.profile.label()}. Switch connection", .Fill, .Fill, v.style(ui.Style { font: face(0.0, 0), radius: 8.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hush), pressed_bg: .Some(l.pick), pad: ui.Insets.zero(), focus_for: id }), .ShowMenu(.Session))
-                v.row("over", ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets { left: 5.0, top: 0.0, right: 7.0, bottom: 0.0 } }) { mut v =>
-                    v.decorative()
-                    badge(mut v, l, "badge", s.profile.engine, 22.0)
-                    words_fill(mut v, "name", fit(mut v, s.profile.label(), face(13.0, ui.FACE_SEMIBOLD), w - 88.0), 13.0, ui.FACE_SEMIBOLD, l.ink)
-                    glyph(mut v, "way", "chevron.up.chevron.down", 9.0, l.faint)
-                }
+    v.col("side", ui.Box { w: .Fixed { pt: w }, h: .Fill, pad: ui.Insets.xy(S2, 0.0) }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed { pt: TOP }, align: .Center, justify: .End }) { mut v => knob(mut v, l, "side", "Hide the sidebar", "sidebar.left", CONTROL, false, .Do(.SideBar)) }
+        v.stack("who", ui.Box { h: .Fixed { pt: 36.0 } }) { mut v =>
+            let id = v.scope_id().child("press")
+            v.button_box("press", "${s.profile.label()}. Switch connection", .Fill, .Fill, v.style(ui.Style { font: face(0.0, 0), radius: l.r2, bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hush), pressed_bg: .Some(l.pick), pad: ui.Insets.zero(), focus_for: id }), .ShowMenu(.Session))
+            let over = v.hover_within(v.scope_id())
+            v.row("over", ui.Box { h: .Fill, align: .Center, gap: S2, pad: ui.Insets.xy(S2, 0.0) }) { mut v =>
+                v.decorative()
+                badge(mut v, l, "badge", s.profile.engine, 18.0)
+                words_fill(mut v, "name", fit(mut v, s.profile.label(), face(BODY, ui.FACE_SEMIBOLD), w - 88.0), BODY, ui.FACE_SEMIBOLD, l.ink)
+                glyph(mut v, "way", "chevron.up.chevron.down", 9.0, if over { l.dim } else { l.faint })
             }
         }
-        v.row("find", ui.Box { h: .Fixed { pt: 38.0 }, align: .Center }) { mut v =>
-            input(mut v, l, "text", "Search ${if s.listed { "${grouped(s.things.len())} " } else { "" }}${things_word(s.profile.engine, if s.listed { s.things.len() } else { 0 })}", s.find, |move t| -> Msg { .SideText(t) })
+        v.row("find", ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: S2, pad: ui.Insets { left: 10.0, top: 0.0, right: S2, bottom: 0.0 } }) { mut v =>
+            glyph(mut v, "sign", "magnifyingglass", 11.0, l.faint)
+            v.field("text", "Search", s.find, ui.FieldSpec { h: .Fixed { pt: CONTROL }, style: v.style(bare_style(l, s.find, BODY)) }) { move t => .SideText(t) }
             v.on_key(.Down, ui.Mods {}, .SideMove(1))
             v.on_key(.Up, ui.Mods {}, .SideMove(-1))
             v.on_key(.Enter, ui.Mods {}, .SideGo)
         }
-        v.spacer("gap", .Fill, .Fixed { pt: 6.0 })
-        side_list(mut v, a, s, w - 16.0)
-        v.row("foot", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: 2.0 }) { mut v =>
+        v.spacer("gap", .Fill, .Fixed { pt: SIDE_HEAD - 72.0 })
+        side_list(mut v, a, s, w - S2 * 2.0)
+        v.row("foot", ui.Box { h: .Fixed { pt: FOOT }, align: .Center, gap: 2.0 }) { mut v =>
             let what = if s.link is .Opening { "Connecting…" } else if s.link is .Down { "Disconnected" } else if s.databases.len() > 1 { s.profile.database.clone() } else { s.greeting.clone() }
             if s.databases.len() > 1 && s.link is .Up {
-                v.stack("base", ui.Box { h: .Fixed { pt: 26.0 } }) { mut v =>
+                v.stack("base", ui.Box { h: .Fixed { pt: CONTROL } }) { mut v =>
                     let id = v.scope_id().child("press")
-                    v.button_box("press", "Database ${what}. Switch", .Fill, .Fill, v.style(ui.Style { font: face(0.0, 0), radius: 7.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hush), pad: ui.Insets.zero(), focus_for: id }), .ShowMenu(.Database))
-                    v.row("over", ui.Box { h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                    v.button_box("press", "Database ${what}. Switch", .Fill, .Fill, v.style(ui.Style { font: face(0.0, 0), radius: l.r2, bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hush), pad: ui.Insets.zero(), focus_for: id }), .ShowMenu(.Database))
+                    v.row("over", ui.Box { h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets.xy(S2, 0.0) }) { mut v =>
                         v.decorative()
-                        glyph(mut v, "sign", "cylinder.split.1x2", 10.5, l.dim)
-                        words(mut v, "name", fit(mut v, if what.len() > 0 { what } else { "No database" }, face(12.0, ui.FACE_MEDIUM), w - 116.0), 12.0, ui.FACE_MEDIUM, l.dim)
+                        words(mut v, "name", fit(mut v, if what.len() > 0 { what } else { "No database" }, face(12.0, ui.FACE_REGULAR), w - 84.0), 12.0, ui.FACE_REGULAR, l.dim)
                         glyph(mut v, "way", "chevron.up.chevron.down", 8.0, l.faint)
                     }
                 }
-            } else { v.row("said", ui.Box { pad: ui.Insets.xy(8.0, 0.0) }) { mut v => words(mut v, "text", fit(mut v, what, face(11.5, ui.FACE_REGULAR), w - 90.0), 11.5, ui.FACE_REGULAR, l.faint) } }
-            knob(mut v, l, "again", "Reload", "arrow.clockwise", 26.0, false, .Do(.Reload))
-            knob(mut v, l, "prefs", "Settings", "gearshape", 26.0, false, .Do(.Settings))
+            } else { v.row("said", ui.Box { pad: ui.Insets.xy(S2, 0.0) }) { mut v => words(mut v, "text", fit(mut v, what, face(12.0, ui.FACE_REGULAR), w - 72.0), 12.0, ui.FACE_REGULAR, l.faint) } }
+            knob(mut v, l, "prefs", "Settings", "gearshape", CONTROL, false, .Do(.Settings))
         }
     }
+    // Where the lists and the work have one colour, a line keeps them apart.
+    if contrast(l.paper, l.card) < 1.02 { v.row("seam", ui.Box { h: .Fill, pad: ui.Insets { left: w - 1.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => v.decorative(); line_down(mut v, l, "line") } }
     // The edge can be dragged.
     v.row("edge", ui.Box { h: .Fill, pad: ui.Insets { left: w - 3.0, top: TOP, right: 0.0, bottom: 0.0 } }) { mut v =>
         v.rect("grip", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
@@ -71,7 +72,7 @@ priv fn side_list(mut v: ui.View<Msg>, a: App, s: Session, w: f32) {
     v.stack("list", ui.Box { h: .Fixed { pt: h }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
         if all.is_empty() {
             let text = if !s.listed { if s.link is .Up { "Loading…" } else { "" } } else if finding { "Nothing called ${s.find.trim()}" } else { "Nothing here yet" }
-            v.col("none", ui.Box { pad: ui.Insets.xy(8.0, 6.0) }) { mut v => words_fill(mut v, "text", text, 12.0, ui.FACE_REGULAR, l.faint) }
+            v.col("none", ui.Box { pad: ui.Insets.xy(8.0, 6.0) }) { mut v => words_fill(mut v, "text", text, BODY, ui.FACE_REGULAR, l.faint) }
             return
         }
         v.row("shift", ui.Box { h: .Fixed { pt: tall - dy }, align: .End }) { mut v =>
@@ -81,12 +82,12 @@ priv fn side_list(mut v: ui.View<Msg>, a: App, s: Session, w: f32) {
                         .Schema { name, shut, count } => {
                             v.stack_ix(r, ui.Box { h: .Fixed { pt: SIDE_ROW } }) { mut v =>
                                 let id = v.scope_id().child("item")
-                                v.button_box("item", "${name}, ${count}", .Fill, .Fill, v.style(ui.Style { font: face(0.0, 0), radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hush), pad: ui.Insets.zero(), focus_for: id }), .Schema(name.clone()))
-                                v.row("over", ui.Box { h: .Fill, align: .Center, gap: 5.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                                v.button_box("item", "${name}, ${count}", .Fill, .Fill, v.style(ui.Style { font: face(0.0, 0), radius: l.r2, bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hush), pad: ui.Insets.zero(), focus_for: id }), .Schema(name.clone()))
+                                v.row("over", ui.Box { h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets.xy(S2, 0.0) }) { mut v =>
                                     v.decorative()
-                                    glyph(mut v, "way", if shut { "chevron.right" } else { "chevron.down" }, 7.5, l.faint)
-                                    words_fill(mut v, "name", if name.len() > 0 { fit(mut v, name, face(11.5, ui.FACE_SEMIBOLD), w - 66.0) } else { "Everything else" }, 11.5, ui.FACE_SEMIBOLD, l.dim)
-                                    if shut { words(mut v, "count", grouped(count), 11.0, ui.FACE_REGULAR, l.faint) }
+                                    words_fill(mut v, "name", if name.len() > 0 { fit(mut v, name, face(12.0, ui.FACE_REGULAR), w - 76.0) } else { "Everything else" }, 12.0, ui.FACE_REGULAR, l.faint)
+                                    if shut { words(mut v, "count", grouped(count), 12.0, ui.FACE_REGULAR, l.faint) }
+                                    glyph(mut v, "way", if shut { "chevron.right" } else { "chevron.down" }, 8.0, l.faint)
                                 }
                             }
                         }
@@ -94,18 +95,20 @@ priv fn side_list(mut v: ui.View<Msg>, a: App, s: Session, w: f32) {
                             let t: view Thing = s.things[ix]
                             let on = open == shape_key(t)
                             let at = finding && r == s.line
-                            let deep: f32 = if finding || !s.profile.engine.traits().schemas && t.schema.len() == 0 { 7.0 } else { 18.0 }
+                            let deep: f32 = if finding || !s.profile.engine.traits().schemas && t.schema.len() == 0 { S2 } else { S2 }
                             v.stack_ix(r, ui.Box { h: .Fixed { pt: SIDE_ROW } }) { mut v =>
                                 let id = v.scope_id().child("item")
-                                v.button_box("item", t.name, .Fill, .Fill, v.style(ui.Style { font: face(0.0, 0), radius: 6.0, bg: .Some(if on { l.pick } else if at { l.hush } else { ui.Color.clear() }), hover_bg: .Some(if on { l.pick } else { l.hush }), pad: ui.Insets.zero(), focus_for: id }), .OpenThing(ix))
+                                v.button_box("item", t.name, .Fill, .Fill, v.style(ui.Style { font: face(0.0, 0), radius: l.r2, bg: .Some(if on { l.pick } else if at { l.hush } else { ui.Color.clear() }), hover_bg: .Some(if on { l.pick } else { l.hush }), pad: ui.Insets.zero(), focus_for: id }), .OpenThing(ix))
                                 let over = v.hover_within(v.scope_id())
-                                v.row("over", ui.Box { h: .Fill, align: .Center, gap: 7.0, pad: ui.Insets { left: deep, top: 0.0, right: 7.0, bottom: 0.0 } }) { mut v =>
+                                v.row("over", ui.Box { h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets.xy(deep, 0.0) }) { mut v =>
                                     v.decorative()
-                                    glyph(mut v, "kind", thing_sign(t.sort), 10.0, if on { l.accent } else { l.faint })
                                     let note = if finding && t.schema.len() > 0 { t.schema.clone() } else if over { if t.about is .Some(n) { "~${short_count(n)}" } else { "" } } else { "" }
-                                    let nw = if note.len() > 0 { v.measure_text(note, face(11.0, ui.FACE_REGULAR)) + 10.0 } else { 0.0 }
-                                    words_fill(mut v, "name", fit(mut v, t.name, face(12.5, ui.FACE_REGULAR), w - deep - 32.0 - nw), 12.5, ui.FACE_REGULAR, if on { l.ink } else { ui.Color.over_srgb(l.dim, l.ink, 0.5) })
-                                    if note.len() > 0 { words(mut v, "note", note, 11.0, ui.FACE_REGULAR, l.faint) }
+                                    let nw = if note.len() > 0 { v.measure_text(note, face(12.0, ui.FACE_REGULAR)) + 6.0 } else { 0.0 }
+                                    let odd = !(t.sort is .Table | .Collection | .Key)
+                                    words_fill(mut v, "name", fit(mut v, t.name, face(BODY, ui.FACE_REGULAR), w - deep * 2.0 - 4.0 - nw - (if odd { 20.0 } else { 0.0 })), BODY, ui.FACE_REGULAR, if on { l.ink } else { ui.Color.over_srgb(l.dim, l.ink, 0.5) })
+                                    if note.len() > 0 { words(mut v, "note", note, 12.0, ui.FACE_REGULAR, l.faint) }
+                                    // Most things are tables, so only what is not says so.
+                                    if odd { glyph(mut v, "kind", thing_sign(t.sort), 10.0, l.faint) }
                                 }
                             }
                             v.on_input { move e => if e.kind is .Down { button, .. } && !(button is .Left) { .Send(.ThingMenu(ix, e.rect.x + e.x, e.rect.y + e.y)) } else { .Pass } }

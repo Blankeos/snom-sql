@@ -24,8 +24,8 @@ pub struct Grid {
     h: f32 = 400.0
 }
 
-pub const ROW: f32 = 26.0
-pub const HEAD: f32 = 30.0
+pub const ROW: f32 = 28.0
+pub const HEAD: f32 = 32.0
 pub const GUTTER: f32 = 50.0
 
 // ---- Tabs
@@ -151,7 +151,7 @@ pub struct Form {
 pub enum Blank { Url, Name, Host, Port, User, Password, Database, Path, Options, SshHost, SshPort, SshUser, SshKey, SshPassword }
 
 @derive(Copy, Eq, Show)
-pub enum Hunt { Commands, Tables, History }
+pub enum Hunt { Commands, Tables, History, Themes }
 
 pub struct Palette { hunt: Hunt = .Commands, text: str = "", at: u64 = 0, sy: f64 = 0.0 }
 
@@ -161,7 +161,7 @@ pub struct Offer { name: str, note: str = "", keys: str = "", act: Act }
 
 @derive(Eq, Show)
 pub enum Act {
-    None, NewQuery, NewConnection, Home, Settings, Keys, History, Tables, Export, Import, Reload, SideBar, Details, Vim, Shade, CloseTab, Disconnect, Run, RunAll, Save, Format, Ask, Helper
+    None, NewQuery, NewConnection, Home, Settings, Keys, History, Tables, Export, Import, Reload, SideBar, Details, Vim, Shade, System, Themes, NewTheme, AddRow, Filter, Show { side: Side }, CloseTab, Disconnect, Run, RunAll, Save, Format, Ask, Helper
     Look { id: str }, Open { ix: u64 }, Structure { ix: u64 }, Past { ix: u64 }, Kept { id: u64 }, Connect { id: u64 }, Session { ix: u64 }, Database { name: str }
 }
 
@@ -193,7 +193,7 @@ pub enum Sheet {
 }
 
 @derive(Eq, Show)
-pub enum Menu { None, Column { filter: u64, x: f32, y: f32 }, Op { filter: u64, x: f32, y: f32 }, Session, Database, Engine, Thing { ix: u64, x: f32, y: f32 }, Cell { x: f32, y: f32 }, MapTo { col: u64, x: f32, y: f32 } }
+pub enum Menu { None, More, Column { filter: u64, x: f32, y: f32 }, Op { filter: u64, x: f32, y: f32 }, Session, Database, Engine, Thing { ix: u64, x: f32, y: f32 }, Cell { x: f32, y: f32 }, MapTo { col: u64, x: f32, y: f32 } }
 
 @derive(Copy, Eq, Show)
 pub enum PasteTo { Editor, Grid }
@@ -205,7 +205,7 @@ pub enum Need {
     Job { lane: u64, job: u64 }, Stop { lane: u64 }
     SaveSettings, SaveProfiles, SaveKept, SavePast, SaveDesks
     PickFile, ImportFile, ExportFile { name: str }, DatabaseFile
-    Secret { name: str, text: str }, Connect { id: u64 }, Test, Errand, Title { text: str }, Shade, OpenUrl { url: str }, Reveal { path: str }, Quit
+    Secret { name: str, text: str }, Connect { id: u64 }, Test, Errand, Title { text: str }, Shade, NewTheme, OpenUrl { url: str }, Reveal { path: str }, Quit
 }
 
 @derive(Copy, Eq, Show)
@@ -236,11 +236,15 @@ pub enum Msg {
 }
 
 @derive(Eq, Show)
-pub enum Pref { Shade(Shade), Light(str), Dark(str), Vim, Size(f64), Limit(u64), Guard, History, ClearHistory }
+pub enum Pref { Shade(Shade), Theme(str), Vim, Size(f64), Limit(u64), Guard, History, ClearHistory }
 
 pub struct App {
     store: Store
     look: Look
+    /// The themes somebody made.
+    wardrobe: Wardrobe = Wardrobe {}
+    /// The theme asked for when `look` was put on.
+    worn: str = ""
     w: f32 = 1200.0
     h: f32 = 760.0
     /// Nanoseconds since the app began, and seconds since 1970.

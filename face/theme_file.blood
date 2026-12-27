@@ -1,0 +1,132 @@
+/// Themes people make themselves: a small text file with a few colours in it. docs/themes.md says how.
+namespace snom
+
+priv fn known() -> Vec<str> { ["name", "corners", "background", "text", "accent", "sidebar", "number", "string", "time", "keyword", "good", "warning", "danger"] }
+
+/// `#1B6E8C`, or `#18C` for short.
+pub fn read_colour(text: str) -> Option<u32> {
+    let t = if text.starts_with("#") { text[1..text.len()].clone() } else { text.clone() }
+    if t.len() != 6 && t.len() != 3 { return .None }
+    let n: u32 = 0
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        let d: u32 = if b >= '0' && b <= '9' { (b - '0').to_u32() } else if b >= 'a' && b <= 'f' { (b - 'a').to_u32() + 10 } else if b >= 'A' && b <= 'F' { (b - 'A').to_u32() + 10 } else { return .None }
+        n = n * 16 + d
+        if t.len() == 3 { n = n * 16 + d }
+    }
+    .Some(n)
+}
+
+priv fn colour_word(n: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = "#"
+    for i in 0..6u32 { out.push_byte(digits.byte(((n >> (20 - i * 4)) & 15).to_u64())) }
+    out
+}
+
+/// The colours of one side while they are being read.
+priv struct Half { at: u64 = 0, seen: Vec<(str, u32)> = [] }
+
+priv fn Half.get(h: Half, k: str) -> Option<u32> {
+    let got: Option<u32> = .None
+    for x in h.seen { if x.0 == k { got = .Some(x.1) } }
+    got
+}
+
+priv fn Half.side(h: Half, which: str) -> Result<Side2, str> {
+    let what = if which.len() > 0 { "The ${which} side" } else { "The theme" }
+    for k in ["background", "text", "accent"] { if h.get(k) is .None { return .Err("${what} has no ${k}") } }
+    let s = Side2 { background: h.get("background") ?? 0, text: h.get("text") ?? 0, accent: h.get("accent") ?? 0, sidebar: h.get("sidebar"), number: h.get("number"), string: h.get("string"), time: h.get("time"), keyword: h.get("keyword"), good: h.get("good"), warning: h.get("warning"), danger: h.get("danger") }
+    let ink = ui.Color.from_rgb(s.text, 1.0)
+    for g in [(s.background, "background"), (s.sidebar ?? s.background, "sidebar")] {
+        let c = contrast(ink, ui.Color.from_rgb(g.0, 1.0))
+        if c < 6.5 { return .Err("${what}'s text is hard to read on its ${g.1}. Take them further apart") }
+    }
+    .Ok(s)
+}
+
+/// Reads a theme. `file` names it when it does not name itself. What is wrong is said with its line.
+pub fn read_theme(file: str, text: str) -> Result<Theme2, str> {
+    let base = if file.ends_with(".txt") { file[0..file.len() - 4].clone() } else { file.clone() }
+    let t = Theme2 { id: "own/${base}", name: base.clone(), file: file.clone() }
+    let (day, night, one) = (Half {}, Half {}, Half {})
+    let at: u8 = 0
+    let n: u64 = 0
+    for raw in text.split("\n") {
+        n += 1
+        let line = raw.trim().clone()
+        if line.len() == 0 || line.starts_with("#") { continue }
+        let low = std.text.ascii_lower_str(line).clone()
+        match low { "light" | "light:" | "[light]" => { at = 1; day.at = n; continue }, "dark" | "dark:" | "[dark]" => { at = 2; night.at = n; continue }, _ => {} }
+        let .Some((k, v)) = cut_at(line, ":") else { return .Err("Line ${n}: write a name, a colon and a colour, like accent: #1B6E8C") }
+        let key = std.text.ascii_lower_str(k.trim()).clone()
+        let value = v.trim().clone()
+        if !(known().any { x => x == key }) {
+            let near = ""
+            for x in known() { if key.len() > 1 && x.starts_with(key[0..key.floor_char_boundary(2)]) { near = x.clone() } }
+            return .Err("Line ${n}: nothing here is called \"${key}\"${if near.len() > 0 { ". Did you mean ${near}?" } else { "" }}")
+        }
+        if key == "name" { if value.len() > 0 { t.name = value }; continue }
+        if key == "corners" {
+            t.round = match std.text.ascii_lower_str(value) { "square" => 0.0, "small" => 0.5, "usual" => 1.0, "round" => 1.5, _ => return .Err("Line ${n}: corners are square, small, usual or round") }
+            continue
+        }
+        let .Some(c) = read_colour(value) else { return .Err("Line ${n}: \"${value}\" is not a colour. Write it like #1B6E8C") }
+        if at == 1 { day.seen.push((key, c)) } else if at == 2 { night.seen.push((key, c)) } else { one.seen.push((key, c)) }
+    }
+    if day.at == 0 && night.at == 0 {
+        // One set of colours, for day and night alike.
+        match one.side("") { .Ok(s) => { t.light = .Some(s) }, .Err(why) => return .Err(why) }
+        return .Ok(t)
+    }
+    // Colours before the first side belong to both.
+    if day.at > 0 { for x in one.seen { if day.get(x.0) is .None { day.seen.push((x.0.clone(), x.1)) } }; match day.side("light") { .Ok(s) => { t.light = .Some(s) }, .Err(why) => return .Err(why) } }
+    if night.at > 0 { for x in one.seen { if night.get(x.0) is .None { night.seen.push((x.0.clone(), x.1)) } }; match night.side("dark") { .Ok(s) => { t.dark = .Some(s) }, .Err(why) => return .Err(why) } }
+    .Ok(t)
+}
+
+/// A theme as a file, to start a new one from.
+pub fn write_theme(t: Theme2, name: str) -> str {
+    let out = "# A theme for snom-sql. Save the file and the app follows along.\n# Only background, text and accent are needed. More, if you like:\n# sidebar, number, string, time, keyword, good, warning, danger\n\nname: ${name}\n# square, small, usual or round\ncorners: usual\n"
+    for x in [("light", t.light.clone()), ("dark", t.dark.clone())] {
+        if x.1 is .Some(s) {
+            out.push("\n${x.0}\n  background: ${colour_word(s.background)}\n  sidebar: ${colour_word(s.sidebar ?? s.background)}\n  text: ${colour_word(s.text)}\n  accent: ${colour_word(s.accent)}\n")
+            for y in [("number", s.number), ("string", s.string), ("time", s.time), ("keyword", s.keyword)] { if y.1 is .Some(c) { out.push("  ${y.0}: ${colour_word(c)}\n") } }
+        }
+    }
+    out
+}
+
+/// A theme file that could not be used, and why.
+@derive(Eq, Show)
+pub struct BadTheme { file: str, why: str }
+
+/// What was found in the themes folder. `text` is all of it, to see whether anything changed.
+pub struct Wardrobe { own: Vec<Theme2> = [], bad: Vec<BadTheme> = [], text: str = "" }
+
+pub fn themes_folder(folder: str) -> str { std.path.join(folder, "themes") }
+
+/// Everything in the themes folder, as one text.
+pub fn themes_text(folder: str) -> str needs { std.sys.Fs } {
+    let out = ""
+    let list: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(themes_folder(folder))? } catch { std.sys.IoError { .. } => return "" }
+    let names: Vec<str> = []
+    for x in list { if x.name.ends_with(".txt") && !x.name.starts_with(".") { names.push(x.name.clone()) } }
+    names.sort()
+    for i in 0..std.num.min<u64>(names.len(), 50) {
+        let t = try { std.sys.Fs.read_text(std.path.join(themes_folder(folder), names[i]))? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+        if t.len() < 20_000 { out.push("\u{1}${names[i]}\n${t}") }
+    }
+    out
+}
+
+/// The same, read.
+pub fn wardrobe_of(text: str) -> Wardrobe {
+    let w = Wardrobe { text: text.clone() }
+    for part in text.split("\u{1}") {
+        if part.len() == 0 { continue }
+        let .Some((file, body)) = cut_at(part, "\n") else { continue }
+        match read_theme(file, body) { .Ok(t) => w.own.push(t), .Err(why) => w.bad.push(BadTheme { file, why }) }
+    }
+    w
+}

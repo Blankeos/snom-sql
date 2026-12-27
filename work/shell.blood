@@ -10,6 +10,7 @@ pub extern service Shell {
     fn folder(mut out: [u8]) -> u64 = "snom_folder"
     fn open_url(url: [u8]) = "snom_open_url"
     fn reveal(path: [u8]) = "snom_reveal"
+    fn open_text(path: [u8]) = "snom_open_text"
     fn pick_file(mut out: [u8]) -> u64 = "snom_pick_file"
     fn save_file(name: [u8], mut out: [u8]) -> u64 = "snom_save_file"
     fn drop_setup() = "snom_drop_setup"

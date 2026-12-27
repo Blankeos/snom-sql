@@ -79,6 +79,22 @@ priv fn take_file(mut a: App, path: str) needs { std.sys.Fs } {
     if read_whole(path) is .Some(t) { a.got_text(std.path.file_name(path) ?? path.clone(), t) } else { a.tell("${path} could not be read as text", true) }
 }
 
+/// Writes the theme that is on now to a file of its own, puts that on, and opens the file.
+priv fn new_theme(mut a: App, watching: bool) needs { Shell, std.sys.Fs } {
+    let folder = themes_folder(a.store.folder)
+    try { std.sys.Fs.make_dir_all(folder)? } catch { std.sys.IoError { .. } => () }
+    let k: u64 = 1
+    let name = "My theme"
+    while (a.wardrobe.own.any { t => t.file == "${name}.txt" }) || (a.wardrobe.bad.any { b => b.file == "${name}.txt" }) { k += 1; name = "My theme ${k}" }
+    let path = std.path.join(folder, "${name}.txt")
+    let text = write_theme(theme_of(a.wardrobe.own, a.store.settings.theme), name)
+    try { std.sys.Fs.write_atomic(path, bytes_of(text).view_of())? } catch { std.sys.IoError { .. } => { a.tell("The theme could not be written to ${folder}", true); return } }
+    a.wardrobe_in(themes_text(a.store.folder))
+    a.set_pref(.Theme("own/${name}"))
+    a.tell("Change the colours in the file and save it", false)
+    if !watching { Shell.open_text(path) }
+}
+
 /// Does what the app asked for. False when it asked to quit.
 priv fn serve(mut a: App, mut sh: ui.Window, mut d: Dirty, mut vault: Vault, lanes: Vec<std.sync.Channel<Job>>, watching: bool) -> bool needs { ui.WindowHost, Shell, Embedded, std.sys.Fs } {
     let go_on = true
@@ -121,6 +137,7 @@ priv fn serve(mut a: App, mut sh: ui.Window, mut d: Dirty, mut vault: Vault, lan
                 }
                 .Title { text } => if !watching { Shell.window_title(if text == "snom-sql" { text.clone() } else { "${text} · snom-sql" }) }
                 .Shade => { a.dress(); let _ = sh.set_theme(if a.look.dark { .Dark } else { .Light }) }
+                .NewTheme => new_theme(mut a, watching)
                 .DatabaseFile | .PickFile => { let p = choose_file(); if p.len() > 0 { a.hear_msg(.GotFile(p)) } }
                 .ImportFile => { let p = choose_file(); if p.len() > 0 { take_file(mut a, p) } }
                 .ExportFile { name } => { let p = if watching { std.path.join(a.store.folder, name) } else { choose_place(name) }; if p.len() > 0 { a.hear_msg(.SaveTo(p)) } }
@@ -171,6 +188,8 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
     }
     let letter = sh.measure_text("mmmmmmmmmmmmmmmmmmmm", 100.0, ui.FACE_MONO, "") / 2000.0
     let a = App.new(move store, dark, if letter > 0.3 { letter } else { 0.6 })
+    a.wardrobe_in(themes_text(folder))
+    a.dress()
     let vault = Vault { real: !watching }
     if start.home.len() > 0 { Shell.secret_room(start.home) }
     let d = Dirty {}
@@ -267,11 +286,13 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
             if chosen > 0 { a.hear_msg(menu_msg(chosen)); a.settle(); touched = true }
             let path = take_drop()
             if path.len() > 0 { take_file(mut a, path); touched = true }
-            if now > looked + SECOND {
-                looked = now
-                let sys = Shell.system_dark() != 0
-                if sys != a.dark { a.dark = sys; a.need(.Shade); touched = true }
-            }
+        }
+        if now > looked + SECOND {
+            looked = now
+            let sys = if watching { a.dark } else { Shell.system_dark() != 0 }
+            if sys != a.dark { a.dark = sys; a.need(.Shade); touched = true }
+            a.wardrobe_in(themes_text(a.store.folder))
+            if !a.needs.is_empty() { touched = true }
         }
         if !serve(mut a, mut sh, mut d, mut vault, lanes, watching) { break }
         while out.len() > 0 {

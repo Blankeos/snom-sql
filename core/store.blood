@@ -7,8 +7,10 @@ pub enum Shade { System, Light, Dark }
 @derive(Eq, Show, std.Json)
 pub struct Settings {
     shade: Shade = .System
-    light: str = "snow"
-    dark: str = "night"
+    theme: str = ""
+    /// What earlier versions remembered instead of `theme`.
+    light: str = ""
+    dark: str = ""
     vim: bool = false
     /// Text size in grids and editors.
     size: f64 = 12.5

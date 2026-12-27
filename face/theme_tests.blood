@@ -1,0 +1,62 @@
+namespace snom
+
+test "every word can be read in every theme, by day and by night" {
+    for t in themes() {
+        for dark in [false, true] {
+            let l = t.wear(dark)
+            assert l.dark == dark
+            for g in [l.card, l.paper, l.lift] {
+                assert contrast(l.ink, g) >= 9.0
+                assert contrast(l.dim, g) >= 5.0
+                assert contrast(l.faint, g) >= 3.9
+                for c in [l.bad, l.warn, l.good, l.number, l.string, l.time, l.word] { assert contrast(c, g) >= 3.9 }
+                assert contrast(l.accent, g) >= 3.0
+            }
+            assert contrast(l.on_accent, l.accent) >= 4.5
+            assert contrast(l.on_bad, l.bad) >= 4.5
+            assert contrast(l.on_toast, l.toast) >= 7.0
+        }
+    }
+}
+
+test "a theme file needs three colours and nothing more" {
+    let .Ok(t) = read_theme("mint.txt", "background: #F6FFFA\ntext: #10241A\naccent: #0A7\n") else { assert false; return }
+    assert t.name == "mint" && t.id == "own/mint"
+    assert t.light is .Some(s) && s.accent == 0x00AA77 && t.dark is .None
+    // With one side only, night looks like day.
+    assert !t.wear(true).dark
+}
+
+test "a theme file can have both sides, comments and its own name" {
+    let .Ok(t) = read_theme("x.txt", "# hello\nname: Two\ncorners: square\naccent: #7FB2FF\nLight\n background: #FFFFFF\n text: #111111\n accent: #1144CC\n\ndark:\n background: #101418\n text: #EEEEEE\n number: #FFCC88\n") else { assert false; return }
+    assert t.name == "Two" && t.round == 0.0
+    assert t.light is .Some(a) && a.accent == 0x1144CC
+    assert t.dark is .Some(b) && b.accent == 0x7FB2FF && b.number == Option.Some(0xFFCC88u32)
+}
+
+priv fn why(text: str) -> str { match read_theme("a.txt", text) { .Ok(_) => "", .Err(x) => x } }
+
+test "a wrong theme file says what is wrong and where" {
+    assert why("background: #FFF\ntext: blue\naccent: #123456") == "Line 2: \"blue\" is not a colour. Write it like #1B6E8C"
+    assert why("background: #FFF\nacent: #123456") == "Line 2: nothing here is called \"acent\". Did you mean accent?"
+    assert why("light\nbackground: #FFF\ntext: #000") == "The light side has no accent"
+    assert why("background: #FFF\ntext: #DDD\naccent: #123456").contains("hard to read")
+    assert why("hello").starts_with("Line 1: ")
+    assert why("corners: 9").contains("square, small, usual or round")
+}
+
+test "a theme written as a file reads back the same" {
+    for t in themes() {
+        let .Ok(back) = read_theme("copy.txt", write_theme(t, t.name)) else { assert false; return }
+        assert back.name == t.name && back.light == t.light && back.dark == t.dark
+    }
+}
+
+test "the themes of earlier versions find their successors" {
+    assert theme_after("snow", "night") == "plain" && theme_after("sand", "night") == "dusk" && theme_after("snow", "moss") == "moss" && theme_after("frost", "night") == "fjord" && theme_after("", "") == "plain"
+}
+
+test "a folder of themes keeps the good ones and explains the others" {
+    let w = wardrobe_of("\u{1}a.txt\nbackground: #FFF\ntext: #000\naccent: #06C\n\u{1}b.txt\nbackground: red\n")
+    assert w.own.len() == 1 && w.bad.len() == 1 && w.bad[0].file == "b.txt"
+}

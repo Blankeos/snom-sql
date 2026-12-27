@@ -1,15 +1,68 @@
-/// Colours, type and spacing. Every screen is built from these and nothing else.
+/// Colours, type, corners and space. Every screen is built from these and nothing else.
 namespace snom
 
-/// One theme: every colour the app uses, by what it is for.
+// ---- Type and space, the same in every theme
+
+pub const SMALL: f32 = 11.5
+pub const BODY: f32 = 13.0
+pub const HEADING: f32 = 16.0
+pub const TITLE: f32 = 22.0
+
+/// The scale all distances come from.
+pub const S1: f32 = 4.0
+pub const S2: f32 = 8.0
+pub const S3: f32 = 12.0
+pub const S4: f32 = 16.0
+pub const S5: f32 = 24.0
+pub const S6: f32 = 32.0
+
+/// How tall a button or a field is, and a line of a list.
+pub const CONTROL: f32 = 28.0
+pub const LINE: f32 = 28.0
+
+/// One side of a theme, light or dark, as somebody writes it down. What is left out follows from the rest.
+@derive(Eq, Show)
+pub struct Side2 {
+    /// Behind the work, behind the lists beside it, the words, and the one colour that stands out.
+    background: u32
+    text: u32
+    accent: u32
+    sidebar: Option<u32> = .None
+    number: Option<u32> = .None
+    string: Option<u32> = .None
+    time: Option<u32> = .None
+    keyword: Option<u32> = .None
+    good: Option<u32> = .None
+    warning: Option<u32> = .None
+    danger: Option<u32> = .None
+}
+
+/// A theme: a side for the day, a side for the night, or only one of them for both.
+@derive(Eq, Show)
+pub struct Theme2 {
+    id: str
+    name: str
+    light: Option<Side2> = .None
+    dark: Option<Side2> = .None
+    /// How round corners are, where 1 is usual and 0 is square.
+    round: f64 = 1.0
+    /// The file it came from. The ones that come with the app have none.
+    file: str = ""
+}
+
+/// A side of a theme put on: every colour the app uses, by what it is for.
 pub struct Look {
     id: str
     name: str
     dark: bool = false
-    /// The window behind everything.
+    /// Behind the lists beside the work.
     paper: ui.Color
-    /// Where the work is: grids, editors, sheets.
+    /// Where the work is: grids and editors.
     card: ui.Color
+    /// What lies over the work: menus and sheets.
+    lift: ui.Color
+    /// Dims the work while a sheet is in front of it.
+    veil: ui.Color
     ink: ui.Color
     /// Secondary words.
     dim: ui.Color
@@ -21,10 +74,13 @@ pub struct Look {
     hush: ui.Color
     /// A stronger one: what is chosen.
     pick: ui.Color
+    /// The strongest: what is held down.
+    held: ui.Color
     accent: ui.Color
     /// Words on the accent.
     on_accent: ui.Color
     bad: ui.Color
+    on_bad: ui.Color
     warn: ui.Color
     good: ui.Color
     /// Kinds of values and pieces of SQL.
@@ -32,55 +88,137 @@ pub struct Look {
     string: ui.Color
     time: ui.Color
     word: ui.Color
+    /// A message that passes by, and its words.
+    toast: ui.Color
+    on_toast: ui.Color
+    bad_toast: ui.Color
+    /// How much of a shadow things cast.
+    shade: f32 = 1.0
+    /// Corners of small things, of controls, and of panels.
+    r1: f32 = 5.0
+    r2: f32 = 7.0
+    r3: f32 = 14.0
 }
 
 priv fn paint(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
 
-/// A theme from its few real decisions. Everything quieter is ink laid thinly over the paper.
-/// Light is added as it is in the world, not as numbers are, so over black a little ink shows far more than over white.
-priv fn shade(id: str, name: str, dark: bool, paper: u32, card: u32, ink: u32, accent: u32, on_accent: u32, number: u32, string: u32, time: u32, word: u32) -> Look {
-    let p = paint(card)
-    let i = paint(ink)
+/// How bright a colour is to the eye, from 0 to 1.
+pub fn brightness(c: ui.Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+
+/// How well one colour can be read on another: 1 is not at all, 21 is black on white.
+pub fn contrast(a: ui.Color, b: ui.Color) -> f32 {
+    let (x, y) = (brightness(a), brightness(b))
+    (std.num.max<f32>(x, y) + 0.05) / (std.num.min<f32>(x, y) + 0.05)
+}
+
+/// `c` moved towards `ink` until it can be read on both grounds as well as `least` asks.
+priv fn readable(c: ui.Color, ink: ui.Color, one: ui.Color, two: ui.Color, least: f32) -> ui.Color {
+    for i in 0..20u64 {
+        let x = ui.Color.over_srgb(c, ink, i.to_f32() * 0.05)
+        if std.num.min<f32>(contrast(x, one), contrast(x, two)) >= least { return x }
+    }
+    ink
+}
+
+/// A see-through layer of `ink` that looks, over `ground`, as if the two were mixed by `amount`.
+/// Light is added as it is in the world, not as numbers are, so the same layer would show far more over black.
+priv fn film(ground: ui.Color, ink: ui.Color, amount: f32) -> ui.Color {
+    let want = brightness(ui.Color.over_srgb(ground, ink, amount))
+    let (from, to) = (brightness(ground), brightness(ink))
+    if (to - from).abs() < 0.001 { return ui.Color.with_alpha(ink, amount) }
+    ui.Color.with_alpha(ink, std.num.clamp<f32>((want - from) / (to - from), 0.0, 1.0))
+}
+
+/// Whichever of the two reads better on `ground`.
+priv fn best_on(ground: ui.Color, a: ui.Color, b: ui.Color) -> ui.Color { if contrast(ground, a) >= contrast(ground, b) { a } else { b } }
+
+/// A side worn: the few colours somebody chose, and everything that follows from them.
+pub fn Theme2.wear(t: Theme2, want_dark: bool) -> Look {
+    let s: Side2 = if want_dark { t.dark ?? t.light ?? plain_side() } else { t.light ?? t.dark ?? plain_side() }
+    let (card, ink) = (paint(s.background), paint(s.text))
+    let dark = brightness(card) < brightness(ink)
+    let (black, white) = (paint(0x000000), paint(0xFFFFFF))
+    let paper = if s.sidebar is .Some(c) { paint(c) } else if dark { ui.Color.over_srgb(card, black, 0.30) } else { ui.Color.over_srgb(card, ink, 0.035) }
+    let accent = readable(paint(s.accent), ink, card, paper, 3.0)
+    let bad = readable(paint(s.danger ?? if dark { 0xF08A84 } else { 0xB8352D }), ink, card, paper, 4.5)
+    let toast = if dark { ui.Color.over_srgb(card, ink, 0.16) } else { ink }
+    let on_toast = if dark { ink } else { card }
+    let round = std.num.clamp<f64>(t.round, 0.0, 2.0).to_f32()
     Look {
-        id: id.clone(), name: name.clone(), dark, paper: paint(paper), card: p, ink: i,
-        dim: ui.Color.over_srgb(p, i, if dark { 0.64 } else { 0.66 }),
-        faint: ui.Color.over_srgb(p, i, if dark { 0.40 } else { 0.44 }),
-        line: ui.Color.with_alpha(i, if dark { 0.018 } else { 0.125 }),
-        hush: ui.Color.with_alpha(i, if dark { 0.011 } else { 0.060 }),
-        pick: ui.Color.with_alpha(i, if dark { 0.025 } else { 0.120 }),
-        accent: paint(accent), on_accent: paint(on_accent),
-        bad: if dark { paint(0xF08A84) } else { paint(0xB8352D) },
-        warn: if dark { paint(0xE6B566) } else { paint(0x96600A) },
-        good: if dark { paint(0x8CCB9B) } else { paint(0x2E7D4B) },
-        number: paint(number), string: paint(string), time: paint(time), word: paint(word),
+        id: t.id.clone(), name: t.name.clone(), dark, paper, card, ink,
+        lift: if dark { ui.Color.over_srgb(card, ink, 0.055) } else { card },
+        veil: ui.Color.with_alpha(if dark { black } else { ink }, if dark { 0.5 } else { 0.18 }),
+        dim: readable(card, ink, card, paper, 6.4), faint: readable(card, ink, card, paper, 4.5),
+        line: film(card, ink, if dark { 0.095 } else { 0.090 }), hush: film(card, ink, if dark { 0.060 } else { 0.045 }), pick: film(card, ink, if dark { 0.115 } else { 0.085 }), held: film(card, ink, if dark { 0.17 } else { 0.14 }),
+        accent, on_accent: best_on(accent, best_on(accent, card, ink), best_on(accent, black, white)),
+        bad, on_bad: best_on(bad, card, best_on(bad, black, white)),
+        warn: readable(paint(s.warning ?? if dark { 0xE6B566 } else { 0x96600A }), ink, card, paper, 4.5), good: readable(paint(s.good ?? if dark { 0x8CCB9B } else { 0x2E7D4B }), ink, card, paper, 4.5),
+        number: readable(paint(s.number ?? if dark { 0x9CC3F0 } else { 0x2A62A8 }), ink, card, paper, 4.5), string: readable(paint(s.string ?? if dark { 0xA5D1A8 } else { 0x3E7A4A }), ink, card, paper, 4.5), time: readable(paint(s.time ?? if dark { 0xE2BE85 } else { 0x8A5A14 }), ink, card, paper, 4.5), word: readable(paint(s.keyword ?? if dark { 0xDDA6C8 } else { 0x8A3A6B }), ink, card, paper, 4.5),
+        toast, on_toast, bad_toast: readable(paint(0xF2A29C), on_toast, toast, toast, 4.5),
+        shade: if dark { 2.6 } else { 1.0 },
+        r1: 5.0 * round, r2: 7.0 * round, r3: 14.0 * round,
     }
 }
 
-pub fn looks() -> Vec<Look> {
+priv fn plain_side() -> Side2 { Side2 { background: 0xFFFFFF, text: 0x1B1D1F, accent: 0x1B6E8C } }
+
+/// The themes that come with the app. Each has a side for the day and one for the night.
+pub fn themes() -> Vec<Theme2> {
     [
-        shade("snow", "Snow", false, 0xF6F5F1, 0xFFFFFF, 0x1D1E20, 0x1B6E8C, 0xFFFFFF, 0x2A62A8, 0x3E7A4A, 0x8A5A14, 0x8A3A6B),
-        shade("frost", "Frost", false, 0xEAF0F3, 0xF9FBFC, 0x16232B, 0x0F6A8F, 0xFFFFFF, 0x2660A6, 0x2F7663, 0x7E5A1E, 0x6B45A0),
-        shade("sand", "Sand", false, 0xEFE7DA, 0xFBF7EF, 0x2A221A, 0x8A4B1F, 0xFFFFFF, 0x3C6690, 0x5D7328, 0x94591A, 0x93384A),
-        shade("night", "Night", true, 0x0C0D0E, 0x131415, 0xECEEEF, 0x93D0E3, 0x0C1A20, 0x9CC3F0, 0xA5D1A8, 0xE2BE85, 0xDDA6C8),
-        shade("fjord", "Fjord", true, 0x0D141B, 0x131C25, 0xE3EBF1, 0x82B8EC, 0x0B1826, 0x9AD0D8, 0xA9D3A0, 0xE3C08A, 0xB9AEF2),
-        shade("moss", "Moss", true, 0x0F1411, 0x161D18, 0xE7ECE4, 0xA4CF98, 0x101A0E, 0x9CCBD9, 0xD5CB8B, 0xE0AF87, 0xB9D79F),
-        shade("dusk", "Dusk", true, 0x161211, 0x1E1917, 0xF0E8E1, 0xEBB48C, 0x24140A, 0xA9C5E6, 0xBFCB8D, 0xE8CC8F, 0xEBA4A0),
-        shade("ink", "Ink", true, 0x000000, 0x000000, 0xF2F2F2, 0xF2F2F2, 0x000000, 0xA9C9F2, 0xA9D9B0, 0xE6C78F, 0xD9B0E0),
+        Theme2 {
+            id: "plain", name: "Plain",
+            light: .Some(Side2 { background: 0xFFFFFF, sidebar: .Some(0xF7F7F6), text: 0x1B1D1F, accent: 0x1B6E8C })
+            dark: .Some(Side2 { background: 0x151617, sidebar: .Some(0x0F1011), text: 0xECEEEF, accent: 0x8FD0E6 })
+        }
+        Theme2 {
+            id: "ink", name: "Ink",
+            light: .Some(Side2 { background: 0xFFFFFF, sidebar: .Some(0xFFFFFF), text: 0x0A0A0A, accent: 0x0A0A0A, number: .Some(0x4A4A4A), string: .Some(0x5C5C5C), time: .Some(0x4A4A4A), keyword: .Some(0x0A0A0A) })
+            dark: .Some(Side2 { background: 0x000000, sidebar: .Some(0x000000), text: 0xF4F4F4, accent: 0xF4F4F4, number: .Some(0xBDBDBD), string: .Some(0xA6A6A6), time: .Some(0xBDBDBD), keyword: .Some(0xF4F4F4) })
+        }
+        Theme2 {
+            id: "fjord", name: "Fjord",
+            light: .Some(Side2 { background: 0xF9FBFD, sidebar: .Some(0xEDF2F6), text: 0x16232E, accent: 0x1D65A6, number: .Some(0x2660A6), string: .Some(0x2F7663), time: .Some(0x7E5A1E), keyword: .Some(0x6B45A0) })
+            dark: .Some(Side2 { background: 0x131C25, sidebar: .Some(0x0D141B), text: 0xE3EBF1, accent: 0x82B8EC, number: .Some(0x9AD0D8), string: .Some(0xA9D3A0), time: .Some(0xE3C08A), keyword: .Some(0xB9AEF2) })
+        }
+        Theme2 {
+            id: "moss", name: "Moss",
+            light: .Some(Side2 { background: 0xFBFBF7, sidebar: .Some(0xF0F2E9), text: 0x1E241C, accent: 0x3F6F3A, number: .Some(0x2F6A78), string: .Some(0x66691A), time: .Some(0x8A5527), keyword: .Some(0x3F6F3A) })
+            dark: .Some(Side2 { background: 0x161D18, sidebar: .Some(0x0F1411), text: 0xE7ECE4, accent: 0xA4CF98, number: .Some(0x9CCBD9), string: .Some(0xD5CB8B), time: .Some(0xE0AF87), keyword: .Some(0xB9D79F) })
+        }
+        Theme2 {
+            id: "dusk", name: "Dusk",
+            light: .Some(Side2 { background: 0xFDF9F2, sidebar: .Some(0xF4ECDF), text: 0x2A221A, accent: 0x9A4A1C, number: .Some(0x3C6690), string: .Some(0x5D7328), time: .Some(0x8C5417), keyword: .Some(0x93384A) })
+            dark: .Some(Side2 { background: 0x1E1917, sidebar: .Some(0x161211), text: 0xF0E8E1, accent: 0xEBB48C, number: .Some(0xA9C5E6), string: .Some(0xBFCB8D), time: .Some(0xE8CC8F), keyword: .Some(0xEBA4A0) })
+        }
+        Theme2 {
+            id: "plum", name: "Plum",
+            light: .Some(Side2 { background: 0xFDFAFD, sidebar: .Some(0xF5EFF5), text: 0x241A26, accent: 0x833C86, number: .Some(0x3D5FA8), string: .Some(0x3B7558), time: .Some(0x8A5A14), keyword: .Some(0x9A3568) })
+            dark: .Some(Side2 { background: 0x1B161E, sidebar: .Some(0x141016), text: 0xEFE7F0, accent: 0xDDA4D8, number: .Some(0xA9C0F2), string: .Some(0xA3D3B4), time: .Some(0xE6C08C), keyword: .Some(0xF0A3C4) })
+        }
     ]
 }
 
-pub fn look_of(id: str) -> Look {
-    for l in looks() { if l.id == id { return l.clone() } }
-    looks()[0].clone()
+/// The theme called `id`, among those that came with the app and those somebody made.
+pub fn theme_of(own: Vec<Theme2>, id: str) -> Theme2 {
+    for t in own { if t.id == id { return t.clone() } }
+    for t in themes() { if t.id == id { return t.clone() } }
+    themes()[0].clone()
 }
 
-/// The colour for a kind of value.
-pub fn Look.kind(l: Look, kind: u8) -> ui.Color {
-    match kind { NULL => l.faint, NUMBER => l.number, BOOL => l.word, TIME => l.time, JSON => l.string, BYTES => l.dim, _ => l.ink }
+/// What the themes of earlier versions, which had a light or a dark side only, are called now.
+pub fn theme_after(light: str, dark: str) -> str {
+    match dark { "fjord" | "moss" | "dusk" | "ink" => return dark.clone(), _ => {} }
+    match light { "frost" => "fjord", "sand" => "dusk", _ => "plain" }
 }
+
+/// The colour for a kind of value in a grid. Only what is missing steps back; the values themselves are all alike.
+pub fn Look.kind(l: Look, kind: u8) -> ui.Color { match kind { NULL => l.faint, BYTES | JSON => l.dim, _ => l.ink } }
 
 pub fn mono(size: f32) -> ui.Font { ui.Font.sized(size, ui.FACE_MONO) }
 pub fn mono_right(size: f32) -> ui.Font { ui.Font.aligned(size, ui.FACE_MONO, .Right) }
 
 /// The accent laid thinly, for selections.
-pub fn Look.wash(l: Look, amount: f32) -> ui.Color { ui.Color.with_alpha(l.accent, if l.dark { amount * 0.4 } else { amount }) }
+pub fn Look.wash(l: Look, amount: f32) -> ui.Color { film(l.card, l.accent, amount) }
+
+/// A logo's own colour, moved until it shows on this theme.
+pub fn logo_ink(l: Look, rgb: u32) -> ui.Color { readable(paint(rgb), l.ink, l.card, l.paper, 2.6) }

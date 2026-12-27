@@ -30,70 +30,76 @@ pub fn draw_query(mut v: ui.View<Msg>, a: App, t: Tab, f: Frame) {
 
 /// What a statement without rows did.
 priv fn did_note(mut v: ui.View<Msg>, l: Look, o: Outcome, top: f32) {
-    v.row("did", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { left: 18.0, top: top + 15.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+    v.row("did", ui.Box { gap: S2, align: .Center, pad: ui.Insets { left: S4, top: top + S4, right: 0.0, bottom: 0.0 } }) { mut v =>
         glyph(mut v, "sign", "checkmark.circle.fill", 13.0, l.good)
         let text = if o.changed is .Some(n) { if n == 0 && o.note.len() > 0 { o.note.clone() } else { "${grouped(n)} ${if n == 1 { "row" } else { "rows" }} changed" } } else if o.note.len() > 0 { o.note.clone() } else { "Done" }
-        words(mut v, "text", text, 13.0, ui.FACE_MEDIUM, l.ink)
+        words(mut v, "text", text, BODY, ui.FACE_MEDIUM, l.ink)
     }
 }
 
+/// Under the editor: run it, ask for it, and behind the dots the rest.
 priv fn query_bar(mut v: ui.View<Msg>, a: App, t: Tab, f: Frame) {
     let l: view Look = a.look
     let open = !t.results.is_empty() || t.running || t.fault is .Some(_)
-    if open { line_across(mut v, l, "rule") }
-    v.row("bar", ui.Box { h: .Fixed { pt: BAR - 1.0 }, align: .Center, gap: 6.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
-        if t.running { press(mut v, l, "stop", "Stop ⌘.", .Soft, .Stop) } else { press(mut v, l, "run", if a.proposing() { "Run" } else if t.script.anchor != t.script.caret { "Run selection ⌘↩" } else { "Run ⌘↩" }, .Main, .RunHere) }
+    v.row("bar", ui.Box { h: .Fixed { pt: BAR }, align: .Center, gap: S1, pad: ui.Insets { left: S3, top: 0.0, right: S2, bottom: 0.0 } }) { mut v =>
+        if t.running { press_key(mut v, l, "stop", "Stop", "⌘.", .Soft, .Stop) } else { press_key(mut v, l, "run", if t.script.anchor != t.script.caret && !a.proposing() { "Run selection" } else { "Run" }, if a.proposing() { "" } else { "⌘↩" }, .Main, .RunHere) }
         let bad = t.fault is .Some(_) && !t.running
         if t.results.len() + (if bad { 1 } else { 0 }) > 1 {
             let n = std.num.min<u64>(t.results.len(), 12)
             let names: Vec<str> = []
             for i in 0..n { names.push("${i + 1}") }
             if bad { names.push("Error") }
+            v.spacer("lead", .Fixed { pt: S1 }, .Fixed { pt: 1.0 })
             choices(mut v, l, "results", names.view_of(), if t.at >= t.results.len() { n } else { t.at }) { i => .Result(if i == n { t.results.len() } else { i }) }
         }
         v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+        if !open { v.row("place", ui.Box { w: .Hug, pad: ui.Insets.xy(S2, 0.0) }) { mut v => caret_place(mut v, a, t) } }
         if bad && !a.asking_here() { press(mut v, l, "fix", "Fix", .Soft, .Fix) }
-        knob(mut v, l, "ask", "Ask for a query ⌘J", "sparkles", 28.0, a.asking_here(), .Do(.Ask))
-        if a.engine().traits().sql { knob(mut v, l, "tidy", "Tidy up the SQL", "text.alignleft", 28.0, false, .Do(.Format)) }
-        knob(mut v, l, "save", "Save this query", if t.kept > 0 { "bookmark.fill" } else { "bookmark" }, 28.0, false, .Do(.Save))
-        knob(mut v, l, "past", "History", "clock.arrow.circlepath", 28.0, false, .Do(.History))
-        if a.can_export() { knob(mut v, l, "export", "Export rows", "square.and.arrow.up", 28.0, false, .Do(.Export)) }
-        if t.width() > 0 { knob(mut v, l, "details", "Row details", "sidebar.right", 28.0, a.details, .Do(.Details)) }
+        knob(mut v, l, "ask", "Ask for a query ⌘J", "sparkles", CONTROL, a.asking_here(), .Do(.Ask))
+        more_knob(mut v, a)
     }
-    if open { line_across(mut v, l, "under") }
     let _ = f
 }
 
+/// The line and column typing goes to, and the mode for people with vim in their fingers.
+priv fn caret_place(mut v: ui.View<Msg>, a: App, t: Tab) {
+    let l: view Look = a.look
+    v.row("caret", ui.Box { w: .Hug, gap: S3 }) { mut v =>
+        if a.store.settings.vim { words(mut v, "vim", t.vim.mode.word(), 12.0, ui.FACE_MEDIUM, if t.vim.mode is .Insert { l.good } else { l.accent }) }
+        words(mut v, "at", "${t.script.line_of(t.script.caret) + 1}:${t.script.column(t.script.caret) + 1}", 12.0, ui.FACE_REGULAR, l.faint)
+    }
+}
+
 priv fn draw_find(mut v: ui.View<Msg>, l: Look, text: str) {
-    v.col("find", ui.Box { h: .Fill, w: .Fill, align: .End, pad: ui.Insets { left: 0.0, top: 8.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+    v.col("find", ui.Box { h: .Fill, w: .Fill, align: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: S3, bottom: 0.0 } }) { mut v =>
         let st = float_style(l)
         st.blocks_input = true
         v.row("panel", ui.Box { w: .Fixed { pt: 300.0 }, align: .Center, gap: 2.0, style: v.style(st) }) { mut v =>
             input(mut v, l, "text", "Find", text, |move t| -> Msg { .FindText(t) })
             v.on_key(.Enter, ui.Mods {}, .FindNext(false))
             v.on_key(.Enter, ui.Mods { shift: true }, .FindNext(true))
-            knob(mut v, l, "back", "Previous", "chevron.up", 26.0, false, .FindNext(true))
-            knob(mut v, l, "next", "Next", "chevron.down", 26.0, false, .FindNext(false))
-            knob(mut v, l, "close", "Close", "xmark", 26.0, false, .Escape)
+            knob(mut v, l, "back", "Previous", "chevron.up", CONTROL, false, .FindNext(true))
+            knob(mut v, l, "next", "Next", "chevron.down", CONTROL, false, .FindNext(false))
+            knob(mut v, l, "close", "Close", "xmark", CONTROL, false, .Escape)
         }
     }
 }
 
 priv fn query_foot(mut v: ui.View<Msg>, a: App, t: Tab, f: Frame) {
     let l: view Look = a.look
+    if t.results.is_empty() && !t.running && t.fault is .None { return }
     v.col("foot-at", ui.Box { h: .Fill, justify: .End }) { mut v =>
         line_across(mut v, l, "rule")
-        v.row("foot", ui.Box { h: .Fixed { pt: FOOT - 1.0 }, align: .Center, gap: 10.0, pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 0.0 } }) { mut v =>
-            if a.store.settings.vim { words(mut v, "vim", t.vim.mode.word(), 11.0, ui.FACE_SEMIBOLD, if t.vim.mode is .Insert { l.good } else { l.accent }) }
+        v.row("foot", ui.Box { h: .Fixed { pt: FOOT - 1.0 }, align: .Center, gap: S3, pad: ui.Insets.xy(S4, 0.0) }) { mut v =>
             if t.width() > 0 {
                 let r: view Rows = t.results[t.at].rows
                 let n = r.count()
-                words(mut v, "count", if r.more { "First ${grouped(n)} rows" } else { "${grouped(n)} ${if n == 1 { "row" } else { "rows" }}" }, 11.5, ui.FACE_REGULAR, l.dim)
-                words(mut v, "took", time_word(t.results[t.at].took_ns), 11.5, ui.FACE_REGULAR, l.faint)
+                words(mut v, "count", if r.more { "First ${grouped(n)} rows" } else { "${grouped(n)} ${if n == 1 { "row" } else { "rows" }}" }, 12.0, ui.FACE_REGULAR, l.dim)
+                words(mut v, "took", time_word(t.results[t.at].took_ns), 12.0, ui.FACE_REGULAR, l.faint)
             }
             v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
             if t.width() > 0 { selection_note(mut v, l, t) }
-            words(mut v, "at", "${t.script.line_of(t.script.caret) + 1}:${t.script.column(t.script.caret) + 1}", 11.5, ui.FACE_REGULAR, l.faint)
+            caret_place(mut v, a, t)
         }
     }
     let _ = f

@@ -1,16 +1,17 @@
 /// Every message, and what it changes.
 namespace snom
 
-/// The strip the window's own buttons live in. Nothing there can be clicked.
-pub const TOP: f32 = 32.0
-pub const TABS: f32 = 34.0
-/// The bar over a table, and the one between a query and its rows.
-pub const BAR: f32 = 42.0
-pub const FOOT: f32 = 28.0
-pub const EDGE: f32 = 8.0
+/// The line at the top of the window: its own buttons, then the tabs.
+pub const TOP: f32 = 40.0
+/// The line under an editor.
+pub const BAR: f32 = 44.0
+/// The line under rows, with what can be done with them.
+pub const FOOT: f32 = 40.0
 pub const DETAIL: f32 = 300.0
-pub const SIDE_ROW: f32 = 25.0
-pub const FILTER: f32 = 34.0
+pub const SIDE_ROW: f32 = 28.0
+/// The connection's name and the search over the list, and the line under it.
+pub const SIDE_HEAD: f32 = 80.0
+pub const FILTER: f32 = 36.0
 
 /// Where the work sits in the window.
 @derive(Copy)
@@ -18,19 +19,17 @@ pub struct Frame { side: f32, x: f32, y: f32, w: f32, h: f32, detail: f32, edit:
 
 pub fn App.frame(a: App) -> Frame {
     let side = if a.side { std.num.clamp<f32>(a.store.settings.side.to_f32(), 180.0, std.num.max<f32>(a.w * 0.45, 180.0)) } else { 0.0 }
-    let x = if side > 0.0 { side } else { EDGE }
-    let y = TOP + TABS
-    let f = Frame { side, x, y, w: std.num.max<f32>(a.w - x - EDGE, 200.0), h: std.num.max<f32>(a.h - y - EDGE, 160.0), detail: 0.0, edit: 0.0, filters: 0.0, grid: 0.0 }
+    let f = Frame { side, x: side, y: TOP, w: std.num.max<f32>(a.w - side, 200.0), h: std.num.max<f32>(a.h - TOP, 160.0), detail: 0.0, edit: 0.0, filters: 0.0, grid: 0.0 }
     if !a.has_tab() { return f }
     let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
     let rows = t.at < t.results.len() && t.width() > 0
     if a.details && rows && f.w > 620.0 && !(t.kind is .Table && !(t.side is .Data)) { f.detail = DETAIL }
     if t.kind is .Table {
-        if t.filtering { f.filters = FILTER * (t.ask.filters.len() + 1).to_f32() + 8.0 }
-        f.grid = f.h - BAR - FOOT - f.filters
+        if t.filtering { f.filters = FILTER * (t.ask.filters.len() + 1).to_f32() + S2 }
+        f.grid = f.h - FOOT - f.filters
     } else {
         let below = !t.results.is_empty() || t.running || t.fault is .Some(_)
-        f.edit = if below { ((f.h - BAR - FOOT) * std.num.clamp<f32>(t.split, 0.12, 0.88)).round() } else { f.h - BAR - FOOT }
+        f.edit = if below { ((f.h - BAR - FOOT) * std.num.clamp<f32>(t.split, 0.12, 0.88)).round() } else { f.h - BAR }
         f.grid = f.h - f.edit - BAR - FOOT
     }
     f.grid = std.num.max<f32>(f.grid, 40.0)
@@ -39,6 +38,7 @@ pub fn App.frame(a: App) -> Frame {
 
 /// Tells the grid and the editor how much room they have.
 pub fn App.settle(mut a: App) {
+    if a.worn != a.theme_now() { a.need(.Shade) }
     if !a.has_tab() { return }
     let f = a.frame()
     let s = a.here
@@ -65,7 +65,7 @@ pub fn App.held(mut a: App) -> bool {
 
 /// Puts the keyboard back where the work is.
 pub fn App.refocus(mut a: App) {
-    if a.home || !a.working() { a.focus = .Some(ui.key("root").child("face").child(if a.store.profiles.is_empty() { "first" } else { "home" }).child("body").child(if a.store.profiles.is_empty() { "url" } else { "find" })); return }
+    if a.home || !a.working() { a.focus = .Some(ui.key("root").child("face").child(if a.store.profiles.is_empty() { "first" } else { "home" }).child("body").child("head").child(if a.store.profiles.is_empty() { "url" } else { "find" })); return }
     if !a.has_tab() { return }
     let k = a.sessions[a.here].tabs[a.sessions[a.here].tab].kind
     a.focus = .Some(if k is .Table { grid_id(.Table) } else { editor_id() })
@@ -104,7 +104,7 @@ pub fn App.hear_msg(mut a: App, msg: Msg) {
         .Tab(by) => if a.working() && !a.sessions[s].tabs.is_empty() { let n = a.sessions[s].tabs.len().to_i64(); a.pick_tab(((i.to_i64() + by + n) % n).to_u64()) }
         .CloseMenu => { a.menu = .None; if a.pal is .Some(_) { a.pal = .None }; a.refocus() }
         .Zoom => {}
-        .Pal(h) => { a.menu = .None; if h is .Some(x) { a.pal = .Some(Palette { hunt: x }); a.focus = .Some(ui.key("root").child("palette").child("frame").child("panel").child("ask").child("text")) } else { a.pal = .None; a.refocus() } }
+        .Pal(h) => { a.menu = .None; if h is .Some(x) { a.pal = .Some(Palette { hunt: x, at: a.pal_start(x) }); a.focus = .Some(ui.key("root").child("palette").child("frame").child("panel").child("ask").child("text")) } else { a.pal = .None; a.refocus() } }
         .PalText(t) => if a.pal is .Some(p) { a.pal = .Some(Palette { hunt: p.hunt, text: t.clone() }) }
         .PalMove(by) => if a.pal is .Some(p) {
             let n = a.offers().len()
@@ -154,7 +154,7 @@ pub fn App.hear_msg(mut a: App, msg: Msg) {
             if n > 0 { a.sessions[s].line = std.num.clamp<i64>(a.sessions[s].line.to_i64() + by, 0, n - 1).to_u64() }
             let y = a.sessions[s].line.to_f64() * SIDE_ROW.to_f64()
             let room = a.side_room().to_f64()
-            if y < a.sessions[s].sy { a.sessions[s].sy = y } else if y + 26.0 > a.sessions[s].sy + room { a.sessions[s].sy = y + 26.0 - room }
+            if y < a.sessions[s].sy { a.sessions[s].sy = y } else if y + SIDE_ROW.to_f64() > a.sessions[s].sy + room { a.sessions[s].sy = y + SIDE_ROW.to_f64() - room }
         }
         .SideGo => if a.working() {
             let all = a.sessions[s].side_lines()
@@ -306,7 +306,7 @@ pub fn App.top_of_table(mut a: App) {
     a.sessions[s].tabs[i].grid.to_col = a.sessions[s].tabs[i].grid.col
 }
 
-pub fn App.side_room(a: App) -> f32 { std.num.max<f32>(a.h - TOP - 86.0 - 34.0, 60.0) }
+pub fn App.side_room(a: App) -> f32 { std.num.max<f32>(a.h - TOP - SIDE_HEAD - FOOT, 60.0) }
 pub fn App.side_most(a: App) -> f64 { std.num.max<f64>(a.sessions[a.here].side_lines().len().to_f64() * SIDE_ROW.to_f64() + 8.0 - a.side_room().to_f64(), 0.0) }
 
 // ---- Raw input for the grid and the editor
@@ -476,6 +476,14 @@ pub fn App.escape(mut a: App) {
     if a.sessions[s].tabs[i].find is .Some(_) { a.sessions[s].tabs[i].find = .None; a.focus = .Some(editor_id()); return }
     if a.sessions[s].tabs[i].running { a.stop_tab(i); return }
     if a.sessions[s].find.len() > 0 { a.sessions[s].find = ""; a.refocus() }
+}
+
+/// The list of themes opens at the one that is worn; the others at their top.
+priv fn App.pal_start(a: App, h: Hunt) -> u64 {
+    if !(h is .Themes) { return 0 }
+    let all = a.all_themes()
+    for i in 0..all.len() { if all[i].id == a.store.settings.theme { return i } }
+    0
 }
 
 /// ⌘↩, and ↩ in a sheet: the main thing there is to do.
@@ -754,8 +762,7 @@ pub fn App.alter_do(mut a: App) {
 pub fn App.set_pref(mut a: App, p: Pref) {
     match p {
         .Shade(x) => a.store.settings.shade = x
-        .Light(id) => a.store.settings.light = id.clone()
-        .Dark(id) => a.store.settings.dark = id.clone()
+        .Theme(id) => a.store.settings.theme = id.clone()
         .Vim => { a.store.settings.vim = !a.store.settings.vim }
         .Size(x) => a.store.settings.size = std.num.clamp<f64>(x, 10.0, 18.0)
         .Limit(n) => a.store.settings.limit = n

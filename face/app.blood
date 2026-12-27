@@ -3,16 +3,34 @@
 namespace snom
 
 pub fn App.new(move store: Store, dark: bool, letter: f32) -> App {
-    let a = App { store, look: look_of("snow"), dark, cell: letter }
+    let s = store.settings.clone()
+    if s.theme.len() == 0 { store.settings.theme = theme_after(s.light, s.dark); store.settings.light = ""; store.settings.dark = "" }
+    let a = App { store, look: themes()[0].wear(false), dark, cell: letter }
     a.dress()
     a
 }
 
-/// Puts on the theme that the settings and the Mac ask for.
+/// Puts on the theme that the settings and the Mac ask for, or the one being tried in the list of themes.
 pub fn App.dress(mut a: App) {
     let s = a.store.settings.clone()
     let dark = match s.shade { .System => a.dark, .Light => false, .Dark => true }
-    a.look = look_of(if dark { s.dark } else { s.light })
+    a.worn = a.theme_now()
+    a.look = theme_of(a.wardrobe.own, a.worn).wear(dark)
+}
+
+/// The theme to be seen in: while somebody goes through the list, the one they are at.
+pub fn App.theme_now(a: App) -> str {
+    if a.pal is .Some(p) { if p.hunt is .Themes { let all = a.offers(); if p.at < all.len() { if all[p.at].act is .Look { id } { return id.clone() } } } }
+    a.store.settings.theme.clone()
+}
+
+/// New files in the themes folder, or the ones there were, changed.
+pub fn App.wardrobe_in(mut a: App, text: str) {
+    if text == a.wardrobe.text { return }
+    let first = a.wardrobe.text.len() == 0 && a.now == 0
+    a.wardrobe = wardrobe_of(text)
+    a.need(.Shade)
+    if !first && !a.wardrobe.bad.is_empty() { let b = a.wardrobe.bad[0].clone(); a.tell("${b.file}. ${b.why}", true) }
 }
 
 pub fn App.need(mut a: App, move n: Need) { a.needs.push(n) }

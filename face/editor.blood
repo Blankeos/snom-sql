@@ -310,8 +310,7 @@ pub fn draw_editor(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, h: f32) {
                                 let from = s.start(line)
                                 let end = s.stop(line)
                                 v.stack_ix(line, ui.Box { h: .Fixed { pt: step } }) { mut v =>
-                                    if line < t.marks.len() { if t.marks[line] is .New | .Gone { v.rect("mark", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.over_srgb(l.card, if t.marks[line] is .New { l.good } else { l.bad }, if l.dark { 0.16 } else { 0.13 })) }) }) } }
-                                    else if line == caret_line && sel.at == sel.end { v.rect("now", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.with_alpha(l.ink, if l.dark { 0.009 } else { 0.035 })) }) }) }
+                                    if line < t.marks.len() { if t.marks[line] is .New | .Gone { v.rect("mark", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.over_srgb(l.card, if t.marks[line] is .New { l.good } else { l.bad }, 0.14)) }) }) } }
                                     if sel.end > sel.at && sel.at <= end && sel.end >= from && !(sel.end == from && sel.at < from) {
                                         let ca = if sel.at <= from { 0 } else { s.column(sel.at) }
                                         let cb = if sel.end > end { s.column(end) + 1 } else { s.column(sel.end) }
@@ -340,7 +339,7 @@ pub fn draw_editor(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, h: f32) {
                                         }
                                     }
                                     // What goes away steps back.
-                                    if line < t.marks.len() { if t.marks[line] is .Gone | .Rest { v.rect("away", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.with_alpha(if t.marks[line] is .Gone { ui.Color.over_srgb(l.card, l.bad, if l.dark { 0.16 } else { 0.13 }) } else { l.card }, 0.45)) }) }) } }
+                                    if line < t.marks.len() { if t.marks[line] is .Gone | .Rest { v.rect("away", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.with_alpha(if t.marks[line] is .Gone { ui.Color.over_srgb(l.card, l.bad, 0.14) } else { l.card }, 0.45)) }) }) } }
                                     if line == caret_line && focused && t.marks.is_empty() {
                                         let cx = s.column(s.caret).to_f32() * letter
                                         if t.composing.len() > 0 {
@@ -414,7 +413,7 @@ pub fn draw_hints(mut v: ui.View<Msg>, a: App, t: Tab, x: f32, y: f32) {
     let size = a.store.settings.size.to_f32() + 0.5
     let step = Tab.step_y(size)
     let shown = std.num.min<u64>(h.hints.items.len(), 9)
-    let tall = shown.to_f32() * 25.0 + 8.0
+    let tall = shown.to_f32() * 26.0 + 8.0
     let cx = x + EDIT_GUTTER + t.script.column(h.hints.from).to_f32() * size * a.cell - t.ex.to_f32() - 28.0
     let cy = y + 8.0 + (t.script.line_of(t.script.caret).to_f64() * step.to_f64() - t.ey).to_f32() + step + 2.0
     if cy + tall > a.h - 8.0 { cy = cy - step - tall - 4.0 }
@@ -423,13 +422,13 @@ pub fn draw_hints(mut v: ui.View<Msg>, a: App, t: Tab, x: f32, y: f32) {
     v.col("hints", ui.Box { h: .Fill, w: .Fill, pad: ui.Insets { left: cx, top: cy, right: 0.0, bottom: 0.0 } }) { mut v =>
         let st = float_style(l)
         st.pad = ui.Insets.all(4.0)
-        st.radius = 8.0
+        st.radius = l.r2 + 4.0
         st.blocks_input = false
         v.col("panel", ui.Box { w: .Fixed { pt: 340.0 }, h: .Fixed { pt: tall }, style: v.style(st) }) { mut v =>
             for i in from..from + shown {
                 let it: view Hint = h.hints.items[i]
                 let on = i == h.at
-                v.row_ix(i, ui.Box { h: .Fixed { pt: 25.0 }, align: .Center, gap: 8.0, style: v.style(ui.Style { pad: ui.Insets.xy(7.0, 0.0), radius: 5.0, bg: .Some(if on { l.wash(0.20) } else { ui.Color.clear() }), hover_bg: .Some(l.hush) }) }) { mut v =>
+                v.row_ix(i, ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 8.0, style: v.style(ui.Style { pad: ui.Insets.xy(7.0, 0.0), radius: l.r2, bg: .Some(if on { l.pick } else { ui.Color.clear() }), hover_bg: .Some(l.hush) }) }) { mut v =>
                     v.on_click(.Hint(i))
                     let (sym, c) = match it.kind { .Column => ("circle.fill", l.number), .Table => ("tablecells", l.accent), .Schema => ("folder", l.time), .Alias => ("link", l.dim), .Word => ("textformat", l.word), .Call => ("function", l.string) }
                     v.system_symbol("what", sym, 14.0, if it.kind is .Column { 6.0 } else { 10.5 }, ui.FACE_MEDIUM, ui.IconTint.Color { color: c })

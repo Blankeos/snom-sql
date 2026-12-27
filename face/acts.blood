@@ -54,7 +54,13 @@ pub fn App.act(mut a: App, x: Act) {
             let nice = tidy_sql(text, a.engine())
             if nice != text { a.sessions[s].tabs[i].script.replace(0, text.len(), nice, a.now); a.sessions[s].tabs[i].script.go(0, false); a.sessions[s].tabs[i].refresh(a.engine()) }
         }
-        .Look { id } => { let l = look_of(id); a.set_pref(if l.dark { .Dark(id.clone()) } else { .Light(id.clone()) }); a.set_pref(.Shade(if l.dark { .Dark } else { .Light })) }
+        .AddRow => a.hear_msg(.AddRow)
+        .Filter => a.hear_msg(.FindKey)
+        .Show { side } => a.hear_msg(.Show2(side))
+        .System => a.set_pref(.Shade(.System))
+        .Themes => a.hear_msg(.Pal(.Some(.Themes)))
+        .NewTheme => a.need(.NewTheme)
+        .Look { id } => a.set_pref(.Theme(id.clone()))
         .Open { ix } => a.hear_msg(.OpenThing(ix))
         .Structure { ix } => if a.working() && ix < a.sessions[s].things.len() { a.open_thing(a.sessions[s].things[ix].clone(), [], .Structure) }
         .Past { ix } => if a.working() && ix < a.store.past.len() { let sql = a.store.past[ix].sql.clone(); a.query_tab(sql, "") }
@@ -87,6 +93,10 @@ pub fn App.offers(a: App) -> Vec<Offer> {
         }
         return all
     }
+    if p.hunt is .Themes {
+        for t in a.all_themes() { if find.len() == 0 || match_score(t.name, find) > 0 { all.push(Offer { name: t.name.clone(), note: if t.file.len() > 0 { "yours" } else { "" }, act: .Look { id: t.id.clone() } }) } }
+        return all
+    }
     if on && (p.hunt is .Tables || find.len() > 0) {
         for i in 0..a.sessions[a.here].things.len() { let t: view Thing = a.sessions[a.here].things[i]; all.push(Offer { name: t.name.clone(), note: if t.schema.len() > 0 { t.schema.clone() } else { t.sort.word() }, act: .Open { ix: i } }) }
     }
@@ -105,7 +115,12 @@ pub fn App.offers(a: App) -> Vec<Offer> {
             }
             all.push(Offer { name: "History", keys: "⌘Y", act: .History })
             if a.can_export() { all.push(Offer { name: "Export rows", keys: "⇧⌘E", act: .Export }) }
-            if t && !q { all.push(Offer { name: "Import rows", act: .Import }) }
+            if t && !q {
+                let side = a.sessions[a.here].tabs[a.sessions[a.here].tab].side
+                if a.locked().len() == 0 { all.push(Offer { name: "Add a row", act: .AddRow }); all.push(Offer { name: "Import rows", act: .Import }) }
+                if side is .Data { all.push(Offer { name: "Filter", keys: "⌘F", act: .Filter }) }
+                for x in [("Show rows", Side.Data), ("Show structure", Side.Structure), ("Show SQL", Side.Sql)] { if x.1 != side { all.push(Offer { name: x.0, act: .Show { side: x.1 } }) } }
+            }
             all.push(Offer { name: "Reload", keys: "⌘R", act: .Reload })
             all.push(Offer { name: "Show or hide row details", keys: "⌘I", act: .Details })
             all.push(Offer { name: "Show or hide the sidebar", keys: "⌘B", act: .SideBar })
@@ -118,7 +133,9 @@ pub fn App.offers(a: App) -> Vec<Offer> {
         if on { all.push(Offer { name: "All connections", act: .Home }); all.push(Offer { name: "Disconnect", act: .Disconnect }) }
         all.push(Offer { name: if a.store.settings.vim { "Turn vim keys off" } else { "Turn vim keys on" }, act: .Vim })
         all.push(Offer { name: if a.look.dark { "Go light" } else { "Go dark" }, keys: "⇧⌘L", act: .Shade })
-        for l in looks() { all.push(Offer { name: l.name.clone(), note: "theme", act: .Look { id: l.id.clone() } }) }
+        if !(a.store.settings.shade is .System) { all.push(Offer { name: "Follow the system's light and dark", act: .System }) }
+        all.push(Offer { name: "Themes", act: .Themes })
+        all.push(Offer { name: "Make a theme", act: .NewTheme })
         all.push(Offer { name: "Who answers when you ask", act: .Helper })
         all.push(Offer { name: "Settings", keys: "⌘,", act: .Settings })
         all.push(Offer { name: "Keyboard shortcuts", keys: "⌘/", act: .Keys })
@@ -130,6 +147,13 @@ pub fn App.offers(a: App) -> Vec<Offer> {
     let out: Vec<Offer> = []
     for f in found { if out.len() >= 200 { break }; out.push(all[f.1].clone()) }
     out
+}
+
+/// The themes that came with the app, then those somebody made.
+pub fn App.all_themes(a: App) -> Vec<Theme2> {
+    let all = themes()
+    for t in a.wardrobe.own { all.push(t.clone()) }
+    all
 }
 
 /// Text on one line, with every run of space as one.
