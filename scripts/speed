@@ -3,7 +3,8 @@
 
 Needs a release build (`just build`). SNOM_BIN picks another one to compare with, SNOM_SPEED_DIR says where the
 made-up tables go, and they can be large. Every picture shows cells that were not in the one before it, which is
-harder than a person scrolling. `cap` is how many rows a result may have.
+harder than a person scrolling, except `gently`. `far` is at the last column, `beside` has the row's details
+open. A NAME can also be a file with a table `t` in it. SNOM_SIZE is the window, in points.
 """
 import json, os, pathlib, re, shutil, sqlite3, subprocess, sys, tempfile, threading, time
 
@@ -26,9 +27,9 @@ CASES = {
     "1k x 10": (1_000, 10, MIXED), "1k x 100": (1_000, 100, MIXED), "1k x 500": (1_000, 500, MIXED), "1k x 1000": (1_000, 1_000, MIXED), "1k x 2000": (1_000, 2_000, MIXED),
     "100k x 10": (100_000, 10, MIXED), "100k x 100": (100_000, 100, MIXED), "100k x 500": (100_000, 500, MIXED), "100k x 1000": (100_000, 1_000, MIXED),
     "1M x 10": (1_000_000, 10, MIXED), "1M x 50": (1_000_000, 50, MIXED), "1M x 100": (1_000_000, 100, MIXED),
-    "5M x 10": (5_000_000, 10, MIXED), "10M x 10": (10_000_000, 10, MIXED), "20M x 5": (20_000_000, 5, MIXED),
+    "5M x 10": (5_000_000, 10, MIXED), "10M x 10": (10_000_000, 10, MIXED), "20M x 10": (20_000_000, 10, MIXED), "30M x 10": (30_000_000, 10, MIXED),
     "nulls": (100_000, 100, ["case when n % 50 = 0 then n end"]), "unicode": (100_000, 20, [WORDS]),
-    "long 100 KB": (1_000, 10, ["n", LONG.format(bytes=100_000)]), "long 1 MB": (100, 10, ["n", LONG.format(bytes=1_000_000)]),
+    "json 50 KB": (1_000, 10, ["n", LONG.format(bytes=50_000)]), "long 100 KB": (1_000, 10, ["n", LONG.format(bytes=100_000)]), "long 1 MB": (100, 10, ["n", LONG.format(bytes=1_000_000)]),
     "long 10 MB": (20, 5, ["n", LONG.format(bytes=10_000_000)]),
 }
 USUAL = ["1k x 10", "1k x 100", "1k x 500", "1k x 1000", "100k x 10", "100k x 100", "100k x 500", "1M x 10", "nulls", "unicode", "long 100 KB"]
@@ -72,7 +73,7 @@ def play(path, steps):
         while going[0]:
             kb = subprocess.run(["ps", "-o", "rss=", "-p", str(w.pid)], capture_output=True, text=True).stdout.strip()
             most[0] = max(most[0], int(kb or 0) / 1024)
-            if most[0] > 9000:
+            if most[0] > 7000:
                 w.kill()
             time.sleep(0.2)
     t = threading.Thread(target=look)
@@ -98,12 +99,14 @@ def frames(line):
 
 
 def show(name):
-    rows, cols, _ = CASES[name]
-    path = table(name)
+    own = name not in CASES
+    rows, cols, _ = (0, 0, None) if own else CASES[name]
+    path = pathlib.Path(name) if own else table(name)
+    name = path.stem if own else name
     down = 1000
     far = ["key cmd+right", "wait 50"]
-    glides = [("down", f"{PICTURES},0,{down}"), ("across", f"{PICTURES},900,0"), ("both", f"{PICTURES},900,{down}")]
-    steps = ["key cmd+t", "type select * from t", "clock", "key cmd+enter", "idle", "clock load", "wait 300", "drag 800,369 800,60", "wait 100", "click 700,600", "wait 100"]
+    glides = [("gently", f"{PICTURES},0,60"), ("down", f"{PICTURES},0,{down}"), ("across", f"{PICTURES},900,0"), ("both", f"{PICTURES},900,{down}")]
+    steps = ["key cmd+t", "type select * from t", "clock", "key cmd+enter", "idle", "clock load", "wait 300", f"drag 800,{round(40 + (int(size.split('x')[1]) - 124) * 0.42)} 800,60", "wait 100", "click 700,600", "wait 100"]
     if os.environ.get("SNOM_SHOTS"):
         steps += ["shot start"]
     for _ in range(ROUNDS):
@@ -111,9 +114,10 @@ def show(name):
             steps += [f"glide {g}", "key home", "key cmd+left", "wait 50"]
         steps += far + [f"glide {PICTURES},0,{down}", "key home", "key cmd+left", "wait 50"]
     steps += ["clock memory", "wait 1200"]
-    if rows * cols <= 10_000_000 and "long" not in name:
+    if rows * cols <= 100_000_000 and "long" not in name:
         steps += ["key cmd+a", "clock", "key cmd+c", "clock copy"]
     steps += ["key home", "key cmd+left", "clock", "key cmd+i", "wait 20", "clock details"]
+    steps += [f"glide {PICTURES // 2},0,60", "key home"]
     steps += [f"key down"] + [x for _ in range(20) for x in ("clock", "key down", "clock step")]
     if os.environ.get("SNOM_SHOTS"):
         steps += ["shot end"]
@@ -125,11 +129,11 @@ def show(name):
             k = x.split()[1]
             v = {a: int(b) / 1000 for a, b in re.findall(r"(\w+)=(\d+)", x)}
             clocks[k] = max((clocks.get(k, v), v), key=lambda y: y["busy"])
-    if len(runs) < 4 * ROUNDS or "load" not in clocks:
+    if len(runs) <= 5 * ROUNDS or "load" not in clocks:
         print(f"{name:12} did not finish: {said[-2:]}, {most:.0f} MB at most", flush=True)
         return
-    calm = [min(runs[i::4], key=lambda r: r[2]) for i in range(4)]
-    f = "  ".join(f"{k} {r[0]:5.2f} {r[1]:5.2f} {r[2]:5.2f}" for k, r in zip(("down", "across", "both", "far"), calm))
+    calm = [min(runs[i:5 * ROUNDS:5], key=lambda r: r[2]) for i in range(5)] + runs[-1:]
+    f = "  ".join(f"{k} {r[0]:5.2f} {r[1]:5.2f} {r[2]:5.2f}" for k, r in zip(("gently", "down", "across", "both", "far", "beside"), calm))
     c = clocks
     print(f"{name:12} {f}  | load {c['load']['all']:7.0f}  shown {c['load']['all'] - c['load']['ran']:6.0f}  busy {c['load']['busy']:6.1f} | {held:5.0f} MB, {most:5.0f} at most"
           f" | copy {c['copy']['busy'] if 'copy' in c else -1:7.0f} | details {c['details']['busy']:5.1f} step {c['step']['busy']:5.1f}", flush=True)

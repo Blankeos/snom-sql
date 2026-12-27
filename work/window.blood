@@ -245,6 +245,7 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
     let slide: (f32, f32) = (0.0, 0.0)
     let stood: (f64, f64) = (0.0, 0.0)
     let took: Vec<u64> = []
+    let glided: u64 = 0
     // What a script timed: since when, and the longest the window was busy with one turn since then.
     let timed: u64 = 0
     let longest: u64 = 0
@@ -317,7 +318,7 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
                     "roll" => if cut_at(s.with, " ") is .Some((p, by)) { let (x, y) = point_of(p); let (dx, dy) = point_of(by); scene.input(mut a, .Wheel { x, y, dy, dx, precise: true }) }
                     "wheel" => { let (x, y) = point_of(s.with); scene.input(mut a, .Wheel { x: a.w * 0.6, y: a.h * 0.7, dy: y, dx: x, precise: true }) }
                     // So many pictures, each scrolled this far from the one before: 300,0,40.
-                    "glide" => if cut_at(s.with, ",") is .Some((n, by)) { glide = whole(n) ?? 0; slide = point_of(by); stood = (-1.0, -1.0); took = [] }
+                    "glide" => if cut_at(s.with, ",") is .Some((n, by)) { glide = whole(n) ?? 0; slide = point_of(by); stood = (-1.0, -1.0); took = []; glided = woke }
                     // Time since the last `clock`, under a name.
                     "clock" => {
                         if s.with.len() > 0 {
@@ -403,7 +404,7 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
                 took.sort()
                 let all: u64 = 0
                 for t in took { all += t }
-                std.sys.Stdio.write_out("${took.len()} pictures: ${all / took.len() / 1000} µs each, ${took[took.len() / 2] / 1000} in the middle, ${took[took.len() * 95 / 100] / 1000} at the 95th, ${took[took.len() * 99 / 100] / 1000} at the 99th, ${took[took.len() - 1] / 1000} at worst\n") ?? ()
+                std.sys.Stdio.write_out("${took.len()} pictures: ${all / took.len() / 1000} µs each, ${took[took.len() / 2] / 1000} in the middle, ${took[took.len() * 95 / 100] / 1000} at the 95th, ${took[took.len() * 99 / 100] / 1000} at the 99th, ${took[took.len() - 1] / 1000} at worst, ${took.len() * SECOND / (std.sys.Clock.now() - glided)} a second\n") ?? ()
             }
         }
         if film > 0 { let _ = sh.screenshot("${start.watch}/film-${10000 + film}.png"); film += 1 }
