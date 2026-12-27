@@ -14,6 +14,8 @@ pub fn App.act(mut a: App, x: Act) {
         .Tables => if a.working() { a.hear_msg(.Pal(.Some(.Tables))) }
         .Export => if a.can_export() { a.sheet = .Export { format: .Csv } } else { a.tell("Only the rows of a table or a reading query can be exported", true) }
         .Import => { let why = a.locked(); if why.len() > 0 { a.tell(if why == "No table" { "Open the table to import into first" } else { why }, true) } else { a.need(.ImportFile) } }
+        .Backup => a.back_up()
+        .Restore => if a.copy_works() { a.sheet = .Copy } else { a.need(.PickFile) }
         .Reload => if a.working() {
             if a.sessions[s].link is .Down { a.reopen(s); return }
             if a.has_tab() && a.sessions[s].tabs[a.sessions[s].tab].kind is .Table {
@@ -123,6 +125,7 @@ pub fn App.offers(a: App) -> Vec<Offer> {
                 if !(side is .Structure) { all.push(Offer { name: "Show structure", act: .Show { side: .Structure } }) }
                 if !(side is .Sql) { all.push(Offer { name: "Show SQL", act: .Show { side: .Sql } }) }
             }
+            all.push(Offer { name: "Back up ${a.engine().name()} database", act: .Backup })
             all.push(Offer { name: "Reload", keys: "⌘R", act: .Reload })
             all.push(Offer { name: "Show or hide row details", keys: "⌘I", act: .Details })
             all.push(Offer { name: "Show or hide the sidebar", keys: "⌘B", act: .SideBar })
@@ -131,6 +134,7 @@ pub fn App.offers(a: App) -> Vec<Offer> {
         }
         for i in 0..a.sessions.len() { if !on || i != a.here { all.push(Offer { name: a.sessions[i].profile.label(), note: "open connection", act: .Session { ix: i } }) } }
         for c in a.store.profiles { if !(a.sessions.any { x => x.profile.id == c.id }) { all.push(Offer { name: c.label(), note: "connect", act: .Connect { id: c.id } }) } }
+        all.push(Offer { name: "Restore a backup", act: .Restore })
         all.push(Offer { name: "New connection", keys: "⌘N", act: .NewConnection })
         if on { all.push(Offer { name: "All connections", act: .Home }); all.push(Offer { name: "Disconnect", act: .Disconnect }) }
         all.push(Offer { name: if a.store.settings.vim { "Turn vim keys off" } else { "Turn vim keys on" }, act: .Vim })

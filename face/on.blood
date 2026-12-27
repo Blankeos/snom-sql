@@ -113,6 +113,9 @@ pub fn App.hear_msg(mut a: App, msg: Msg) {
         .SideDrag(x) => { a.store.settings.side = std.num.clamp<f64>(x.to_f64(), 180.0, 520.0); a.need(.SaveSettings) }
         .Do(x) => { a.menu = .None; a.pal = .None; a.act(x) }
         .Ask(x) => a.ask_msg(x)
+        .Back(x) => a.copy_msg(x)
+        .BackUp(id) => { a.wish = id; for k in 0..a.sessions.len() { if a.sessions[k].profile.id == id && a.sessions[k].link is .Up { a.wish = 0; a.hear_msg(.Session(k)); a.back_up(); return } }; a.need(.Connect { id }) }
+        .OpenPage(url) => a.need(.OpenUrl { url: url.clone() })
         .Fix => a.ask_fix()
         .Escape => a.escape()
         .Enter => a.enter()
@@ -484,6 +487,7 @@ pub fn App.pasted(mut a: App, text: str) {
 pub fn App.escape(mut a: App) {
     if a.pal is .Some(_) { a.pal = .None; a.refocus(); return }
     if !(a.menu is .None) { let back = a.sheet is .None && !(a.menu is .Column { .. } | .Op { .. }); a.menu = .None; if back { a.refocus() }; return }
+    if a.sheet is .Copy { a.copy_escape(); return }
     if !(a.sheet is .None) { a.sheet = .None; a.refocus(); return }
     if !a.has_tab() { if a.home && !a.sessions.is_empty() { a.home = false }; return }
     let s = a.here
@@ -511,6 +515,7 @@ pub fn App.enter(mut a: App) {
         .Review { .. } => a.hear_msg(.Apply)
         .Confirm { .. } => a.yes()
         .Export { .. } => a.hear_msg(.ExportGo)
+        .Copy => a.copy_go()
         .Import { .. } => a.import_go()
         .Value { .. } => a.save_value()
         .SaveQuery { .. } => a.keep_query()
@@ -552,6 +557,7 @@ pub fn App.unsaved(a: App) -> u64 { let n: u64 = 0; for s in a.sessions { n += s
 
 pub fn App.ask_quit(mut a: App) {
     let waiting = a.unsaved()
+    if waiting == 0 && a.copy_works() { a.sheet = .Confirm { title: "Quit snom-sql?", text: "A copy is still being made. It stops, and nothing half finished stays.", code: "", yes: "Quit", wait: .Quit }; return }
     if waiting == 0 { a.need(.Quit); return }
     a.sheet = .Confirm { title: "Quit snom-sql?", text: "${waiting} changed ${if waiting == 1 { "row is" } else { "rows are" }} not saved.", code: "", yes: "Quit", wait: .Quit }
 }
@@ -847,6 +853,7 @@ pub fn App.import_go(mut a: App) {
 
 /// The person chose where an export goes.
 pub fn App.save_to(mut a: App, path: str) {
+    if a.sheet is .Copy { a.copy_to(path); return }
     let f: Format = match a.sheet { .Export { format } => format, _ => return }
     if !a.has_tab() { return }
     let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]

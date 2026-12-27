@@ -161,7 +161,7 @@ pub struct Offer { name: str, note: str = "", keys: str = "", act: Act }
 
 @derive(Eq, Show)
 pub enum Act {
-    None, NewQuery, NewConnection, Home, Settings, Keys, History, Tables, Export, Import, Reload, SideBar, Details, Vim, Shade, System, Themes, NewTheme, AddRow, Filter, Show { side: Side }, CloseTab, Disconnect, Run, RunAll, Save, Format, Ask, Helper
+    None, NewQuery, NewConnection, Home, Settings, Keys, History, Tables, Export, Import, Backup, Restore, Reload, SideBar, Details, Vim, Shade, System, Themes, NewTheme, AddRow, Filter, Show { side: Side }, CloseTab, Disconnect, Run, RunAll, Save, Format, Ask, Helper
     Look { id: str }, Open { ix: u64 }, Structure { ix: u64 }, Past { ix: u64 }, Kept { id: u64 }, Connect { id: u64 }, Session { ix: u64 }, Database { name: str }
 }
 
@@ -181,6 +181,8 @@ pub enum Sheet {
     Settings
     Keys
     Export { format: Format }
+    /// A whole database, backed up or restored. What is known of it is in `copying`.
+    Copy
     Import { rows: Rows, map: Vec<Option<u64>>, name: str }
     /// One value at full size.
     Value { row: u64, col: u64, tab: Tab, raw: str }
@@ -203,7 +205,11 @@ pub enum PasteTo { Editor, Grid }
 pub enum Need {
     Copy { text: str }, Paste
     Job { lane: u64, job: u64 }, Stop { lane: u64 }
-    SaveSettings, SaveProfiles, SaveKept, SavePast, SaveDesks
+    SaveSettings, SaveProfiles, SaveKept, SavePast, SaveDesks, SaveMade
+    /// Starts the copy that waits, with the password of its connection.
+    Copying { sure: bool }
+    /// A text that turned out to be no backup, and a file to look at.
+    OpenText { path: str }, Peek { path: str, chosen: bool }
     PickFile, ImportFile, ExportFile { name: str }, DatabaseFile
     Secret { name: str, text: str }, Connect { id: u64 }, Test, Errand, Title { text: str }, Shade, NewTheme, OpenUrl { url: str }, Reveal { path: str }, Quit
 }
@@ -217,7 +223,7 @@ pub enum Msg {
     GridIn(ui.InputEvent), EditIn(ui.InputEvent), SideIn(ui.InputEvent), ValueIn(ui.InputEvent)
     Split(f32), SideDrag(f32), Hold(Option<f32>), PalAt(u64)
     // Everywhere
-    Do(Act), Ask(AskMsg), Fix, Escape, Enter, CloseMenu, Zoom, SaveKey, FindKey, Tab(i64), Url(str)
+    Do(Act), Ask(AskMsg), Back(CopyMsg), BackUp(u64), OpenPage(str), Fix, Escape, Enter, CloseMenu, Zoom, SaveKey, FindKey, Tab(i64), Url(str)
     Pal(Option<Hunt>), PalText(str), PalMove(i64), PalPick(u64)
     ShowMenu(Menu), Toasted, CopyText(str)
     // Home and the form
@@ -276,6 +282,13 @@ pub struct App {
     next_tab: u64 = 1
     focus: Option<ui.Id> = .None
     asking: Option<Asking> = .None
+    copying: Option<Copying> = .None
+    /// A file is being looked at.
+    peeking: bool = false
+    /// The connection that is opened to be backed up. 0 for none.
+    wish: u64 = 0
+    /// When it quits even if a copy has not stopped yet. 0 when nobody asked to quit.
+    leaving: u64 = 0
     ask_turn: u64 = 0
     /// The agents found on this computer, once somebody looked.
     agents: Option<Vec<u64>> = .None

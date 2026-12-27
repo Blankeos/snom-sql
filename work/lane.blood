@@ -23,6 +23,8 @@ pub enum Job {
     FindAgents
     /// Looks for a database's own programs.
     FindTools { names: Vec<str> }
+    /// Looks at what a file is. `chosen` says it was picked to be restored.
+    Peek { path: str, chosen: bool }
     /// Backs up or restores a whole database. `sure` says that what is there may be replaced.
     Copy { ask: CopyAsk, tool: str, sure: bool }
     Close
@@ -51,6 +53,7 @@ pub enum News {
     /// A restore waits, because the database has things in it.
     CopyHeld { holds: u64 }
     Copied { end: CopyEnd }
+    Peeked { path: str, head: FileHead, size: u64, mark: str, chosen: bool }
 }
 
 pub struct Note { lane: u64, news: News }
@@ -71,6 +74,7 @@ pub fn lane(id: u64, jobs: std.sync.Channel<Job>, out: std.sync.Channel<Note>) n
         if job is .Errand { errand } { provide { Stop.On(id), Way.Direct } { run_errand(id, errand, out) }; continue }
         if job is .FindAgents { send_news(out, id, .Agents { found: find_agents() }); continue }
         if job is .FindTools { names } { let found: Vec<(str, Vec<Tool>)> = []; for n in names { found.push((n.clone(), find_tools(n))) }; send_news(out, id, .Tools { found }); continue }
+        if job is .Peek { path, chosen } { send_news(out, id, .Peeked { path: path.clone(), head: peek_file(path), size: file_size(path), mark: file_mark(path), chosen }); continue }
         if job is .Copy { ask, tool, sure } { provide { Stop.On(id) } { seat.carry(id, ask, tool, sure, out) }; continue }
         provide { Stop.On(id) } { seat.take(id, job, out) }
     }

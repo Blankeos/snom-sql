@@ -76,6 +76,14 @@ priv fn read_whole(path: str) -> Option<str> needs { std.sys.Fs } {
 /// Opens a file that was dropped or chosen: a database, or text to run or import.
 priv fn take_file(mut a: App, path: str) needs { std.sys.Fs } {
     let low = std.text.ascii_lower_str(path).clone()
+    let opens = low.ends_with(".sqlite") || low.ends_with(".sqlite3") || low.ends_with(".db") || low.ends_with(".db3") || low.ends_with(".duckdb") || low.ends_with(".ddb") || low.ends_with(".csv") || low.ends_with(".tsv")
+    // Anything else could be a backup, which shows from what is in it.
+    if !opens && !(a.sheet is .Form { .. }) { a.need(.Peek { path: path.clone(), chosen: false }); return }
+    open_text(mut a, path)
+}
+
+priv fn open_text(mut a: App, path: str) needs { std.sys.Fs } {
+    let low = std.text.ascii_lower_str(path).clone()
     let words_in = low.ends_with(".sql") || low.ends_with(".js") || low.ends_with(".csv") || low.ends_with(".tsv") || low.ends_with(".json") || low.ends_with(".jsonl") || low.ends_with(".ndjson")
     if !words_in || a.sheet is .Form { .. } { a.hear_msg(.GotFile(path.clone())); return }
     if read_whole(path) is .Some(t) { a.got_text(std.path.file_name(path) ?? path.clone(), t) } else { a.tell("${path} could not be read as text", true) }
@@ -119,6 +127,10 @@ priv fn serve(mut a: App, mut sh: ui.Window, mut d: Dirty, mut vault: Vault, lan
                 .SaveKept => d.kept = true
                 .SavePast => d.past = true
                 .SaveDesks => d.desks = true
+                .SaveMade => a.store.save_made()
+                .Copying { sure } => { let secret = if a.copying is .Some(c) { if c.profile.id > 0 { vault.get(secret_name(c.profile.id)) } else { "" } } else { "" }; a.copy_send(sure, secret) }
+                .OpenText { path } => open_text(mut a, path)
+                .Peek { path, chosen } => { a.peeking = true; a.job(COPY_LANE, .Peek { path: path.clone(), chosen }) }
                 .Secret { name, text } => if !vault.put(name, text) { a.tell("The Keychain did not take the password, so it is only known until you quit", true) }
                 .Connect { id } => { let secret = vault.get(secret_name(id)); if a.profile(id) is .Some(p) { a.connect(p, secret) } }
                 .Test => {
@@ -140,12 +152,14 @@ priv fn serve(mut a: App, mut sh: ui.Window, mut d: Dirty, mut vault: Vault, lan
                 .Title { text } => if !watching { Shell.window_title(if text == "snom-sql" { text.clone() } else { "${text} · snom-sql" }) }
                 .Shade => { a.dress(); let _ = sh.set_theme(if a.look.dark { .Dark } else { .Light }) }
                 .NewTheme => new_theme(mut a, watching)
-                .DatabaseFile | .PickFile => { let p = choose_file(); if p.len() > 0 { a.hear_msg(.GotFile(p)) } }
+                .DatabaseFile => { let p = choose_file(); if p.len() > 0 { a.hear_msg(.GotFile(p)) } }
+                .PickFile => { let p = choose_file(); if p.len() > 0 { a.need(.Peek { path: p, chosen: true }) } }
                 .ImportFile => { let p = choose_file(); if p.len() > 0 { take_file(mut a, p) } }
                 .ExportFile { name } => { let p = if watching { std.path.join(a.store.folder, name) } else { choose_place(name) }; if p.len() > 0 { a.hear_msg(.SaveTo(p)) } }
                 .OpenUrl { url } => Shell.open_url(url)
                 .Reveal { path } => Shell.reveal(path)
-                .Quit => go_on = false
+                // A copy is stopped first, and takes what it half wrote with it.
+                .Quit => if a.copy_works() { if a.leaving == 0 { a.leaving = a.now + 6 * SECOND; a.copy_msg(.Stop) } } else { go_on = false }
             }
         }
         a.settle()
@@ -156,7 +170,7 @@ priv fn serve(mut a: App, mut sh: ui.Window, mut d: Dirty, mut vault: Vault, lan
 /// What the menu's numbers mean.
 priv fn menu_msg(n: u64) -> Msg {
     match n {
-        1 => .Do(.Settings), 2 => .Do(.NewQuery), 3 => .Do(.NewConnection), 4 => .Do(.Import), 5 => .Do(.Export), 6 => .Do(.CloseTab), 7 => .Do(.Disconnect)
+        1 => .Do(.Settings), 2 => .Do(.NewQuery), 3 => .Do(.NewConnection), 4 => .Do(.Import), 5 => .Do(.Export), 6 => .Do(.CloseTab), 7 => .Do(.Disconnect), 8 => .Do(.Backup), 9 => .Do(.Restore)
         10 => .Pal(.Some(.Commands)), 11 => .Pal(.Some(.Tables)), 12 => .Do(.History), 13 => .Do(.SideBar), 14 => .Do(.Details), 15 => .Do(.Reload), 16 => .Do(.Shade), 20 => .Do(.Keys)
         _ => .None
     }
@@ -178,6 +192,8 @@ priv fn App.awaits(a: App) -> bool {
     if a.sheet is .Helper { form } { if form.trying || a.agents is .None { return true } }
     if a.asking is .Some(x) { if x.at is .Reading | .Waiting { return true } }
     for s in a.sessions { if s.link is .Opening || !s.listed && s.link is .Up { return true }; for t in s.tabs { if t.running || t.adding { return true } } }
+    if a.peeking { return true }
+    if a.copying is .Some(c) { if c.at is .Works || c.at is .Choose && c.tool is .None && c.fault is .None { return true } }
     a.toast_until > a.now + 60 * SECOND
 }
 
@@ -260,7 +276,7 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
             if e.kind == ui.engine.EV_UP { a.look.hand = Hand {} }
         }
         if !open || scene.quit { break }
-        if !watching && Shell.quitting(a.unsaved()) != 0 { a.ask_quit(); touched = true }
+        if !watching && Shell.quitting(a.unsaved() + (if a.copy_works() { 1 } else { 0 })) != 0 { a.ask_quit(); touched = true }
 
         // Off screen there is no display to keep time by.
         if watching { let _ = sh.route_event(ui.engine.HostEvent { kind: 1, mods: 0, a: 0, b: 0, t_ns: clock }, mut scene, mut a) }
@@ -332,6 +348,7 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
             if move got is .Some(x) { a.hear_note(x); touched = true }
         }
         if !serve(mut a, mut sh, mut d, mut vault, lanes, watching) { break }
+        if a.leaving > 0 && (!a.copy_works() || now > a.leaving) { break }
         if d.any() { if d.since == 0 { d.since = now } else if now > d.since + SECOND { save_all(a, mut d) } }
         if a.toast.len() > 0 && now > a.toast_until { a.toast = ""; touched = true }
 
@@ -372,7 +389,7 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
         // Tab only reaches what can be seen, so a form keeps the field after this one in sight.
         if scene.focused() != near {
             near = scene.focused()
-            let form: Option<str> = match a.sheet { .Form { .. } => .Some("form"), .Helper { .. } => .Some("helper"), _ => .None }
+            let form: Option<str> = match a.sheet { .Form { .. } => .Some("form"), .Helper { .. } => .Some("helper"), .Copy => .Some("copy"), _ => .None }
             if form is .Some(key) && scene.rect_of(ui.key("root").child(key).child("frame").child("panel").child("body")) is .Some(band) && scene.rect_of(near) is .Some(r) {
                 let dy = if r.y + r.h + 56.0 > band.y + band.h { r.y + r.h + 56.0 - band.y - band.h } else if r.y - 56.0 < band.y { r.y - 56.0 - band.y } else { 0.0 }
                 if dy != 0.0 { scene.input(mut a, .Wheel { x: band.x + band.w * 0.5, y: band.y + band.h * 0.5, dy, dx: 0.0, precise: true }); touched = true; again = true }
@@ -394,12 +411,14 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
 
 /// One line about where things stand, for scripts that check the app.
 pub fn App.report(a: App) -> str {
-    if !a.working() { return "home connections=${a.store.profiles.len()} toast=${a.toast}" }
+    let copy = if a.copying is .Some(c) { " copy=${c.at} into=${c.into} path=${c.path}${if c.fault is .Some(f) { " copy_fault=${f.text}" } else { "" }}${if c.end is .Some(e) { if e.fault is .Some(f) { " copy_error=${f.text}" } else { " copied=${e.bytes}" } } else { "" }}" } else { "" }
+    if !a.working() { return "home connections=${a.store.profiles.len()}${copy} toast=${a.toast}" }
     let s: view Session = a.sessions[a.here]
     let head = "${if a.pal is .Some(p) { "palette=${p.text}@${p.at} " } else { "" }}${s.profile.engine.name()} up=${s.link is .Up} things=${s.things.len()} tabs=${s.tabs.len()}"
     if s.fault is .Some(f) { head.push(" fault=${f.text}") }
     if a.asking is .Some(x) { head.push(" ask=${x.at} text=${x.text}") }
     if !(a.sheet is .None) { head.push(" sheet") }
+    head.push(copy)
     if a.has_tab() {
         let t: view Tab = s.tabs[s.tab]
         head.push(" tab=${t.title} rows=${t.count()} cols=${t.width()} at=${t.grid.row},${t.grid.col} draft=${t.draft.count()}")

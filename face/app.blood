@@ -74,7 +74,7 @@ pub fn App.free_lanes(a: App) -> Option<u64> {
 pub const LANES: u64 = 12
 /// One more tries out connections, and one more asks for statements.
 pub const ASK_LANE: u64 = 13
-pub const ALL_LANES: u64 = 14
+pub const ALL_LANES: u64 = 15
 
 /// Opens a connection. The password is already at hand.
 pub fn App.connect(mut a: App, p: Profile, password: str) {

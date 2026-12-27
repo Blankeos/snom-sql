@@ -21,6 +21,7 @@ pub fn draw_home(mut v: ui.View<Msg>, a: App) {
                     v.on_key(.Up, ui.Mods {}, .HomeMove(-1))
                     if !a.sessions.is_empty() { press(mut v, l, "back", "Back to ${a.sessions[a.here].profile.label()}", .Bare, .Session(a.here)) }
                     knob(mut v, l, "new", "New connection ⌘N", "plus", CONTROL, false, .Do(.NewConnection))
+                    knob(mut v, l, "restore", "Restore a backup", "arrow.up.doc", CONTROL, false, .Do(.Restore))
                     knob(mut v, l, "prefs", "Settings ⌘,", "gearshape", CONTROL, false, .Do(.Settings))
                 }
                 let ids = a.shown_connections()
@@ -76,6 +77,7 @@ priv fn connection_row(mut v: ui.View<Msg>, a: App, p: Profile, on: bool, w: f32
             }
             if over {
                 v.row("do", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                    if p.engine.kinds().len() > 0 { knob(mut v, l, "back", "Back up ${p.label()}", "arrow.down.to.line", CONTROL, false, .BackUp(p.id)) }
                     knob(mut v, l, "edit", "Edit ${p.label()}", "slider.horizontal.3", CONTROL, false, .Edit(p.id))
                     knob(mut v, l, "copy", "Duplicate ${p.label()}", "plus.square.on.square", CONTROL, false, .Double(p.id))
                     knob(mut v, l, "remove", "Remove ${p.label()}", "trash", CONTROL, false, .Forget(p.id))

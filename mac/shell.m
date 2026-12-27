@@ -268,6 +268,9 @@ void snom_menu_setup(void) {
     own(file, @"Import…", 4, @"", 0);
     own(file, @"Export…", 5, @"e", cmd | shift);
     [file addItem:NSMenuItem.separatorItem];
+    own(file, @"Back Up…", 8, @"", 0);
+    own(file, @"Restore…", 9, @"", 0);
+    [file addItem:NSMenuItem.separatorItem];
     own(file, @"Close Tab", 6, @"w", cmd);
     own(file, @"Disconnect", 7, @"", 0);
     item(bar, @"File", NULL, @"").submenu = file;

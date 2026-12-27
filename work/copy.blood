@@ -28,11 +28,13 @@ pub struct CopyStep {
     size: u64 = 0
     /// The last of what the program printed.
     log: str = ""
+    /// The command that runs, without its password.
+    command: str = ""
 }
 
 /// How a copy ended.
 @derive(Eq, Show)
-pub struct CopyEnd { restore: bool, path: str, into: str = "", bytes: u64 = 0, rows: u64 = 0, took_ns: u64 = 0, note: str = "", fault: Option<Fault> = .None, log: str = "" }
+pub struct CopyEnd { restore: bool, path: str, into: str = "", bytes: u64 = 0, rows: u64 = 0, took_ns: u64 = 0, note: str = "", fault: Option<Fault> = .None, log: str = "", mark: str = "" }
 
 /// Tells the window how it goes, no more than ten times a second.
 pub struct Teller { lane: u64, step: CopyStep = CopyStep {}, note: str = "", rows: u64 = 0, last: u64 = 0, began: u64 = 0 }
@@ -65,6 +67,19 @@ pub fn peek_file(path: str) -> FileHead needs { Programs } {
     let n = { let into: [u8] = b.slice_mut(0, HEAD_MOST); Programs.peek(path, mut into) }
     if n < 2 { return FileHead {} }
     read_file_head(b.view_of()[1..n], b[0] == 1)
+}
+
+/// What tells one file from another: how long it is, and a sum of its beginning and its end.
+pub fn file_mark(path: str) -> str needs { std.sys.Fs } {
+    let size = file_size(path)
+    let b = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        let _ = std.sys.Fs.read_at(fd, 0, 65536, mut b) ?? 0
+        let _ = std.sys.Fs.read_at(fd, if size > 65536 { size - 65536 } else { 0 }, 65536, mut b) ?? 0
+        std.sys.Fs.close(move fd)?
+    } catch { std.sys.IoError { .. } => return "" }
+    "${size}-${std.enc.hex_str(std.crypto.sha256(b.view_of()))}"
 }
 
 /// Runs a small program to its end and gives back what it printed.
@@ -109,6 +124,8 @@ priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys
 priv fn run_tool(r: Run, name: str, room: str, watch: str, out: std.sync.Channel<Note>, mut t: Teller) needs { Tools, Stop } fails { Fault } {
     for f in r.files { try { write_private(std.path.join(room, f.0), f.1)? } catch { std.sys.IoError { .. } => fail Fault.of("The private file for the password could not be written") } }
     let word = std.enc.hex_str((try { std.sys.Random.bytes(12)? } catch { _ => fail Fault.of("No random numbers") }).view_of())
+    // Looking a file over is not what somebody asked for.
+    if name != "gzip" && t.step.now != "Reading it back" { t.step.command = r.shown() }
     let words: Vec<str> = [r.tool.clone()]
     for a in r.args { words.push(a.replace("{room}", room).replace("{word}", word)) }
     let env: Vec<str> = []
@@ -244,6 +261,7 @@ pub fn Seat.backup(mut s: Seat, ask: CopyAsk, tool: str, room: str, out: std.syn
     try { std.sys.Fs.rename(file, ask.path)? } catch { e => fail write_fault(e, folder) }
     done = true
     end.bytes = size
+    end.mark = file_mark(ask.path)
 }
 
 /// `sqlite3` ends well even when it had to give up. Its last line says which it was.
