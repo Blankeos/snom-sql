@@ -327,9 +327,9 @@ priv fn d1_sql_fault(said: str) -> Fault {
     let low = std.text.ascii_lower_str(f.text)
     f.hint = if low.contains("pattern too complex") { "D1 takes patterns of at most 50 bytes. instr() finds longer texts." }
         else if low.starts_with("not authorized") { "D1 does not allow this one." }
+        else if low.contains("overloaded") || low.contains("queued") { "A D1 database does one thing at a time. Try again in a moment." }
         else if low.contains("too long") || low.contains("too big") || f.code == "SQLITE_TOOBIG" { "D1 takes statements of at most 100 KB, and texts, blobs and rows of at most 2 MB." }
         else if low.contains("too many columns") { "D1 takes at most 100 columns." }
-        else if low.contains("overloaded") || low.contains("queued") { "A D1 database does one thing at a time. Try again in a moment." }
         else if low.contains("maximum db size") || f.code == "SQLITE_FULL" { "A D1 database holds 10 GB, or 500 MB on the free plan." }
         else if low.contains("timeout") || low.contains("timed out") || low.contains("time limit") { "D1 gives a statement 30 seconds." }
         else { "" }
