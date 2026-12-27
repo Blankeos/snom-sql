@@ -49,6 +49,7 @@ class Base:
     def __init__(self, name):
         self.name = name
         self.db = sqlite3.connect(":memory:", check_same_thread=False, isolation_level=None)
+        self.db.text_factory = lambda b: b.decode("utf-8", "replace")
         self.db.execute("PRAGMA foreign_keys = ON")
         self.db.executescript("CREATE TABLE _cf_KV (key TEXT PRIMARY KEY, value BLOB) WITHOUT ROWID")
         # Older Pythons cannot take an authorizer away again, so it is told when to look.
