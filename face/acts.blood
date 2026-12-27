@@ -119,7 +119,9 @@ pub fn App.offers(a: App) -> Vec<Offer> {
                 let side = a.sessions[a.here].tabs[a.sessions[a.here].tab].side
                 if a.locked().len() == 0 { all.push(Offer { name: "Add a row", act: .AddRow }); all.push(Offer { name: "Import rows", act: .Import }) }
                 if side is .Data { all.push(Offer { name: "Filter", keys: "⌘F", act: .Filter }) }
-                for x in [("Show rows", Side.Data), ("Show structure", Side.Structure), ("Show SQL", Side.Sql)] { if x.1 != side { all.push(Offer { name: x.0, act: .Show { side: x.1 } }) } }
+                if !(side is .Data) { all.push(Offer { name: "Show rows", act: .Show { side: .Data } }) }
+                if !(side is .Structure) { all.push(Offer { name: "Show structure", act: .Show { side: .Structure } }) }
+                if !(side is .Sql) { all.push(Offer { name: "Show SQL", act: .Show { side: .Sql } }) }
             }
             all.push(Offer { name: "Reload", keys: "⌘R", act: .Reload })
             all.push(Offer { name: "Show or hide row details", keys: "⌘I", act: .Details })
