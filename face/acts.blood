@@ -170,12 +170,19 @@ pub fn App.offers(a: App) -> Vec<Offer> {
     found.sort_by { x, y => if x.0 != y.0 { if x.0 > y.0 { .Less } else { .Greater } } else if x.1 > y.1 { .Less } else if x.1 < y.1 { .Greater } else if x.2 < y.2 { .Less } else { .Greater } }
     let out: Vec<Offer> = []
     for how in [3u64, 2, 1] {
-        for f in found { if f.0 == how && out.len() < 200 { out.push(all[f.2].clone()) } }
+        // Where hundreds of tables are named alike, the column of just that name still shows without scrolling.
+        let first: u64 = if how == 3 { FIRST_BEST } else { 200 }
+        let n: u64 = 0
+        for f in found { if f.0 == how && n < 200 { if n == first { for x in p.finds.exact { out.push(column_offer(x, false)) } }; out.push(all[f.2].clone()); n += 1 } }
+        if how == 3 && n > first { continue }
         let more: view Vec<Found> = if how == 3 { p.finds.exact } else if how == 2 { p.finds.good } else { p.finds.loose }
         for f in more { out.push(column_offer(f, false)) }
     }
     out
 }
+
+/// Lines that match well and stand before the columns, however many there are.
+const FIRST_BEST: u64 = 8
 
 /// `named` when the column is known and the tables are what is looked for.
 priv fn column_offer(f: Found, named: bool) -> Offer {

@@ -36,6 +36,8 @@ pub const FEW_EXACT: u64 = 12
 pub const FEW_LIKE: u64 = 3
 /// Names that are only like what was typed. Whoever wants more of them types on.
 priv const LIKE_MOST: u64 = 30
+/// Names that only have the letters are weighed until there are this many. More of them say nothing.
+priv const LOOSE_MOST: u64 = 5000
 /// Columns listed for one table, or tables listed for one name.
 priv const LIST_MOST: u64 = 500
 
@@ -149,11 +151,13 @@ priv fn Columns.by_name(c: Columns, low: str, typed: str) -> Finds {
     let same: Vec<u64> = []
     // The best of the rest, best first.
     let like: Vec<(u64, u64)> = []
+    let loose: u64 = 0
     for i in 0..c.names.len() {
         if c.letters[i] & need != need { continue }
         let how = how_held(c.names[i], low)
         if how < least || how == 0 { continue }
         if how == 5 { if c.names[i] == typed { same.insert(0, i) ?? () } else { same.push(i) }; continue }
+        if how == 1 { loose += 1; if loose > LOOSE_MOST { continue } }
         let score = how * 100000 + (if how == 1 { match_score(c.names[i], low) * 10 } else { 0 }) + 1000 - std.num.min<u64>(c.names[i].len(), 1000)
         let n = like.len()
         if n == LIKE_MOST && !(score > like[n - 1].0) { continue }

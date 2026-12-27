@@ -36,6 +36,18 @@ test "columns stand after what matches better and before what matches worse" {
     assert lines_of(a)[0] == "New query ()"
 }
 
+test "many tables named alike do not hide the column of just that name" {
+    let a = shop_app(.Postgres)
+    for i in 0..300u64 { a.sessions[0].things.push(Thing { schema: "public", name: "email_$i" }) }
+    a.sessions[0].columns = all_columns()
+    a.sessions[0].reach = .Here
+    a.hear_msg(.Pal(.Some(.Commands)))
+    a.hear_msg(.PalText("email"))
+    let l = lines_of(a)
+    assert l[0].starts_with("email") && l[7].starts_with("email_") && l[8] == "email (orders)" && l[9] == "email (users)" && l[10].starts_with("email_")
+    assert l.count { x => x == "email (users)" } == 1
+}
+
 test "all columns are asked for once, when the palette opens, and again after the tables changed" {
     let a = shop_app(.Postgres)
     a.hear_msg(.Pal(.Some(.Tables)))
