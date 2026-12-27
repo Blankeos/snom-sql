@@ -180,6 +180,7 @@ test "a typed shape takes the form its column has" {
 
 test "the SRID a type names" {
     assert type_srid("geometry(Point,4326)") == 4326 && type_srid("postgis.geometry(PointZ, 32651)") == 32651
+    assert type_srid("GEOMETRY('OGC:CRS84')") == 4326 && type_srid("GEOMETRY('EPSG:32651')") == 32651
     assert type_srid("geography") == 4326 && type_srid("geometry") == 0 && type_srid("geometry(Point)") == 0
     assert geo_type(.Postgres, "postgis.geometry(Point,4326)") && !geo_type(.Postgres, "point")
 }

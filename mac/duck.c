@@ -8,7 +8,7 @@
 typedef struct { uint64_t old[3]; void *old_columns, *old_error, *inside; } Result;
 typedef void *Ptr;
 enum { T_BOOL = 1, T_I8, T_I16, T_I32, T_I64, T_U8, T_U16, T_U32, T_U64, T_FLOAT, T_DOUBLE, T_STAMP, T_DATE, T_TIME, T_INTERVAL, T_I128, T_TEXT, T_BLOB, T_DECIMAL,
-       T_STAMP_S, T_STAMP_MS, T_STAMP_NS, T_ENUM, T_LIST, T_STRUCT, T_MAP, T_UUID, T_UNION, T_BIT, T_TIME_TZ, T_STAMP_TZ, T_U128, T_ARRAY, T_NULL = 36, T_TIME_NS = 39 };
+       T_STAMP_S, T_STAMP_MS, T_STAMP_NS, T_ENUM, T_LIST, T_STRUCT, T_MAP, T_UUID, T_UNION, T_BIT, T_TIME_TZ, T_STAMP_TZ, T_U128, T_ARRAY, T_NULL = 36, T_TIME_NS = 39, T_SHAPE = 40 };
 
 #define CALLS(X) \
     X(const char *, library_version, (void)) X(int, create_config, (Ptr *)) X(int, set_config, (Ptr, const char *, const char *)) X(void, destroy_config, (Ptr *)) \
@@ -23,7 +23,7 @@ enum { T_BOOL = 1, T_I8, T_I16, T_I32, T_I64, T_U8, T_U16, T_U32, T_U64, T_FLOAT
     X(uint64_t, struct_type_child_count, (Ptr)) X(char *, struct_type_child_name, (Ptr, uint64_t)) X(Ptr, struct_type_child_type, (Ptr, uint64_t)) X(void, destroy_logical_type, (Ptr *))
 
 #define DECLARE(ret, name, args) ret (*name) args;
-static struct { bool ready; CALLS(DECLARE) } dk;
+static struct { bool ready; char *(*crs)(Ptr); CALLS(DECLARE) } dk; // crs: from DuckDB 1.5.6 on
 
 typedef struct { Result result; bool live; Ptr chunk; uint64_t row, size; Ptr *types; } Work;
 
@@ -39,6 +39,7 @@ static int load_duck(void) {
     if (!lib) return 1;
 #define FIND(ret, name, args) *(void **)&dk.name = dlsym(lib, "duckdb_" #name); if (!dk.name) return 2;
     CALLS(FIND)
+    *(void **)&dk.crs = dlsym(lib, "duckdb_geometry_type_get_crs");
     dk.ready = true;
     return 0;
 }
@@ -216,7 +217,7 @@ static uint8_t put_value(Pack *p, Ptr v, Ptr type, uint64_t row, bool json) {
     Pack s = { 0 };
     uint8_t kind = 1;
     switch (t) {
-        case T_TEXT: case T_BLOB: case T_BIT: {
+        case T_TEXT: case T_BLOB: case T_BIT: case T_SHAPE: {
             const uint8_t *at = data + row * 16;
             uint32_t n;
             memcpy(&n, at, 4);
@@ -224,10 +225,10 @@ static uint8_t put_value(Pack *p, Ptr v, Ptr type, uint64_t row, bool json) {
             if (n > 12) memcpy(&from, at + 8, sizeof from);
             if (t == T_BIT) {
                 for (uint32_t i = (uint8_t)from[0]; i < (n - 1) * 8; i++) put(&s, (from[1 + i / 8] >> (7 - i % 8)) & 1 ? "1" : "0");
-            } else if (t == T_BLOB && json) {
+            } else if ((t == T_BLOB || t == T_SHAPE) && json) {
                 for (uint32_t i = 0; i < n; i++) { char h[3]; snprintf(h, 3, "%02x", (uint8_t)from[i]); put(&s, h); }
             } else pack_put(&s, from, n);
-            if (t == T_BLOB) kind = 6;
+            if (t == T_BLOB || t == T_SHAPE) kind = 6; // a shape is in the bytes every map program knows
             break;
         }
         case T_DATE: { int32_t d = AT(int32_t); if (d == INT32_MAX || d == -INT32_MAX) put(&s, d > 0 ? "infinity" : "-infinity"); else put_date(&s, d); kind = 4; break; }
@@ -281,6 +282,12 @@ static void put_type(Pack *p, Ptr type) {
     else if (t == T_LIST) { inner = dk.list_type_child_type(type); put_type(p, inner); put(p, "[]"); }
     else if (t == T_ARRAY) { inner = dk.array_type_child_type(type); put_type(p, inner); snprintf(s, sizeof s, "[%llu]", dk.array_type_array_size(type)); put(p, s); }
     else if (t == T_MAP) { inner = dk.map_type_key_type(type); put(p, "MAP("); put_type(p, inner); dk.destroy_logical_type(&inner); inner = dk.map_type_value_type(type); put(p, ", "); put_type(p, inner); put(p, ")"); }
+    else if (t == T_SHAPE) {
+        char *crs = dk.crs ? dk.crs(type) : NULL;
+        put(p, "GEOMETRY");
+        if (crs && *crs && strlen(crs) < 40) { put(p, "('"); put(p, crs); put(p, "')"); }
+        if (crs) dk.free(crs);
+    }
     else if (t == T_STRUCT) {
         put(p, "STRUCT(");
         for (uint64_t i = 0; i < dk.struct_type_child_count(type); i++) {

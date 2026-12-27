@@ -85,6 +85,7 @@ pub fn give(e: Engine, ty: str, kind: u8, text: str, mut args: Vec<Option<str>>)
         return match speech {
             .Pg => "${slot}::bytea"
             .Tds => "CONVERT(varbinary(max), ${slot}, 1)"
+            .Duck if geo_type(e, ty) => "unhex(${slot})::${ty}"
             .Click | .MySql | .Sqlite | .Hrana | .Duck => "unhex(${slot})"
             .Oracle => "HEXTORAW(${slot})"
             .Trino | .Big => "from_hex(${slot})"
@@ -129,7 +130,7 @@ priv fn give_shape(e: Engine, ty: str, text: str, mut args: Vec<Option<str>>) ->
             args.push(.Some(g.wkt().replace(" ZM (", " (").replace(" Z (", " (").replace(" ZM(", " (").replace(" Z(", " (")))
             .Some("${if std.text.ascii_lower_str(ty).contains("geography") { "geography" } else { "geometry" }}::STGeomFromText(${slot}, ${g.srid})")
         }
-        _ => { args.push(.Some(g.wkt())); .Some("ST_GeomFromText(${slot})") }
+        _ => { args.push(.Some(g.wkt())); .Some("${slot}::${ty}") }
     }
 }
 

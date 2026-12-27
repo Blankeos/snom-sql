@@ -1040,6 +1040,16 @@ pub fn geo_type(e: Engine, type_name: str) -> bool {
 
 /// A cell as a geometry, when that is what it is. Its form decides, never the name of its column.
 pub fn geo_cell(e: Engine, type_name: str, kind: u8, raw: [u8]) -> Option<Geo> {
+    let g = read_cell(e, type_name, kind, raw)
+    // A shape that names no system is in the one its column names.
+    if g is .Some(x) && x.srid == 0 && geo_type(e, type_name) {
+        let srid = type_srid(type_name)
+        if srid > 0 { let on = x.clone(); on.srid = srid; return .Some(on) }
+    }
+    g
+}
+
+priv fn read_cell(e: Engine, type_name: str, kind: u8, raw: [u8]) -> Option<Geo> {
     if raw.len() < 5 || kind == NULL || kind == NUMBER || kind == BOOL || kind == TIME { return .None }
     let known = geo_type(e, type_name)
     let globe = known && bare_type(type_name).starts_with("geography")
@@ -1061,7 +1071,6 @@ pub fn geo_cell(e: Engine, type_name: str, kind: u8, raw: [u8]) -> Option<Geo> {
         if up != 'P' && up != 'L' && up != 'M' && up != 'G' && up != 'C' && up != 'S' && up != 'T' { return .None }
         try { .Some(read_wkt(std.text.from_utf8_lossy(raw))?) } catch { NotGeo { .. } => .None }
     }
-    if g is .Some(x) && globe && x.srid == 0 { let on = x.clone(); on.srid = 4326; return .Some(on) }
     g
 }
 
@@ -1077,9 +1086,7 @@ priv fn geo_bytes(e: Engine, known: bool, globe: bool, b: Vec<u8>) -> Option<Geo
     if b.len() >= 45 && b[0] == 0 && b[38] == 0x7C && b[b.len() - 1] == 0xFE { let g: Option<Geo> = try { .Some(read_spatialite(b)?) } catch { NotGeo { .. } => .None }; if g is .Some(_) { return g } }
     if e.traits().speech is .MySql && known { return try { .Some(read_mysql_geo(b)?) } catch { NotGeo { .. } => .None } }
     if b[0] > 1 { return .None }
-    let g: Option<Geo> = try { .Some(read_wkb(b)?) } catch { NotGeo { .. } => .None }
-    if g is .Some(x) && globe && x.srid == 0 { let on = x.clone(); on.srid = 4326; return .Some(on) }
-    g
+    try { .Some(read_wkb(b)?) } catch { NotGeo { .. } => .None }
 }
 
 /// ClickHouse's shapes are lists of pairs: `(1,2)`, `[(0,0),(1,0)]`, `[[(0,0),…]]`.
@@ -1117,11 +1124,12 @@ pub fn wkt_lines(text: str) -> str {
 /// The SRID a type names, as `geometry(Point,4326)` does.
 pub fn type_srid(type_name: str) -> u32 {
     let t = bare_type(type_name)
+    if t.contains("crs84") { return 4326 }
     let n: u64 = 0
     let on = false
     let b: [u8] = t
     for c in b {
-        if c == ',' { on = true; n = 0 } else if on && c >= '0' && c <= '9' && n < 1000000 { n = n * 10 + (c - '0').to_u64() }
+        if c == ',' || c == ':' { on = true; n = 0 } else if on && c >= '0' && c <= '9' && n < 1000000 { n = n * 10 + (c - '0').to_u64() }
     }
     if n > 0 && n <= 999999 { n.to_u32() } else if t.starts_with("geography") { 4326 } else { 0 }
 }

@@ -68,6 +68,8 @@ test "a shape is written with the database's own words" {
     args = []
     assert give(.MariaDb, "point", BYTES, "SRID=4326;POINT(122.5 10.7)", mut args) == "ST_GeomFromText(?, 4326)"
     args = []
+    assert give(.DuckDb, "GEOMETRY('OGC:CRS84')", BYTES, "SRID=4326;POINT(122.5 10.7)", mut args) == "?::GEOMETRY('OGC:CRS84')" && args == [.Some("POINT(122.5 10.7)")]
+    args = []
     assert give(.SqlServer, "geography", BYTES, "SRID=4326;POINT Z (1 2 3)", mut args).starts_with("geography::STGeomFromText(") && args == [.Some("POINT (1 2 3)")]
     args = []
     assert give(.Sqlite, "POINT", NUMBER, "0x47500001", mut args) == "unhex(?)" && args == [.Some("47500001")]
