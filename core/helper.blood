@@ -50,11 +50,53 @@ pub fn apis() -> Vec<ApiKind> { [
     ApiKind { name: "LM Studio", base: "http://localhost:1234/v1", key: false }
 ] }
 
+/// Programs that only run another one, which is the one worth naming.
+priv fn is_runner(name: str) -> bool {
+    if name.starts_with("python") { return true }
+    for r in ["env", "node", "deno", "bun", "bunx", "npx", "npm", "pnpm", "pnpx", "yarn", "uv", "uvx", "pipx", "tsx", "ruby", "perl", "php", "sh", "bash", "zsh"] { if name == r { return true } }
+    false
+}
+
+/// The short name of a program, a script or a package: `codex-acp` for `@agentclientprotocol/codex-acp@latest`, `agent` for `/x/agent.py`.
+priv fn bare_name(word: str) -> str {
+    let n = std.path.file_name(word) ?? word.clone()
+    if cut_at(n, "@") is .Some((a, _)) { if a.len() > 0 { n = a } }
+    for e in [".py", ".js", ".mjs", ".cjs", ".ts", ".rb", ".pl", ".php", ".sh"] { if n.len() > e.len() && n.ends_with(e) { return n[0..n.len() - e.len()].clone() } }
+    n
+}
+
+/// What to call an agent that is started like this: its own name when it is a known one, else its script or package, not what runs it.
+pub fn agent_label(command: str) -> str {
+    let words = command_words(command)
+    if words.is_empty() { return "" }
+    let found = bare_name(words[0])
+    if is_runner(found) {
+        let skip = false
+        for i in 1..words.len() {
+            let w = words[i].clone()
+            if skip { skip = false; continue }
+            // What follows is a program written out on the spot, which has no name.
+            if w == "-c" || w == "-e" || w == "--eval" || w == "-lc" { break }
+            if w == "-r" || w == "--require" || w == "--import" || w == "--loader" { skip = true; continue }
+            if w.starts_with("-") || w.contains("=") || w == "run" || w == "exec" || w == "dlx" || w == "x" || w == "tool" { continue }
+            let n = bare_name(w)
+            if is_runner(n) { continue }
+            found = n
+            break
+        }
+    }
+    for k in agents() {
+        let own = command_words(k.command)
+        if k.program == found || bare_name(own[0]) == found || bare_name(own[own.len() - 1]) == found && is_runner(bare_name(own[0])) { return k.name.clone() }
+    }
+    found
+}
+
 /// What to call it in a sentence.
 pub fn Helper.label(h: Helper) -> str {
     match h.kind {
         .None => ""
-        .Agent => { for k in agents() { if k.command == h.command { return k.name.clone() } }; let w = command_words(h.command); if w.is_empty() { "" } else { std.path.file_name(w[0]) ?? w[0].clone() } }
+        .Agent => agent_label(h.command)
         .Api => { for k in apis() { if k.base == h.base { return if h.model.len() > 0 { "${h.model} on ${k.name}" } else { k.name.clone() } } }; if h.model.len() > 0 { h.model.clone() } else { h.base.clone() } }
     }
 }

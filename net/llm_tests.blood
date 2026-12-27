@@ -59,3 +59,20 @@ test "every known agent and API is usable" {
     for k in agents() { assert !command_words(k.command).is_empty() && Helper { kind: .Agent, command: k.command.clone() }.label() == k.name }
     for k in apis() { assert read_base(k.base) is .Some(b) && (b.safe || is_here(b.host)) }
 }
+
+test "an agent goes by its own name, not by what runs it" {
+    for x in [
+        ("npx -y @agentclientprotocol/claude-agent-acp@latest", "Claude Code"),
+        ("bunx @agentclientprotocol/codex-acp", "Codex"),
+        ("/opt/homebrew/bin/gemini --acp --model pro", "Gemini CLI"),
+        ("python3 /home/me/tools/my-agent.py fine", "my-agent"),
+        ("python3.12 -m helper_agent", "helper_agent"),
+        ("node --import tsx ./dist/helper.mjs", "helper"),
+        ("env KEY=1 uv run writer.py", "writer"),
+        ("pnpm dlx some-agent@1.2.0 --acp", "some-agent"),
+        ("my-own-agent acp", "my-own-agent"),
+        ("bash -c 'exec something'", "bash"),
+        ("node", "node"),
+        ("", "")
+    ] { assert Helper { kind: .Agent, command: x.0.clone() }.label() == x.1 }
+}
