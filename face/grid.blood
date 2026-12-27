@@ -354,7 +354,7 @@ pub fn draw_grid(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, h: f32) {
     let pad = (ROW - size * 1.24) * 0.5
     let gut = v.style(ui.Style { font: ui.Font.aligned(size - 1.5, ui.FACE_MONO, .Right), color: .Some(l.faint), bg: .Some(l.card), pad: ui.Insets.xy(9.0, pad + 1.0), skip_text_measure: true })
     let gut_on = v.style(ui.Style { font: ui.Font.aligned(size - 1.5, ui.FACE_MONO, .Right), color: .Some(l.ink), bg: .Some(l.card), pad: ui.Insets.xy(9.0, pad + 1.0), skip_text_measure: true })
-    v.stack("grid", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(ui.Style { clip_children: true, bg: .Some(l.card) }) }) { mut v =>
+    v.stack("grid", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
         v.col("under", ui.Box { h: .Fill, pad: ui.Insets { left: g.gut, top: HEAD, right: 0.0, bottom: 0.0 } }) { mut v =>
             v.stack("window", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
                 v.row("shift-y", ui.Box { h: .Fixed { pt: tall - dy }, w: .Fixed { pt: across }, align: .End }) { mut v =>

@@ -7,7 +7,7 @@ pub fn mod_both() -> ui.Mods { ui.Mods { cmd: true, shift: true } }
 pub fn draw_window(mut v: ui.View<Msg>, a: App) {
     let l: view Look = a.look
     window_keys(mut v, a)
-    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(l.paper), clip_children: true }) }) { mut v =>
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(if a.home || !a.working() { l.paper } else { l.card }), clip_children: true }) }) { mut v =>
         if a.home || !a.working() { draw_home(mut v, a) } else { draw_work(mut v, a) }
         draw_sheets(mut v, a)
         draw_menus(mut v, a)
@@ -65,7 +65,8 @@ priv fn draw_work(mut v: ui.View<Msg>, a: App) {
     let f = a.frame()
     let s: view Session = a.sessions[a.here]
     v.stack("face", ui.Box { h: .Fill }) { mut v =>
-        v.row("ground", ui.Box { h: .Fill, pad: ui.Insets { left: f.x, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => v.rect("card", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(l.card) }) }); v.decorative() }
+        // The window is a card already, and a large one costs time to paint twice.
+        if f.x > 0.0 { v.row("ground", ui.Box { h: .Fill }) { mut v => v.rect("paper", ui.Box { w: .Fixed { pt: f.x }, h: .Fill, style: v.style(ui.Style { bg: .Some(l.paper) }) }); v.decorative() } }
         if f.side > 0.0 { draw_side(mut v, a, f.side) }
         v.col("tabs-at", ui.Box { h: .Fill, pad: ui.Insets { left: f.x, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => draw_tabs(mut v, a, f.w) }
         v.col("main", ui.Box { h: .Fill, pad: ui.Insets { left: f.x, top: f.y, right: 0.0, bottom: 0.0 } }) { mut v =>
