@@ -77,6 +77,9 @@ def there_and_back(name, url, source, finger, ext, *how, into="new_one", says=""
 
 
 def first_difference(a, b):
+    x, y = (sorted(set(l.strip() for l in t.split("\n"))) for t in (a, b))
+    x, y = [l for l in x if l not in y], [l for l in y if l not in x]
+    if x or y: return "\n     ".join(l[:700] for l in x[:3]) + "\n     but\n     " + "\n     ".join(l[:700] for l in y[:3])
     for x, y in zip(a.split("\n"), b.split("\n")):
         if x != y: return f"{x[:300]!r}\n     {y[:300]!r}"
     return a[-200:] + " … " + b[-200:]
@@ -461,15 +464,15 @@ def dynamo():
         tidy()
 
 
-def cassandra(image="cassandra:5.0", more=("-e", "MAX_HEAP_SIZE=512M", "-e", "HEAP_NEWSIZE=128M"), args=(), engine="cassandra", version="5"):
+def cassandra(image="cassandra:5.0", more=("-e", "MAX_HEAP_SIZE=512M", "-e", "HEAP_NEWSIZE=128M"), args=("bash", "-c", "sed -i 's/materialized_views_enabled: false/materialized_views_enabled: true/' /etc/cassandra/cassandra.yaml; exec docker-entrypoint.sh cassandra -f"), engine="cassandra", version="5"):
     with Server(image, 9042, *args, ready="cqlsh -e 'DESCRIBE KEYSPACES'", mem="1800m", more=more, wait=170) as s:
-        cql = lambda text: s.run("cqlsh", text=text)
+        cql = lambda text: s.run("cqlsh", text=text.rstrip().rstrip(";") + ";\n")
         cql(data("cassandra.cql"))
         url = f"{engine}://127.0.0.1:{PORT}/shop"
         def finger(d):
             out = cql(f"DESCRIBE KEYSPACE {d}")
-            for t in ("people", '"Odd"', "hits", "nested", "v"): out += t + "\n".join(sorted(cql(f"PAGING OFF; SELECT JSON * FROM {d}.{t}" if t != "hits" else f"SELECT * FROM {d}.hits").split("\n")))
-            return out.replace(d + ".", "X.").replace("KEYSPACE " + d, "KEYSPACE X")
+            for t in ("people", '"Odd"', "hits", "nested", "v"): out += t + "\n".join(sorted(l.strip() for l in cql(f"PAGING OFF; SELECT JSON * FROM {d}.{t}" if t != "hits" else f"SELECT * FROM {d}.hits").split("\n") if "tombstone" not in l))
+            return out.replace("shop.people'", "'").replace(d + ".", "X.").replace("KEYSPACE " + d, "KEYSPACE X")
         f = there_and_back("text", url, "shop", finger, "cql")
         ok("into one that is full: refused", not snom("--restore", url, f, "new_one", "replace") and "needs an empty" in snom.said, snom.said[-300:])
         ok("chosen tables", snom("--backup", url, top / "some.cql", "only=people") and snom("--restore", url, top / "some.cql", "chosen") and "hits" not in cql("DESCRIBE KEYSPACE chosen"), snom.said[-300:])

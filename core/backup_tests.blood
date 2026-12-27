@@ -129,3 +129,27 @@ test "a choice that needs another kind of file gets it" {
     assert kind_for(.Sqlite, .LiteFile, .Structure, false) is .LiteText
     assert kind_for(.Postgres, .PgText, .Rows, true) is .PgText
 }
+
+test "a Cassandra row keeps its numbers exact and leaves out what is empty" {
+    assert cql_row("{\"id\": 1, \"d\": 1.10, \"\\\"a B\\\"\": \"1 -2\", \"n\": null, \"l\": [-1e5, true]}", "t", ["id"], ["at"])? == "INSERT INTO t JSON '{\"id\": \"1\", \"d\": \"1.10\", \"\\\"a B\\\"\": \"1 -2\", \"l\": [\"-1e5\", true]}' DEFAULT UNSET;\n"
+    assert cql_row("{\"id\": 1, \"at\": null, \"st\": \"it's\"}", "t", ["id"], ["at"])? == "UPDATE t SET \"st\" = fromJson('\"it''s\"') WHERE \"id\" = fromJson('\"1\"');\n"
+}
+
+test "only the database's own name is changed" {
+    assert rename_base("CREATE TABLE shop.shop (shop int) -- shop.x", "shop", "new", .Cassandra) == "CREATE TABLE \"new\".shop (shop int) -- shop.x"
+    assert rename_base("CREATE VIEW public.v AS SELECT shop.id FROM shop.public.shop", "shop", "b", .Cockroach) == "CREATE VIEW public.v AS SELECT shop.id FROM \"b\".public.shop"
+}
+
+test "a tar head says the name and size" {
+    let h = tar_head("rows/1.native", 9_000_000_000)
+    assert h.len() == 512
+    let .Some((name, size)) = read_tar_head(h.view_of()) else { assert false; return }
+    assert name == "rows/1.native" && size == 9_000_000_000
+}
+
+test "Redis files hold nothing but RESTORE" {
+    let one = "*5\r\n$$7\r\nRESTORE\r\n$$1\r\nk\r\n$$1\r\n0\r\n$$2\r\nxx\r\n$$7\r\nREPLACE\r\n"
+    assert resp_whole("${one}${one}*5\r\n$$7\r\nRES")? == (one.len() * 2, 2)
+    let refused = try { let _ = resp_whole("*1\r\n$$8\r\nFLUSHALL\r\n")?; false } catch { Fault { .. } => true }
+    assert refused
+}

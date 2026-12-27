@@ -325,6 +325,53 @@ priv fn open_name(w: str) -> str {
 
 // ---- Cassandra and ScyllaDB
 
+/// JSON with its numbers as text. As numbers the server reads them roughly, and `1.10` comes back as `1.1`.
+pub fn numbers_quoted(json: str) -> str {
+    let b: [u8] = json
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < b.len() {
+        let from = i
+        if b[i] == '"' {
+            i += 1
+            while i < b.len() && b[i] != '"' { i += if b[i] == '\\' { 2 } else { 1 } }
+            i = std.num.min<u64>(i + 1, b.len())
+            out.push_bytes(b[from..i])
+        } else if b[i] == '-' || b[i] >= '0' && b[i] <= '9' {
+            while i < b.len() && (b[i] >= '0' && b[i] <= '9' || b[i] == '-' || b[i] == '+' || b[i] == '.' || b[i] == 'e' || b[i] == 'E') { i += 1 }
+            out.push_str("\"")
+            out.push_bytes(b[from..i])
+            out.push_str("\"")
+        } else { i += 1; out.push_bytes(b[from..i]) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The statement that brings a row back, from what `SELECT JSON` says. Empty fields are left out: writing one
+/// leaves a mark that something was deleted, and a row that is nothing but its key goes under those.
+pub fn cql_row(said: str, table: str, parts: Vec<str>, places: Vec<str>) -> str fails { Fault } {
+    let e: Engine = .Cassandra
+    let b: [u8] = said
+    let out = ""
+    let (sets, which): (Vec<str>, Vec<str>) = ([], [])
+    let shared = false
+    for f in skim_fields(b, skim(b)?)? {
+        let value = numbers_quoted(said[f.1.from..f.1.to])
+        // Names with capitals come with quotes around them.
+        let bare = if f.0.starts_with("\"") { "${f.0[1..f.0.len() - 1]}".replace("\"\"", "\"").clone() } else { f.0.clone() }
+        if value == "null" { if places.contains(bare) { shared = true }; continue }
+        out.push(if out.len() == 0 { "{" } else { ", " })
+        push_json_text(mut out, f.0)
+        out.push(": ")
+        out.push(value)
+        let one = "${e.ident(bare)} = fromJson(${e.literal(value)})"
+        if parts.contains(bare) { which.push(one) } else { sets.push(one) }
+    }
+    // A partition can hold shared values and no rows at all, and JSON has no way to say that.
+    if shared { return "UPDATE ${table} SET ${std.text.join(sets, ", ")} WHERE ${std.text.join(which, " AND ")};\n" }
+    "INSERT INTO ${table} JSON ${e.literal("${out}}")} DEFAULT UNSET;\n"
+}
+
 priv fn Db.cql_out(mut d: Db, ask: CopyAsk, mut s: Sink, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
     let e = d.engine
     let base = d.home
@@ -339,7 +386,7 @@ priv fn Db.cql_out(mut d: Db, ask: CopyAsk, mut s: Sink, out: std.sync.Channel<N
             if sort == "table" && !ask.has("", r.rows.cell(i, name_at)) { continue }
             let made = r.rows.cell(i, make_at)
             let line = if made.trim().ends_with(";") { made.trim().clone() } else { "${made.trim()};" }
-            // Views and triggers follow the rows by themselves, so they come last.
+            // These need the tables.
             if sort == "materialized_view" || sort == "view" || sort == "trigger" || !ask.tables.is_empty() && sort == "index" { if ask.tables.is_empty() { later.push(line) } } else { s.put("${line}\n\n")? }
         }
         for x in later { s.put("${x}\n\n")? }
@@ -353,6 +400,8 @@ priv fn Db.cql_out(mut d: Db, ask: CopyAsk, mut s: Sink, out: std.sync.Channel<N
             let c = d.run("SELECT column_name, kind, type FROM system_schema.columns WHERE keyspace_name = ${e.literal(base)} AND table_name = ${e.literal(name)}", [], 0)?
             let counts: Vec<str> = []
             let keys: Vec<str> = []
+            let (parts, places): (Vec<str>, Vec<str>) = ([], [])
+            for i in 0..c.rows.count() { if c.rows.cell(i, 1) == "partition_key" { parts.push(c.rows.cell(i, 0)) } else if c.rows.cell(i, 1) == "clustering" { places.push(c.rows.cell(i, 0)) } }
             for i in 0..c.rows.count() { if c.rows.cell(i, 2) == "counter" { counts.push(c.rows.cell(i, 0)) } else { keys.push(c.rows.cell(i, 0)) } }
             let full = e.path(base, name)
             let place: Vec<u8> = []
@@ -360,12 +409,15 @@ priv fn Db.cql_out(mut d: Db, ask: CopyAsk, mut s: Sink, out: std.sync.Channel<N
             for x in counts { cols.push(x.clone()) }
             let reads: Vec<str> = []
             for x in cols { reads.push(if counts.is_empty() { e.ident(x) } else if counts.contains(x.clone()) { e.ident(x) } else { "toJson(${e.ident(x)})" }) }
-            let sql = if counts.is_empty() { "SELECT JSON * FROM ${full}" } else { "SELECT ${std.text.join(reads, ", ")} FROM ${full}" }
+            // JSON has no word for "not a number", so these are read as text.
+            let every: Vec<str> = []
+            for i in 0..c.rows.count() { let x = e.ident(c.rows.cell(i, 0)); every.push(if c.rows.cell(i, 2) == "double" || c.rows.cell(i, 2) == "float" { "CAST(${x} AS text) AS ${x}" } else { x }) }
+            let sql = if counts.is_empty() { "SELECT JSON ${std.text.join(every, ", ")} FROM ${full}" } else { "SELECT ${std.text.join(reads, ", ")} FROM ${full}" }
             while true {
                 stop_here()?
                 let rows = d.cql[0].part(sql, mut place)?
                 for i in 0..rows.count() {
-                    if counts.is_empty() { s.put("INSERT INTO ${full} JSON ${e.literal(rows.cell(i, 0))};\n")?; continue }
+                    if counts.is_empty() { s.put(cql_row(rows.cell(i, 0), full, parts, places)?)?; continue }
                     // Counters only count, so an empty one counts up to where it was.
                     let sets: Vec<str> = []
                     let which: Vec<str> = []
@@ -391,7 +443,7 @@ priv fn Db.cql_in(mut d: Db, ask: CopyAsk, mut s: Source, out: std.sync.Channel<
         let n: u64 = 0
         for x in all {
             let sql = if ask.head.base != ask.into { rename_base(x, ask.head.base, ask.into, e) } else { x.clone() }
-            let insert = sql.starts_with("INSERT ")
+            let insert = sql.starts_with("INSERT ") || sql.starts_with("UPDATE ") && !sql.contains(" + ")
             // A batch of small rows is much faster than one by one. Servers warn above 5 kB and refuse above 50.
             if n > 0 && (!insert || some.len() + sql.len() > 5000 || n >= 50) { let _ = d.run("BEGIN UNLOGGED BATCH ${some}APPLY BATCH", [], 0)?; some = ""; n = 0; stop_here()? }
             if insert && sql.len() < 4000 { some.push(sql); some.push("; "); n += 1 } else { let _ = d.run(sql, [], 0)? }
