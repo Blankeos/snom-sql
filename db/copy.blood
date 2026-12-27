@@ -111,6 +111,7 @@ pub fn Db.copy_out(mut d: Db, ask: CopyAsk, file: str, out: std.sync.Channel<Not
             .RedisText => d.redis_out(mut s, out, mut t)?
             .Surql => d.surreal_out(ask, mut s, out, mut t)?
             .DynamoText => d.dynamo_out(ask, mut s, out, mut t)?
+            .OracleDump => d.ora_out(ask, mut s, out, mut t)?
             _ => fail Fault.of("${d.engine.name()} cannot be backed up from here")
         }
         s.flush()?
@@ -131,6 +132,7 @@ pub fn Db.copy_in(mut d: Db, ask: CopyAsk, out: std.sync.Channel<Note>, mut t: T
             .RedisText => d.redis_in(mut s, out, mut t)?
             .Surql => d.surreal_in(mut s, out, mut t)?
             .DynamoText => d.dynamo_in(mut s, out, mut t)?
+            .OracleDump => d.ora_in(ask, mut s, out, mut t)?
             _ => fail Fault.of("${d.engine.name()} cannot be restored from here")
         }
         .None
@@ -920,5 +922,136 @@ priv fn Db.duck_out(mut d: Db, file: str, out: std.sync.Channel<Note>, mut t: Te
     let _ = d.run("ATTACH ${d.engine.literal(file)} AS snom_copy", [], 0)?
     let wrong: Option<Fault> = try { let _ = d.run("COPY FROM DATABASE ${d.engine.ident(base)} TO snom_copy", [], 0)?; .None } catch { f => .Some(f) }
     let _ = d.run("DETACH snom_copy", [], 0) ?? Outcome {}
+    if wrong is .Some(f) { fail f }
+}
+
+// ---- Oracle: Data Pump, which only writes on the server. The file is fetched from there and taken away again.
+
+priv const PUMP: str = "DATA_PUMP_DIR"
+
+/// The schema that is copied: that of whoever is logged in.
+pub fn Db.ora_me(mut d: Db) -> str needs { Line } fails { Fault } {
+    let me = d.word("SELECT user FROM dual")?
+    if me == "SYSTEM" || me == "SYS" { fail Fault { text: "${me} only holds what Oracle keeps for itself", hint: "A backup is of one schema. Log in as the owner of the tables." } }
+    me
+}
+
+priv fn Db.ora_code(mut d: Db, code: str) needs { Line } fails { Fault } {
+    try { let _ = d.run(code, [], 0)? } catch { f => {
+        if f.gone { fail f }
+        let why = f.text
+        if why.contains("ORA-39002") || why.contains("ORA-39070") || why.contains("ORA-39087") || why.contains("directory") { fail Fault { text: "This login may not use Oracle's folder for copies", hint: "An administrator can allow it: GRANT READ, WRITE ON DIRECTORY ${PUMP} TO ${d.word("SELECT user FROM dual") ?? "you"};\n${why}" } }
+        fail f
+    } }
+}
+
+/// Starts a job, waits for its end, and reads its log. Whatever happens, the job does not go on alone.
+priv fn Db.ora_job(mut d: Db, job: str, code: str, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+    let e = d.engine
+    d.ora_code(code)?
+    let wrong: Option<Fault> = try {
+        while d.word("SELECT count(*) FROM user_datapump_jobs WHERE job_name = ${e.literal(job)} AND state <> 'NOT RUNNING'")? != "0" {
+            stop_here()?
+            std.sys.Clock.sleep(std.time.millis(300))
+            t.tell(out, false)
+        }
+        .None
+    } catch { f => .Some(f) }
+    if wrong is .Some(f) {
+        provide { Stop.Never } { let _ = d.run("DECLARE h NUMBER; BEGIN h := DBMS_DATAPUMP.ATTACH(${e.literal(job)}); DBMS_DATAPUMP.STOP_JOB(h, 1, 0); END;", [], 0) ?? Outcome {} }
+        fail f
+    }
+    let size = d.ora_size("${job}.log")?
+    let log = std.text.from_utf8_lossy(d.ora_part("${job}.log", if size > 60000 { size - 60000 } else { 0 }, 60000)?.view_of())
+    let why: Vec<str> = []
+    for l in log.split("\n") {
+        // The user is there already when it restores into itself.
+        if l.starts_with("ORA-") && !l.starts_with("ORA-31684") && !l.starts_with("ORA-39083") && why.len() < 3 { why.push(l.trim().clone()) }
+    }
+    if !why.is_empty() { fail Fault { text: why[0].clone(), hint: if why.len() > 1 { why[1].clone() } else { "" } } }
+}
+
+/// How long a file in that folder is.
+priv fn Db.ora_size(mut d: Db, name: str) -> u64 needs { Line } fails { Fault } {
+    whole(d.word("WITH FUNCTION snom_size RETURN NUMBER IS BEGIN RETURN DBMS_LOB.GETLENGTH(BFILENAME('${PUMP}', '${name}')); END; SELECT snom_size() FROM dual")?) ?? 0
+}
+
+/// A piece of such a file, at most a megabyte.
+priv fn Db.ora_part(mut d: Db, name: str, at: u64, most: u64) -> Vec<u8> needs { Line } fails { Fault } {
+    let r = d.run("WITH FUNCTION snom_part(o NUMBER) RETURN RAW IS b BFILE := BFILENAME('${PUMP}', '${name}'); v RAW(2000); n INTEGER := 2000; BEGIN DBMS_LOB.OPEN(b); IF o > DBMS_LOB.GETLENGTH(b) THEN DBMS_LOB.CLOSE(b); RETURN NULL; END IF; DBMS_LOB.READ(b, n, o, v); DBMS_LOB.CLOSE(b); RETURN v; END; SELECT snom_part((LEVEL - 1) * 2000 + ${at + 1}) FROM dual CONNECT BY LEVEL <= ${(most + 1999) / 2000}", [], 0)?
+    let out: Vec<u8> = []
+    for i in 0..r.rows.count() { if !r.rows.is_null(i, 0) { let some = std.enc.hex_decode_vec("${r.rows.cell(i, 0)[2..]}") ?? []; for b in some { out.push(b) } } }
+    out
+}
+
+priv fn Db.ora_tidy(mut d: Db, job: str) needs { Line } {
+    provide { Stop.Never } { for end in [".dmp", ".log"] { let _ = d.run("BEGIN UTL_FILE.FREMOVE('${PUMP}', '${job}${end}'); END;", [], 0) ?? Outcome {} } }
+}
+
+priv fn ora_job_name() -> str needs { std.sys.Random } fails { Fault } { "SYS_EXPORT_SNOM_${std.text.ascii_upper_str(std.enc.hex_str((try { std.sys.Random.bytes(5)? } catch { _ => fail Fault.of("No random numbers") }).view_of()))}" }
+
+priv fn ora_files(job: str, h: str) -> str { "DBMS_DATAPUMP.ADD_FILE(${h}, '${job}.dmp', '${PUMP}'); DBMS_DATAPUMP.ADD_FILE(${h}, '${job}.log', '${PUMP}', NULL, DBMS_DATAPUMP.KU$$_FILE_TYPE_LOG_FILE);" }
+
+priv fn Db.ora_out(mut d: Db, ask: CopyAsk, mut s: Sink, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+    let e = d.engine
+    let me = d.ora_me()?
+    let job = ora_job_name()?
+    let only = ""
+    if !ask.tables.is_empty() {
+        let names: Vec<str> = []
+        for x in ask.tables { names.push(e.literal(x.name)) }
+        only = "DBMS_DATAPUMP.METADATA_FILTER(h, 'INCLUDE_PATH_EXPR', 'IN (''TABLE'')'); DBMS_DATAPUMP.METADATA_FILTER(h, 'NAME_EXPR', ${e.literal("IN (${std.text.join(names, ", ")})")}, 'TABLE');"
+    }
+    if ask.part is .Structure { only = "${only} DBMS_DATAPUMP.DATA_FILTER(h, 'INCLUDE_ROWS', 0);" }
+    t.step.now = "Oracle writes it on the server"
+    t.tell(out, true)
+    let wrong: Option<Fault> = try {
+        d.ora_job(job, "DECLARE h NUMBER; BEGIN h := DBMS_DATAPUMP.OPEN('EXPORT', 'SCHEMA', NULL, '${job}'); ${ora_files(job, "h")} DBMS_DATAPUMP.METADATA_FILTER(h, 'SCHEMA_EXPR', ${e.literal("IN (${e.literal(me)})")}); DBMS_DATAPUMP.SET_PARAMETER(h, 'FLASHBACK_TIME', 'SYSTIMESTAMP'); ${only} DBMS_DATAPUMP.START_JOB(h); DBMS_DATAPUMP.DETACH(h); END;", out, mut t)?
+        t.step.size = d.ora_size("${job}.dmp")?
+        t.step.now = "Fetching it"
+        let at: u64 = 0
+        while at < t.step.size {
+            stop_here()?
+            let b = d.ora_part("${job}.dmp", at, 1_000_000)?
+            if b.is_empty() { fail Fault.of("The file on the server got shorter") }
+            s.put(b.view_of())?
+            at += b.len()
+            t.step.bytes = at
+            t.tell(out, false)
+        }
+        .None
+    } catch { f => .Some(f) }
+    d.ora_tidy(job)
+    if wrong is .Some(f) { fail f }
+}
+
+priv fn Db.ora_in(mut d: Db, ask: CopyAsk, mut s: Source, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+    let e = d.engine
+    let me = d.ora_me()?
+    if ask.head.base.len() == 0 { fail Fault { text: "The file does not say which schema it holds", hint: "Put it on the server and use impdp." } }
+    let job = ora_job_name()?
+    t.step.now = "Sending it"
+    let wrong: Option<Fault> = try {
+        let part = std.bytes.Bytes.new()
+        while true {
+            stop_here()?
+            part.clear()
+            if s.more(256_000, mut part)? == 0 { break }
+            let code = "DECLARE f UTL_FILE.FILE_TYPE; BEGIN f := UTL_FILE.FOPEN('${PUMP}', '${job}.dmp', 'ab', 32767); "
+            let b = part.view_of()
+            let at: u64 = 0
+            while at < b.len() { let to = std.num.min<u64>(at + 16000, b.len()); code.push("UTL_FILE.PUT_RAW(f, HEXTORAW('${std.enc.hex_str(b[at..to])}')); "); at = to }
+            code.push("UTL_FILE.FCLOSE(f); END;")
+            d.ora_code(code)?
+            t.step.bytes = s.at
+            t.tell(out, false)
+        }
+        t.step.now = "Oracle reads it on the server"
+        t.tell(out, true)
+        // Where it was stored there means nothing here.
+        d.ora_job(job, "DECLARE h NUMBER; BEGIN h := DBMS_DATAPUMP.OPEN('IMPORT', 'FULL', NULL, '${job}'); ${ora_files(job, "h")} ${if ask.head.base != me { "DBMS_DATAPUMP.METADATA_REMAP(h, 'REMAP_SCHEMA', ${e.literal(ask.head.base)}, ${e.literal(me)});" } else { "" }} DBMS_DATAPUMP.METADATA_TRANSFORM(h, 'SEGMENT_ATTRIBUTES', 0); DBMS_DATAPUMP.START_JOB(h); DBMS_DATAPUMP.DETACH(h); END;", out, mut t)?
+        .None
+    } catch { f => .Some(f) }
+    d.ora_tidy(job)
     if wrong is .Some(f) { fail f }
 }

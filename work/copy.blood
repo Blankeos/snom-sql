@@ -87,7 +87,7 @@ pub fn find_tools(name: str) -> Vec<Tool> needs { Programs, std.sys.Clock } {
     let n = { let into: [u8] = b.slice_mut(0, 16384); Programs.find(name, mut into) }
     for path in text_from(n, b).split("\n") {
         if path.len() == 0 { continue }
-        let said = hear_tool([path.clone(), match name { "gbak" => "-z", "sqlpackage" => "/version", _ => "--version" }], 8000)
+        let said = hear_tool([path.clone(), match name { "gbak" => "-z", "sqlpackage" => "/version", _ => "--version" }], 30000)
         let v = version_of(said)
         // A program that cannot even say its version is broken, or something else.
         if v.len() == 0 { continue }
@@ -330,6 +330,7 @@ pub fn Seat.holds(mut s: Seat, into: str) -> Option<u64> needs { Tools, Stop } f
         let all = s.db[0].databases()?
         // Redis always has its databases, and only the keys count.
         if p.engine is .Redis { return .Some(s.db[0].redis_keys(into)?) }
+        if p.engine is .Oracle { return .Some(whole(s.db[0].word("SELECT count(*) FROM user_objects")?) ?? 0) }
         // The one that is connected to is there, whether it is listed or not.
         if p.engine.traits().databases && into != p.database && !all.contains(into.clone()) { return .None }
         if into == p.database || !p.engine.traits().databases { return .Some(s.db[0].things()?.len()) }
