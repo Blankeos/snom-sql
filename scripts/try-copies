@@ -532,6 +532,38 @@ def sqlserver():
         tidy()
 
 
+def oracle():
+    with Server("gvenzl/oracle-free:slim", 1521, ready="healthcheck.sh", env=["ORACLE_PASSWORD=start", "APP_USER=shop", "APP_USER_PASSWORD=Pw1_x"], mem="2600m", wait=150) as s:
+        sql = lambda who, text: s.run("sqlplus", "-s", f"{who}@localhost/FREEPDB1", text="SET PAGESIZE 0 LINESIZE 30000 LONG 100000 FEEDBACK OFF TRIMSPOOL ON\nWHENEVER SQLERROR EXIT 1\n" + text + "\nEXIT\n")
+        sql("system/start", "CREATE USER other IDENTIFIED BY \"Pw1_x\" QUOTA UNLIMITED ON users;\nGRANT CREATE SESSION, CREATE TABLE, CREATE VIEW, CREATE SEQUENCE, CREATE PROCEDURE, CREATE TRIGGER, CREATE TYPE TO other;")
+        s.run("sqlplus", "-s", "shop/Pw1_x@localhost/FREEPDB1", text="SET DEFINE OFF\nWHENEVER SQLERROR EXIT 1\n" + data("oracle.sql") + "\nEXIT\n")
+        url = lambda who, pw="Pw1_x": f"oracle://{who}:{pw}@127.0.0.1:{PORT}/FREEPDB1"
+        def finger(who):
+            out = sql(who + "/Pw1_x", """SELECT object_type || ' ' || object_name FROM user_objects WHERE object_name NOT LIKE 'SYS\\_%' ESCAPE '\\' ORDER BY 1;
+SELECT table_name || column_name || data_type || data_length || nullable FROM user_tab_columns ORDER BY table_name, column_id;
+SELECT constraint_type || table_name || r_constraint_name || delete_rule FROM user_constraints WHERE generated = 'USER NAME' ORDER BY 1;
+SELECT text FROM user_source ORDER BY name, line;
+SELECT id || '|' || name || '|' || big || '|' || RAWTOHEX(r) || '|' || ts || '|' || f || '|' || d || '|' || LENGTH(c) || '|' || DBMS_LOB.SUBSTR(b, 100) FROM people ORDER BY id;
+SELECT id || '|' || who FROM kids ORDER BY id;
+SELECT "a b" FROM "odd table";
+SELECT name || id FROM v ORDER BY 1;""")
+            # Oracle numbers unnamed keys, and writes the owner into a trigger.
+            return re.sub(r"SYS_C\d+", "K", re.sub('TRIGGER "X"."TR"', "TRIGGER tr", re.sub("SHOP|OTHER", "X", out)))
+        f = top / "a.dmp"
+        ok("without the right to: said", not snom("--backup", url("shop"), f) and "GRANT READ, WRITE ON DIRECTORY" in snom.said, snom.said[-600:])
+        sql("system/start", "GRANT READ, WRITE ON DIRECTORY data_pump_dir TO shop;\nGRANT READ, WRITE ON DIRECTORY data_pump_dir TO other;")
+        ok("data pump: backup", snom("--backup", url("shop"), f), snom.said[-700:])
+        ok("data pump: restore", snom("--restore", url("other"), f), snom.said[-700:])
+        a, b = finger("shop"), finger("other")
+        ok("data pump: the same", a == b and len(a) > 10000, first_difference(a, b))
+        ok("into one that is full: refused", not snom("--restore", url("other"), f, "", "replace") and "needs an empty" in snom.said, snom.said[-300:])
+        ok("structure", snom("--backup", url("shop"), top / "bare.dmp", "structure"), snom.said[-300:])
+        ok("system: said", not snom("--backup", url("system", "start"), top / "no.dmp") and "owner" in snom.said, snom.said[-300:])
+        ok("wrong password: refused", not snom("--backup", url("shop", "wrong"), top / "no.dmp") and not (top / "no.dmp").exists(), snom.said)
+        ok("nothing is left on the server", "SNOM" not in s.run("sh", "-c", "find /opt/oracle/admin -name '*SNOM*'"), "")
+        tidy()
+
+
 if __name__ == "__main__":
     names = sys.argv[1:] or ["postgres"]
     try:

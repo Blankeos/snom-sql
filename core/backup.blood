@@ -38,7 +38,6 @@ pub fn Engine.kinds(e: Engine) -> Vec<Kind> {
     }
 }
 
-/// Whether a file of this kind can be restored into such a database.
 /// Why a file of this kind cannot be restored from here. Empty when it can.
 pub fn Engine.refuses(e: Engine, k: Kind) -> (str, str) {
     if e.takes(k) { return ("", "") }
@@ -47,6 +46,7 @@ pub fn Engine.refuses(e: Engine, k: Kind) -> (str, str) {
     ("This is a backup of ${k.home()}", "Connect to one of those to restore it.")
 }
 
+/// Whether a file of this kind can be restored into such a database.
 pub fn Engine.takes(e: Engine, k: Kind) -> bool { !(k is .Rdb | .None) && e.kinds().contains(k) }
 
 /// The engine that made files of this kind, for opening the right connection.

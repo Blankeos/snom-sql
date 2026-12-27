@@ -929,26 +929,23 @@ priv fn Db.duck_out(mut d: Db, file: str, out: std.sync.Channel<Note>, mut t: Te
 
 priv const PUMP: str = "DATA_PUMP_DIR"
 
+/// All of a copy is from one moment. Not every login may ask for its number, and from the time it is only known to
+/// about three seconds, so then it waits until what was just written is surely in it.
+priv const NOW_THERE: str = "BEGIN EXECUTE IMMEDIATE 'BEGIN :1 := DBMS_FLASHBACK.GET_SYSTEM_CHANGE_NUMBER; END;' USING OUT n; EXCEPTION WHEN OTHERS THEN DBMS_SESSION.SLEEP(4); n := TIMESTAMP_TO_SCN(SYSTIMESTAMP); END;"
+
 /// The schema that is copied: that of whoever is logged in.
 pub fn Db.ora_me(mut d: Db) -> str needs { Line } fails { Fault } {
     let me = d.word("SELECT user FROM dual")?
     if me == "SYSTEM" || me == "SYS" { fail Fault { text: "${me} only holds what Oracle keeps for itself", hint: "A backup is of one schema. Log in as the owner of the tables." } }
+    // It is only listed for those who may use it.
+    if d.word("SELECT count(*) FROM all_directories WHERE directory_name = '${PUMP}'")? == "0" { fail Fault { text: "This login may not use Oracle's folder for copies", hint: "An administrator can allow it:\nGRANT READ, WRITE ON DIRECTORY ${PUMP} TO ${d.engine.ident(me)};" } }
     me
-}
-
-priv fn Db.ora_code(mut d: Db, code: str) needs { Line } fails { Fault } {
-    try { let _ = d.run(code, [], 0)? } catch { f => {
-        if f.gone { fail f }
-        let why = f.text
-        if why.contains("ORA-39002") || why.contains("ORA-39070") || why.contains("ORA-39087") || why.contains("directory") { fail Fault { text: "This login may not use Oracle's folder for copies", hint: "An administrator can allow it: GRANT READ, WRITE ON DIRECTORY ${PUMP} TO ${d.word("SELECT user FROM dual") ?? "you"};\n${why}" } }
-        fail f
-    } }
 }
 
 /// Starts a job, waits for its end, and reads its log. Whatever happens, the job does not go on alone.
 priv fn Db.ora_job(mut d: Db, job: str, code: str, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
     let e = d.engine
-    d.ora_code(code)?
+    let _ = d.run(code, [], 0)?
     let wrong: Option<Fault> = try {
         while d.word("SELECT count(*) FROM user_datapump_jobs WHERE job_name = ${e.literal(job)} AND state <> 'NOT RUNNING'")? != "0" {
             stop_here()?
@@ -963,6 +960,7 @@ priv fn Db.ora_job(mut d: Db, job: str, code: str, out: std.sync.Channel<Note>, 
     }
     let size = d.ora_size("${job}.log")?
     let log = std.text.from_utf8_lossy(d.ora_part("${job}.log", if size > 60000 { size - 60000 } else { 0 }, 60000)?.view_of())
+    t.step.log = log.clone()
     let why: Vec<str> = []
     for l in log.split("\n") {
         // The user is there already when it restores into itself.
@@ -1006,7 +1004,7 @@ priv fn Db.ora_out(mut d: Db, ask: CopyAsk, mut s: Sink, out: std.sync.Channel<N
     t.step.now = "Oracle writes it on the server"
     t.tell(out, true)
     let wrong: Option<Fault> = try {
-        d.ora_job(job, "DECLARE h NUMBER; BEGIN h := DBMS_DATAPUMP.OPEN('EXPORT', 'SCHEMA', NULL, '${job}'); ${ora_files(job, "h")} DBMS_DATAPUMP.METADATA_FILTER(h, 'SCHEMA_EXPR', ${e.literal("IN (${e.literal(me)})")}); DBMS_DATAPUMP.SET_PARAMETER(h, 'FLASHBACK_TIME', 'SYSTIMESTAMP'); ${only} DBMS_DATAPUMP.START_JOB(h); DBMS_DATAPUMP.DETACH(h); END;", out, mut t)?
+        d.ora_job(job, "DECLARE h NUMBER; n NUMBER; BEGIN ${NOW_THERE} h := DBMS_DATAPUMP.OPEN('EXPORT', 'SCHEMA', NULL, '${job}'); ${ora_files(job, "h")} DBMS_DATAPUMP.METADATA_FILTER(h, 'SCHEMA_EXPR', ${e.literal("IN (${e.literal(me)})")}); DBMS_DATAPUMP.SET_PARAMETER(h, 'FLASHBACK_SCN', n); ${only} DBMS_DATAPUMP.START_JOB(h); DBMS_DATAPUMP.DETACH(h); END;", out, mut t)?
         t.step.size = d.ora_size("${job}.dmp")?
         t.step.now = "Fetching it"
         let at: u64 = 0
@@ -1042,7 +1040,7 @@ priv fn Db.ora_in(mut d: Db, ask: CopyAsk, mut s: Source, out: std.sync.Channel<
             let at: u64 = 0
             while at < b.len() { let to = std.num.min<u64>(at + 16000, b.len()); code.push("UTL_FILE.PUT_RAW(f, HEXTORAW('${std.enc.hex_str(b[at..to])}')); "); at = to }
             code.push("UTL_FILE.FCLOSE(f); END;")
-            d.ora_code(code)?
+            let _ = d.run(code, [], 0)?
             t.step.bytes = s.at
             t.tell(out, false)
         }

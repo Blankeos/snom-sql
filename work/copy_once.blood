@@ -18,10 +18,11 @@ pub fn copy_once(url: str, restore: bool, file: str, into: str, extra: Vec<str>)
         if no.len() > 0 { std.sys.Stdio.eprintln("${no}\n${more}"); return 1 }
         if into.len() == 0 { ask.into = if ask.head.base.len() > 0 { ask.head.base.clone() } else { p.database.clone() } }
     }
-    let sure = false
+    let (sure, all) = (false, false)
     let only: Vec<str> = []
     for x in extra {
         if x == "replace" { sure = true }
+        else if x == "messages" { all = true }
         else if x == "structure" { ask.part = .Structure }
         else if x == "rows" { ask.part = .Rows }
         else if x == "text" { ask.kind = e.kinds()[e.kinds().len() - 1] }
@@ -55,7 +56,7 @@ pub fn copy_once(url: str, restore: bool, file: str, into: str, extra: Vec<str>)
                 match x.news {
                     .Copying { step } => std.sys.Stdio.write_out("${step.now} ${step.done}/${step.total} ${step.bytes}/${step.size}\n") ?? ()
                     .CopyHeld { holds } => std.sys.Stdio.eprintln("${ask.into} already holds ${holds} things. Add `replace` to go on.")
-                    .Copied { end } => if end.fault is .Some(f) { std.sys.Stdio.eprintln("${f.text}\n${f.hint}\n${end.log}") } else { code = 0; std.sys.Stdio.write_out("done ${end.bytes} bytes in ${time_word(end.took_ns)} ${end.note}\n") ?? () }
+                    .Copied { end } => if end.fault is .Some(f) { std.sys.Stdio.eprintln("${f.text}\n${f.hint}\n${end.log}") } else { code = 0; if all { std.sys.Stdio.write_out("${end.log}\n") ?? () }; std.sys.Stdio.write_out("done ${end.bytes} bytes in ${time_word(end.took_ns)} ${end.note}\n") ?? () }
                     _ => {}
                 }
             }

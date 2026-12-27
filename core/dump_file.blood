@@ -102,7 +102,7 @@ pub fn read_file_head(b: [u8], packed: bool) -> FileHead {
     }
     if gbak_head(b) { h.kind = .Gbak; return h }
     if b.len() > 4 && b[0] == '*' && place_of_bytes(b[0..std.num.min<u64>(b.len(), 40)], bytes_of("RESTORE").view_of(), 0) is .Some(_) { h.kind = .RedisText; h.maker = "snom-sql"; return h }
-    if oracle_head(b) { h.kind = .OracleDump; return h }
+    if oracle_owner(b) is .Some(who) { h.kind = .OracleDump; h.base = if who == "SYSTEM" || who == "SYS" { "" } else { who }; return h }
     // The rest is text, or nothing known.
     let look = b[0..std.num.min<u64>(b.len(), 65536)]
     for c in look { if c == 0 { return h } }
@@ -135,7 +135,15 @@ pub fn read_file_head(b: [u8], packed: bool) -> FileHead {
 /// A Firebird backup begins with a record that says what it is: a version, then how it was made.
 priv fn gbak_head(b: [u8]) -> bool { b.len() > 16 && b[0] == 0 && place_of_bytes(b[0..std.num.min<u64>(b.len(), 200)], bytes_of(".fdb").view_of(), 0) is .Some(_) }
 
-priv fn oracle_head(b: [u8]) -> bool { b.len() > 4096 && place_of_bytes(b[0..4096], bytes_of("SYS_EXPORT_").view_of(), 0) is .Some(_) }
+/// A Data Pump file begins with the job that made it, as `"OWNER"."SYS_EXPORT_…"`, after 67 bytes of numbers.
+/// The owner is the schema in it, unless that was an administrator.
+priv fn oracle_owner(b: [u8]) -> Option<str> {
+    if b.len() < 4096 || b[67] != '"' { return .None }
+    let end: u64 = 68
+    while end < 200 && b[end] != '"' { end += 1 }
+    if place_of_bytes(b[end..end + 12], bytes_of("\".\"SYS_EXPO").view_of(), 0) != .Some(0) { return .None }
+    .Some(std.text.from_utf8_lossy(b[68..end]))
+}
 
 /// The kind to take a text for when it does not say what it is: whatever text this database takes.
 pub fn plain_text_kind(e: Engine) -> Kind {
