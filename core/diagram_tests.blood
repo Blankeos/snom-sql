@@ -1,0 +1,214 @@
+namespace snom
+
+/// A table by its columns: `*` before a name is the primary key, `>table.column` after it a foreign key.
+priv fn table_of(schema: str, name: str, cols: Vec<str>) -> Shape {
+    let s = Shape { thing: Thing { schema: schema.clone(), name: name.clone() } }
+    let key: u64 = 0
+    for c in cols {
+        let (left, to) = cut_at(c, ">") ?? (c.clone(), "")
+        let own = left.starts_with("*")
+        let col = if own { left[1..].clone() } else { left.clone() }
+        if own { key += 1 }
+        s.fields.push(Field { name: col.clone(), type_name: "int", key: if own { key } else { 0 }, nullable: !own })
+        if cut_last(to, ".") is .Some((there, far)) {
+            let (home, table) = cut_at(there, "/") ?? (schema.clone(), there.clone())
+            s.bonds.push(Bond { name: "$name $col", cols: [col], schema: home.clone(), table: table.clone(), to_cols: [far.clone()] })
+        }
+    }
+    s
+}
+
+priv fn store_tables() -> Vec<Shape> {
+    [
+        table_of("", "customers", ["*id", "name", "email"])
+        table_of("", "orders", ["*id", "customer_id>customers.id", "total"])
+        table_of("", "order_items", ["*order_id>orders.id", "*product_id>products.id", "amount"])
+        table_of("", "products", ["*id", "name", "category_id>categories.id"])
+        table_of("", "categories", ["*id", "parent_id>categories.id", "name"])
+        table_of("", "settings", ["*key", "value"])
+    ]
+}
+
+priv fn nth_name(k: u64, schemas: u64) -> str { if schemas > 1 { "s${k / 12 % schemas}/t$k" } else { "t$k" } }
+
+/// A made-up schema of `n` tables: subjects of a dozen tables each, some that everybody points at, and some alone.
+pub fn made_up(n: u64, schemas: u64) -> Vec<Shape> {
+    let out: Vec<Shape> = []
+    let seed: u64 = 7
+    let next = 0u64
+    for i in 0..n {
+        let subject = i / 12
+        let schema = if schemas > 1 { "s${subject % schemas}" } else { "" }
+        let cols: Vec<str> = ["*id"]
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        next = seed / 65536
+        for k in 0..next % 14 { cols.push("c$k") }
+        if next % 11 != 0 {
+            if i % 12 != 0 { cols.push("a_id>${nth_name(subject * 12, schemas)}.id") }
+            if next % 3 == 0 && i % 12 > 2 { cols.push("b_id>${nth_name(subject * 12 + 1 + next % (i % 12 - 1), schemas)}.id") }
+            if next % 5 == 0 && i > 12 { cols.push("c_id>${nth_name(next % 4 * 12 % i, schemas)}.id") }
+            if next % 17 == 0 { cols.push("up_id>${nth_name(i, schemas)}.id") }
+        }
+        out.push(table_of(schema, "t$i", cols))
+    }
+    out
+}
+
+priv fn laid(shapes: Vec<Shape>) -> (Graph, Routes) {
+    let g = graph_of(shapes, .None, Set.new())
+    let r = lay_out(mut g, arrange(g))
+    (g, r)
+}
+
+/// What has to be true of every diagram, whatever the tables.
+priv fn wrong_with(g: Graph, r: Routes) -> str {
+    for i in 0..g.cards.len() { for k in 0..i {
+        let (a, b): (view Card, view Card) = (g.cards[i], g.cards[k])
+        if a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h { return "${a.key} lies over ${b.key}" }
+    } }
+    if r.ends.len() != g.ties.len() { return "${r.ends.len()} ways for ${g.ties.len()} links" }
+    for i in 0..g.ties.len() {
+        let t: view Tie = g.ties[i]
+        let way = r.of(i)
+        let says = "${g.cards[t.from].key} to ${g.cards[t.to].key}"
+        if way.len() < 2 { return "$says goes nowhere" }
+        for k in 1..way.len() { if way[k].0 != way[k - 1].0 && way[k].1 != way[k - 1].1 { return "$says is askew" } }
+        for c in 0..g.cards.len() { if !clear_of(way, g.cards[c], 0.0 - 0.5) { return "$says runs under ${g.cards[c].key}" } }
+        let (from, to): (view Card, view Card) = (g.cards[t.from], g.cards[t.to])
+        let (a, b) = (way[0], way[way.len() - 1])
+        if a.0 != from.x && a.0 != from.x + from.w || (a.1 - from.y - from.line_at(t.cols[0])).abs() > 0.1 { return "$says leaves from beside its column" }
+        if b.0 != to.x && b.0 != to.x + to.w || (b.1 - to.y - to.line_at(t.to_cols[0])).abs() > 0.1 { return "$says ends beside its column" }
+        if way[1].1 != a.1 || way[way.len() - 2].1 != b.1 { return "$says does not meet a side" }
+    }
+    ""
+}
+
+test "cards know their keys, and links their columns" {
+    let g = graph_of(store_tables(), .None, Set.new())
+    assert g.cards.len() == 6 && g.ties.len() == 5
+    let items: u64 = 0
+    while g.cards[g.ties[items].from].thing.name != "order_items" || g.cards[g.ties[items].to].thing.name != "orders" { items += 1 }
+    assert g.ties[items].cols == [0]
+    // Half of a key can come more than once.
+    assert !g.ties[items].one
+    assert !g.ties[items].maybe
+    for c in g.cards { if c.thing.name == "customers" { assert c.lines[0].key && c.lines[0].pointed && !c.lines[0].points } }
+    for t in g.ties { if g.cards[t.from].thing.name == "orders" { assert t.maybe && t.cols == [1] && t.to_cols == [0] } }
+}
+
+test "a link to a unique column is one to one" {
+    let s = table_of("", "profiles", ["*id", "user_id>users.id"])
+    s.indexes.push(Index { name: "u", cols: ["user_id"], unique: true })
+    assert graph_of([s, table_of("", "users", ["*id"])], .None, Set.new()).ties[0].one
+    // A key that is the whole primary key is unique too.
+    assert graph_of([table_of("", "extras", ["*id>users.id", "a"]), table_of("", "users", ["*id"])], .None, Set.new()).ties[0].one
+}
+
+test "long tables fold to their keys, and unfold" {
+    let cols: Vec<str> = ["*id", "owner_id>people.id"]
+    for i in 0..12u64 { cols.push("c$i") }
+    let shapes: Vec<Shape> = [table_of("", "big", cols), table_of("", "people", ["*id"])]
+    let g = graph_of(shapes, .None, Set.new())
+    assert g.cards[0].shown == [0, 1] && g.cards[0].hidden() == 12 && g.cards[0].folds()
+    let open: Set<str> = Set.new()
+    let _ = open.insert(g.cards[0].key.clone())
+    let h = graph_of(shapes, .None, open)
+    assert h.cards[0].hidden() == 0 && h.cards[0].folds() && h.cards[0].h > g.cards[0].h
+    // Without a key it shows the first few, so that it says something.
+    let plain: Vec<str> = []
+    for i in 0..20u64 { plain.push("c$i") }
+    assert graph_of([table_of("", "log", plain)], .None, Set.new()).cards[0].shown.len() == 6
+}
+
+test "links go to the right columns and never under a card" {
+    let (g, r) = laid(store_tables())
+    assert wrong_with(g, r) == ""
+}
+
+test "many tables too, in one schema and in several" {
+    for n in [1u64, 2, 3, 20, 77, 200] { for schemas in [1u64, 3] {
+        let (g, r) = laid(made_up(n, schemas))
+        assert wrong_with(g, r) == ""
+    } }
+}
+
+test "a table everybody points at" {
+    let shapes: Vec<Shape> = [table_of("", "users", ["*id"])]
+    for i in 0..90u64 { shapes.push(table_of("", "p$i", ["*id", "made_by>users.id", "changed_by>users.id"])) }
+    let (g, r) = laid(shapes)
+    assert wrong_with(g, r) == ""
+}
+
+test "tables that point at themselves and at each other" {
+    let (g, r) = laid([table_of("", "a", ["*id", "b_id>b.id", "a_id>a.id"]), table_of("", "b", ["*id", "c_id>c.id"]), table_of("", "c", ["*id", "a_id>a.id"])])
+    assert wrong_with(g, r) == ""
+    let (h, q) = laid([table_of("", "tree", ["*id", "up>tree.id"])])
+    assert wrong_with(h, q) == ""
+}
+
+test "a key of several columns is one link" {
+    let s = Shape { thing: Thing { name: "seats" }, fields: [Field { name: "hall", key: 1 }, Field { name: "row", key: 2 }] }
+    let t = table_of("", "tickets", ["*id", "price", "hall", "row"])
+    t.bonds.push(Bond { name: "seat", cols: ["hall", "row"], table: "seats", to_cols: ["hall", "row"] })
+    let (g, r) = laid([s, t])
+    assert g.ties.len() == 1 && g.ties[0].cols == [2, 3] && g.ties[0].to_cols == [0, 1]
+    assert wrong_with(g, r) == ""
+}
+
+test "one schema alone, and links between several" {
+    let all: Vec<Shape> = [table_of("sales", "orders", ["*id", "who>people/staff.id"]), table_of("people", "staff", ["*id"]), table_of("sales", "lines", ["*id", "order_id>orders.id"])]
+    let g = graph_of(all, .None, Set.new())
+    assert g.schemas == 2 && g.ties.len() == 2
+    let one = graph_of(all, .Some("sales"), Set.new())
+    assert one.cards.len() == 2 && one.ties.len() == 1
+}
+
+test "views stay out, and names may differ in their capitals" {
+    let v = Shape { thing: Thing { name: "seen", sort: .View }, fields: [Field { name: "a" }] }
+    let g = graph_of([v, table_of("", "Users", ["*id"]), table_of("", "pets", ["*id", "owner>users.ID"])], .None, Set.new())
+    assert g.cards.len() == 2 && g.ties.len() == 1 && g.ties[0].to_cols == [0]
+}
+
+test "the same tables stand in the same places every time, however they arrive" {
+    let shapes = made_up(120, 2)
+    let (g, _) = laid(shapes)
+    shapes.reverse()
+    let (h, _) = laid(shapes)
+    for i in 0..g.cards.len() { assert g.cards[i].key == h.cards[i].key && g.cards[i].x == h.cards[i].x && g.cards[i].y == h.cards[i].y }
+}
+
+test "tables without links stand at the side, by name" {
+    let (g, _) = laid(store_tables())
+    let far: f64 = 0.0
+    for c in g.cards { if c.thing.name != "settings" { far = far.max(c.x + c.w) } }
+    for c in g.cards { if c.thing.name == "settings" { assert c.x > far } }
+}
+
+test "a dragged card keeps its place, and links go around it" {
+    let shapes = made_up(60, 1)
+    let g = graph_of(shapes, .None, Set.new())
+    let p = arrange(g)
+    let _ = lay_out(mut g, p)
+    // Into the middle of everything, and then to where there is room.
+    let (x, y) = (g.cards[20].x, g.cards[20].y)
+    g.cards[3].x = x + 40.0
+    g.cards[3].y = y + 25.0
+    g.cards[3].moved = true
+    let (fx, fy) = free_place(g, 3)
+    g.cards[3].x = fx
+    g.cards[3].y = fy
+    let r = lay_out(mut g, p)
+    assert g.cards[3].x == fx && g.cards[3].y == fy
+    assert wrong_with(g, r) == ""
+}
+
+test "near tables by the number of steps" {
+    let g = graph_of(store_tables(), .None, Set.new())
+    // By name: categories, customers, order_items, orders, products, settings.
+    let s = g.steps_from(3, 2)
+    assert s == [3, 1, 1, 0, 2, 3]
+    let keep: Vec<bool> = []
+    for n in s { keep.push(n <= 1) }
+    let few = g.only(keep)
+    assert few.cards.len() == 3 && few.ties.len() == 2
+}
