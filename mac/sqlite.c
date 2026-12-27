@@ -8,6 +8,42 @@ static void fail(Embed *e) {
     e->error_at = sqlite3_error_offset(e->db);
 }
 
+// Digits of `n`, written so that they end at `end`. Gives where they begin.
+static char *digits(uint64_t n, char *end) {
+    do { *--end = (char)('0' + n % 10); n /= 10; } while (n);
+    return end;
+}
+
+// The shortest text that reads back as the same number, always with a point or an exponent.
+static int put_double(double v, char *out, size_t cap) {
+    // Most have a few decimals. A whole number below 2^53 divided by a power of ten this small is rounded once, so when
+    // that gives `v`, the decimal text does too.
+    static const double tens[] = { 1, 10, 100, 1000, 10000 };
+    for (int d = 0; d < 5 && v != 0; d++) {
+        double k = v * tens[d];
+        if (!(k > -1e15 && k < 1e15)) break;
+        int64_t whole = (int64_t)(k < 0 ? k - 0.5 : k + 0.5);
+        if (whole == 0 || (double)whole / tens[d] != v) continue;
+        char text[40], *end = text + sizeof text, *at;
+        uint64_t n = whole < 0 ? (uint64_t)-whole : (uint64_t)whole, ten = (uint64_t)tens[d];
+        if (d == 0) { *--end = '0'; *--end = '.'; at = digits(n, end); end = text + sizeof text; } else {
+            at = digits(n % ten + ten, end);
+            *at = '.';
+            at = digits(n / ten, at);
+        }
+        if (whole < 0) *--at = '-';
+        memcpy(out, at, (size_t)(end - at));
+        return (int)(end - at);
+    }
+    int k = 0;
+    for (int n = 15; n <= 17; n++) {
+        k = snprintf(out, cap, "%.*g", n, v);
+        if (strtod(out, NULL) == v) break;
+    }
+    if (!strpbrk(out, ".einEIN")) { strcat(out, ".0"); k += 2; }
+    return k;
+}
+
 static int batch(Embed *e) {
     sqlite3_stmt *s = e->stmt;
     int n = sqlite3_column_count(s);
@@ -25,19 +61,14 @@ static int batch(Embed *e) {
             switch (sqlite3_column_type(s, i)) {
                 case SQLITE_NULL: pack_cell(&e->rows, 0, NULL, 0); break;
                 case SQLITE_INTEGER: {
-                    int k = snprintf(number, sizeof number, "%lld", sqlite3_column_int64(s, i));
-                    pack_cell(&e->rows, 2, number, (uint32_t)k);
+                    int64_t v = sqlite3_column_int64(s, i);
+                    char *end = number + sizeof number, *at = digits(v < 0 ? 0 - (uint64_t)v : (uint64_t)v, end);
+                    if (v < 0) *--at = '-';
+                    pack_cell(&e->rows, 2, at, (uint32_t)(end - at));
                     break;
                 }
                 case SQLITE_FLOAT: {
-                    // The shortest text that reads back as the same number.
-                    double v = sqlite3_column_double(s, i);
-                    int k = 0;
-                    for (int digits = 15; digits <= 17; digits++) {
-                        k = snprintf(number, sizeof number, "%.*g", digits, v);
-                        if (strtod(number, NULL) == v) break;
-                    }
-                    if (!strpbrk(number, ".einEIN")) { strcat(number, ".0"); k += 2; }
+                    int k = put_double(sqlite3_column_double(s, i), number, sizeof number);
                     pack_cell(&e->rows, 2, number, (uint32_t)k);
                     break;
                 }
