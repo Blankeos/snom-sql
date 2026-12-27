@@ -50,6 +50,7 @@ A release build on an Apple M6, December 2026:
 | Idle | about 0.1 % of one core |
 | Scrolling a result of 1,000,000 rows | 1.6 ms a picture, 3.7 ms at the 99th percentile |
 | Memory with those rows held | 320 MB |
+| Exporting 1,000,000 rows of 10 columns to Excel | 5 s, 71 MB, 550 MB of memory at its peak |
 | The app on disk | 8.2 MB, 0.5 MB of it coast |
 
 ## Safety
