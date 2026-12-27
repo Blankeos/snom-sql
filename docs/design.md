@@ -55,7 +55,7 @@ A release build on an Apple M6, December 2026:
 | Memory with those rows held | 320 MB |
 | Suggestions for one key, with 5,000 tables of up to 1,000 columns | up to 1 ms, 1.4 ms at the end of a long script |
 | Exporting 1,000,000 rows of 10 columns to Excel | 5 s, 71 MB, 550 MB of memory at its peak |
-| The app on disk | 8.2 MB, 0.5 MB of it coast |
+| The app on disk | 9.4 MB, 0.5 MB of it coast. The download is 5.5 MB |
 
 ## Safety
 
