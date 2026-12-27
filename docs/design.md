@@ -61,3 +61,4 @@ A release build on an Apple M6, December 2026:
 - Tables open one page at a time.
 - Passwords for SSH go to `ssh` through this same program, which reads them from the Keychain. A host key that is not known is never accepted for you.
 - Quitting with unsaved rows asks first.
+- The app contacts the databases and helpers you set up, and once a day GitHub, for the number of the latest version. `work/newer.blood` is all of that, and it can be turned off.

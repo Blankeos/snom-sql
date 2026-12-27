@@ -20,6 +20,8 @@ Or [download the app](https://github.com/Blankeos/snom-sql/releases/latest/downl
 
 **First launch.** snom-sql is not notarized by Apple, so macOS blocks it. Open it once and close the warning, then go to **System Settings > Privacy & Security** and click **Open Anyway**. macOS asks again after each update.
 
+**Updates.** Once a day the app asks GitHub which version is the latest, and sends nothing else. It only tells you. Settings turns that off.
+
 **Removing it.** `brew uninstall --zap snom-sql` also removes its settings. Saved passwords stay in the Keychain, as "snom-sql connection".
 
 ## What it does
