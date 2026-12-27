@@ -19,9 +19,12 @@ pub const D1_TOKENS: str = "https://dash.cloudflare.com/?to=/:account/api-tokens
 priv const D1_NEEDS: str = "The token needs the account permission D1: Read, or D1: Edit to change things."
 
 /// How a number that JSON would spoil is told from a text: a letter no font has, then the number.
-priv const D1_MARK: str = "\u{E000}"
+pub const D1_MARK: str = "\u{E000}"
 /// The most values D1 takes beside a statement.
 priv const D1_SLOTS: u64 = 100
+
+/// The code of a fault that passes by itself.
+pub const D1_WAIT: str = "429"
 
 /// One database of an account.
 @derive(Eq, Show)
@@ -96,7 +99,7 @@ pub fn D1Db.names(mut d: D1Db) -> Vec<str> needs { Line } fails { Fault } {
 }
 
 /// One request. `path` comes after the account's databases.
-priv fn D1Db.call(mut d: D1Db, method: str, path: str, body: str) -> std.bytes.Bytes needs { Line } fails { Fault } {
+pub fn D1Db.call(mut d: D1Db, method: str, path: str, body: str) -> std.bytes.Bytes needs { Line } fails { Fault } {
     let fields: Vec<(str, str)> = [("Authorization", "Bearer ${d.token}"), ("Content-Type", "application/json")]
     let h = d.web.ask(method, "/client/v4/accounts/${d.account}/d1/database${path}", fields, body)?
     let raw = d.web.all()?
@@ -107,7 +110,7 @@ priv fn D1Db.call(mut d: D1Db, method: str, path: str, body: str) -> std.bytes.B
 }
 
 /// Sends statements as one transaction and gives back the whole answer.
-priv fn D1Db.send(mut d: D1Db, orders: Vec<Order>, reads: bool) -> std.bytes.Bytes needs { Line } fails { Fault } {
+pub fn D1Db.send(mut d: D1Db, orders: Vec<Order>, reads: bool) -> std.bytes.Bytes needs { Line } fails { Fault } {
     try { d.call("POST", "/${d.base}/raw", d1_body(orders))? } catch {
         f => {
             // Nothing can call a request back once Cloudflare has it.
@@ -136,7 +139,7 @@ pub fn d1_body(orders: Vec<Order>) -> str {
 }
 
 /// The answers to a batch, in order.
-priv fn d1_answers(b: [u8]) -> Vec<Bit> fails { Fault } { if skim_field(b, skim(b)?, "result")? is .Some(list) { skim_list(b, list)? } else { [] } }
+pub fn d1_answers(b: [u8]) -> Vec<Bit> fails { Fault } { if skim_field(b, skim(b)?, "result")? is .Some(list) { skim_list(b, list)? } else { [] } }
 
 /// A number out of what D1 says about a statement.
 priv fn d1_meta(b: [u8], answer: Bit, name: str) -> u64 fails { Fault } { if skim_field(b, answer, "meta")? is .Some(m) { whole(skim_word(b, m, name)?) ?? 0 } else { 0 } }
@@ -310,7 +313,7 @@ pub fn D1Db.apply(mut d: D1Db, orders: Vec<Order>) -> u64 needs { Line } fails {
 }
 
 /// The number that follows `word`.
-priv fn after_word(text: str, word: str) -> Option<u64> {
+pub fn after_word(text: str, word: str) -> Option<u64> {
     let .Some((_, rest)) = cut_at(text, word) else { return .None }
     let end: u64 = 0
     while end < rest.len() && rest.byte(end) >= '0' && rest.byte(end) <= '9' { end += 1 }
@@ -318,7 +321,7 @@ priv fn after_word(text: str, word: str) -> Option<u64> {
 }
 
 /// `near "selec": syntax error at offset 0: SQLITE_ERROR (extended: …)`
-priv fn d1_sql_fault(said: str) -> Fault {
+pub fn d1_sql_fault(said: str) -> Fault {
     let f = Fault { text: said.clone() }
     if f.text.starts_with("D1_ERROR: ") { f.text = f.text[10..].clone() }
     if cut_last(f.text, " (extended: ") is .Some((a, more)) && more.ends_with(")") { f.text = a.clone(); f.code = more[0..more.len() - 1].clone() }
@@ -349,6 +352,7 @@ pub fn d1_fault(status: u64, body: str, wait: str) -> Fault {
     }
     if status == 429 {
         f.text = "Cloudflare has had too many requests from this account"
+        f.code = D1_WAIT
         f.hint = if whole(wait.trim()) is .Some(n) { "It takes them again in ${n} seconds." } else { "It takes 1,200 in five minutes, the dashboard's included. Try again a little later." }
     } else if status == 401 || status == 403 || code == "10000" || code == "9109" {
         f.text = if status == 403 && code != "9109" { "This token may not do that" } else { "Cloudflare did not accept the token" }

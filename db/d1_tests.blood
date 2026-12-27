@@ -82,3 +82,15 @@ test "the count in a refused batch" {
     assert after_word("bad JSON path: 'snom_changed_12': SQLITE_ERROR", "snom_changed_") == .Some(12)
     assert after_word("no such table: x", "snom_changed_") is .None
 }
+
+test "a text goes on one line" {
+    assert lite_line("it's") == "'it''s'"
+    assert lite_line("a\nb") == "replace('a\\nb','\\n',char(10))"
+    assert lite_line("a\nb\\nc\r") == "replace(replace('a\\n1b\\nc\\r','\\n1',char(10)),'\\r',char(13))"
+    assert lite_line("a\0b") == "CAST(X'610062' AS TEXT)"
+}
+
+test "an import leaves out transactions and Cloudflare's own tables" {
+    for x in ["BEGIN TRANSACTION", "COMMIT", "PRAGMA foreign_keys=OFF", "CREATE TABLE _cf_KV (key TEXT)", "CREATE TABLE IF NOT EXISTS \"_cf_KV\" (k)", "INSERT INTO \"_cf_KV\" VALUES(1)", "-- nothing"] { assert d1_skips(x) }
+    for x in ["CREATE TABLE a(b)", "INSERT INTO a VALUES('_cf_KV')", "DELETE FROM sqlite_sequence", "CREATE TRIGGER t AFTER INSERT ON a BEGIN SELECT 1; END"] { assert !d1_skips(x) }
+}
