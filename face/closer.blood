@@ -78,13 +78,14 @@ pub fn App.photo_came(mut a: App, turn: u64, w: u64, h: u64, read: PhotoRead) {
 pub fn App.turn_twig(mut a: App, key: u64) { if a.near.turned.contains(key) { a.near.turned.retain { k => k != key } } else { a.near.turned.push(key) } }
 
 /// Whether a value is drawn here. When not, its text is shown as it is.
-pub fn draw_closer(mut v: ui.View<Msg>, a: App, c: u64, raw: [u8]) -> bool {
+/// `raw` is what the value begins with, and `long` how many bytes it has.
+pub fn draw_closer(mut v: ui.View<Msg>, a: App, c: u64, raw: [u8], long: u64) -> bool {
     if c >= a.near.items.len() { return false }
     let l: view Look = a.look
     match a.near.items[c] {
         .Plain => false
         .Tree { twigs, cut } => { draw_tree(mut v, a, c, twigs, cut); true }
-        .Numbers { n, long, least, most, line } => {
+        .Numbers { n, long: far, least, most, line } => {
             let line_of: view Vec<f32> = line
             v.col("numbers", ui.Box { gap: 4.0, pad: ui.Insets { left: 0.0, top: S1, right: 0.0, bottom: 0.0 } }) { mut v =>
                 v.canvas_static("line", ui.Size { w: LOOK_W, h: 34.0 }) { mut k =>
@@ -94,9 +95,9 @@ pub fn draw_closer(mut v: ui.View<Msg>, a: App, c: u64, raw: [u8]) -> bool {
                     if least < 0.0 && most > 0.0 { let y = 32.0 - (0.0 - least / (most - least)).to_f32() * 30.0; k.line(ui.canvas.Pt { x: 0.0, y }, ui.canvas.Pt { x: LOOK_W, y }, ui.canvas.StrokeStyle { width: 1.0, ink: l.line }) }
                     for i in 1..line_of.len() { k.line(ui.canvas.Pt { x: (i - 1).to_f32() * step, y: 32.0 - line_of[i - 1] * 30.0 }, ui.canvas.Pt { x: i.to_f32() * step, y: 32.0 - line_of[i] * 30.0 }, ink) }
                 }
-                words_fill(mut v, "says", "${grouped(n)} numbers · length ${short_number(long, 4)} · ${short_number(least, 4)} to ${short_number(most, 4)}", 12.0, ui.FACE_REGULAR, l.dim)
+                words_fill(mut v, "says", "${grouped(n)} numbers · length ${short_number(far, 4)} · ${short_number(least, 4)} to ${short_number(most, 4)}", 12.0, ui.FACE_REGULAR, l.dim)
                 let head = std.text.from_utf8_lossy(raw[0..std.num.min<u64>(raw.len(), 200)])
-                v.text_box("first", if raw.len() > 200 { "${head}…" } else { head }, .Fill, .Hug, v.style(ui.Style { font: mono(12.0), color: .Some(l.ink) }))
+                v.text_box("first", if long > 200 { "${head}…" } else { head }, .Fill, .Hug, v.style(ui.Style { font: mono(12.0), color: .Some(l.ink) }))
                 v.on_click(.CopyCell(c))
             }
             true

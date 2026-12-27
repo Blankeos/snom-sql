@@ -520,17 +520,28 @@ pub fn App.choices(a: App) -> Vec<Option<str>> {
     []
 }
 
+/// The longest text that opens at full size.
+pub const OPEN_MOST: u64 = 1_000_000
+
 pub fn App.open_value(mut a: App) {
     if !a.has_tab() { return }
     let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
     if t.count() == 0 { return }
     let (r, c) = (t.grid.row, t.grid.col)
+    let (kind, _, _, long) = t.peek(r, c, 16)
+    // Text of millions of letters, or bytes nobody reads as hex, would only make everybody wait.
+    if long > OPEN_MOST || kind == BYTES && long > 200_000 && !a.shape_column(c) {
+        a.tell("${size_words(if kind == BYTES { long / 2 } else { long })} is too much to open here. ${if kind == BYTES { "Save it to a file from the row details." } else { "Copying and exporting still take all of it." }}", false)
+        return
+    }
     let raw = t.value(r, c) ?? ""
     let shape: Option<Geo> = if a.shape_column(c) { a.shape_in(r, c) } else { .None }
-    let shown = if shape is .Some(g) { g.wkt() } else if json_ok(raw) && (raw.starts_with("{") || raw.starts_with("[")) { std.json.format_pretty(raw) ?? raw } else { raw.clone() }
+    let shown = if shape is .Some(g) { wkt_lines(g.wkt()) } else if json_ok(raw) && (raw.starts_with("{") || raw.starts_with("[")) { std.json.format_pretty(raw) ?? raw } else { raw.clone() }
     let v = Tab { id: 0, title: t.results[t.at].rows.cols[c].name.clone() }
     v.script = Script.of(shown)
     v.refresh(.Mongo)
+    // One line of tens of thousands of words has no end to draw.
+    if v.widest > 20000 && v.pieces.len() > 20000 { a.tell("One line of ${size_words(v.widest)} is too much to open here. Copying and exporting still take all of it.", false); return }
     a.sheet = .Value { row: r, col: c, tab: v, raw: shown }
     a.focus = .Some(value_id())
 }

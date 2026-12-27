@@ -25,6 +25,22 @@ pub fn Tab.cell(t: Tab, row: u64, col: u64) -> (u8, str, Mark) {
     (r.kind(row, col), if r.is_null(row, col) { "NULL" } else { r.cell(row, col) }, .Same)
 }
 
+/// What a cell begins with, for drawing: its kind, at most `most` bytes of its text, its mark and its whole length.
+/// A picture of thirty megabytes is not copied for each frame it is in sight.
+pub fn Tab.peek(t: Tab, row: u64, col: u64, most: u64) -> (u8, str, Mark, u64) {
+    let r: view Rows = t.results[t.at].rows
+    if row < r.count() && r.bytes(row, col).len() > most && !(t.kind is .Table && t.draft.find(row, col) is .Some(_)) {
+        let b = r.bytes(row, col)
+        let end = most
+        // Not in the middle of a letter.
+        while end > 0 && b[end] & 0xC0 == 0x80 { end -= 1 }
+        return (r.kind(row, col), std.text.from_utf8_lossy(b[0..end]), if t.kind is .Table && t.draft.is_gone(row) { .Gone } else { .Same }, b.len())
+    }
+    let (kind, text, mark) = t.cell(row, col)
+    let n = text.len()
+    (kind, text, mark, n)
+}
+
 /// A cell's value, `.None` for NULL.
 pub fn Tab.value(t: Tab, row: u64, col: u64) -> Option<str> { let (k, text, _) = t.cell(row, col); if k == NULL { .None } else { .Some(text) } }
 
@@ -329,7 +345,7 @@ pub fn draw_grid(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, h: f32) {
                                     for c in c0..c1 {
                                         let cw = g.widths[c]
                                         let shape = t.shape_at(r, c)
-                                        let (kind, text, mark) = if shape is .Some(s) { (JSON, s.clone(), Mark.Same) } else { t.cell(r, c) }
+                                        let (kind, text, mark, long) = if shape is .Some(s) { (JSON, s.clone(), Mark.Same, 0u64) } else { t.peek(r, c, 2000) }
                                         // A shape that waits to be saved is read again, as there are never many of them.
                                         if (mark is .Changed | .New) && kind != NULL && (t.results[t.at].rows.map_at(c) is .Some(_) || geo_type(a.engine(), t.results[t.at].rows.cols[c].type_name)) { if a.shape_in(r, c) is .Some(x) { text = x.brief(); kind = JSON } }
                                         let on = r >= sa && r <= sb && c >= sc && c <= sd
@@ -341,9 +357,9 @@ pub fn draw_grid(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, h: f32) {
                                         let right = kind == NUMBER
                                         let st = v.style(ui.Style { font: if right { mono_right(size) } else { mono(size) }, color: .Some(ink), pad: ui.Insets.xy(9.0, pad), skip_text_measure: true })
                                         let ground = v.style(ui.Style { bg: .Some(bg), radius: if here { l.r1 } else { 0.0 }, border_w: if here { 1.5 } else { 0.0 }, border: if here { .Some(l.accent) } else { .None } })
-                                        if shape is .Some(_) { shape_box(mut v, l, c, t, r, one_line(text, std.num.max<f32>((cw - 18.0 - THUMB) / letter, 1.0).to_u64()), cw, ground, size, pad); continue }
+                                        if shape is .Some(_) { shape_box(mut v, l, c, t, r, one_line(text, std.num.max<f32>((cw - 18.0 - SHAPE_ROOM) / letter, 1.0).to_u64()), cw, ground, size, pad); continue }
                                         // Bytes that are a picture say so, and a colour is shown beside its name.
-                                        if kind == BYTES { let word = bytes_word(text); if word.len() > 0 { text = "$word · ${size_words((text.len() - 2) / 2)}" } }
+                                        if kind == BYTES { let word = bytes_word(text); if word.len() > 0 { text = "$word · ${size_words((long - 2) / 2)}" } }
                                         if kind == TEXT && swatch_of(text) is .Some(s) { swatch_box(mut v, l, c, s, text, cw, ground, size, pad); continue }
                                         cell_box(mut v, c, one_line(text, std.num.max<f32>((cw - 18.0) / letter, 1.0).to_u64()), cw, ROW, ground, st)
                                     }
@@ -492,7 +508,7 @@ priv fn grid_bars(mut v: ui.View<Msg>, l: Look, g: Grid, rows: u64, w: f32, h: f
 }
 
 /// Room for a shape's outline in front of its words.
-priv const THUMB: f32 = 22.0
+priv const SHAPE_ROOM: f32 = 22.0
 
 /// What a cell that holds a shape says, unless it was changed and not saved.
 pub fn Tab.shape_at(t: Tab, row: u64, col: u64) -> Option<str> {
@@ -512,8 +528,8 @@ priv fn shape_box(mut v: ui.View<Msg>, l: Look, ix: u64, t: Tab, row: u64, text:
             if r.map_at(ix) is .Some(k) {
                 let side: f32 = 14.0
                 let b = r.maps[k].thumb_of(row)
-                if b.len() == 0 { v.col("dot", ui.Box { w: .Fixed { pt: THUMB }, h: .Fixed { pt: ROW }, justify: .Center, pad: ui.Insets { left: 4.5, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => v.rect("at", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: v.style(ui.Style { bg: .Some(l.accent), radius: 2.5 }) }) } }
-                else { v.canvas_static("thumb", ui.Size { w: THUMB, h: ROW }) { mut c =>
+                if b.len() == 0 { v.col("dot", ui.Box { w: .Fixed { pt: SHAPE_ROOM }, h: .Fixed { pt: ROW }, justify: .Center, pad: ui.Insets { left: 4.5, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => v.rect("at", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: v.style(ui.Style { bg: .Some(l.accent), radius: 2.5 }) }) } }
+                else { v.canvas_static("thumb", ui.Size { w: SHAPE_ROOM, h: ROW }) { mut c =>
                     let ink = ui.canvas.StrokeStyle { width: 1.2, ink: l.accent }
                     let top = (ROW - side) * 0.5
                     let i: u64 = 0

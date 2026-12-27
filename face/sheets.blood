@@ -70,11 +70,11 @@ pub fn draw_sheets(mut v: ui.View<Msg>, a: App) {
                 let free = a.locked().len() == 0
                 sheet_foot(mut v) { mut v =>
                     let text = tab.script.text
-                    let deep = text.starts_with("{") || text.starts_with("[")
+                    let deep = (text.starts_with("{") || text.starts_with("[")) && text.len() < 200_000 && !json_ok(text)
                     let shape = a.shape_column(col)
                     let (says, bad) = if shape { a.shape_note(row, col, text) } else { ("", false) }
                     if shape { words_fill(mut v, "note", fit(mut v, says, face(12.0, ui.FACE_REGULAR), w - 260.0), 12.0, ui.FACE_REGULAR, if bad { l.warn } else { l.faint }) }
-                    else { words_fill(mut v, "note", if deep && !json_ok(text) { "Not valid JSON" } else { "${grouped(text.len())} bytes" }, 12.0, ui.FACE_REGULAR, if deep && !json_ok(text) { l.warn } else { l.faint }) }
+                    else { words_fill(mut v, "note", if deep { "Not valid JSON" } else { "${grouped(text.len())} bytes" }, 12.0, ui.FACE_REGULAR, if deep { l.warn } else { l.faint }) }
                     press(mut v, l, "no", if free { "Cancel" } else { "Close" }, .Soft, .Escape)
                     if free { press_key(mut v, l, "yes", "Set value", "⌘↩", .Main, .SaveValue) }
                 }

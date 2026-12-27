@@ -1047,6 +1047,9 @@ pub fn geo_cell(e: Engine, type_name: str, kind: u8, raw: [u8]) -> Option<Geo> {
     if kind == BYTES || c == '0' {
         // The smallest shape is a point, five bytes and two numbers, or one with nothing in it where shapes are all there is.
         if raw.len() < (if known { 18 } else { 28 }) { return .None }
+        // A picture or a document is not unpacked only to learn that it is no shape.
+        let h: u64 = if raw[1] == 'x' { 2 } else { 0 }
+        if !known && !(raw[h] == '0' && (raw[h + 1] == '0' || raw[h + 1] == '1') || raw[h] == '4' && raw[h + 1] == '7' && raw[h + 2] == '5' && raw[h + 3] == '0') { return .None }
         if from_hex(raw) is .Some(b) { return geo_bytes(e, known, globe, b) }
         return .None
     }
@@ -1098,6 +1101,17 @@ pub fn typed_geo(text: str) -> Geo fails { NotGeo } {
     let g = if t.starts_with("{") { read_geojson(t)? } else { read_wkt(t)? }
     g.check()?
     g
+}
+
+/// WKT with its points over several lines, once there are many. It reads back the same.
+pub fn wkt_lines(text: str) -> str {
+    if text.len() < 600 { return text.clone() }
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    let b: [u8] = text
+    for i in 0..b.len() { if b[i] == ',' && i - from >= 60 { out.push_str(text[from..i + 1]); out.push_str("\n"); from = i + 1 } }
+    out.push_str(text[from..b.len()])
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 /// The SRID a type names, as `geometry(Point,4326)` does.
