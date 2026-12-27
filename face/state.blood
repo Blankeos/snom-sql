@@ -215,7 +215,7 @@ pub enum Msg {
     None
     // Raw input for the parts that draw themselves
     GridIn(ui.InputEvent), EditIn(ui.InputEvent), SideIn(ui.InputEvent), ValueIn(ui.InputEvent)
-    Split(f32), SideDrag(f32)
+    Split(f32), SideDrag(f32), Hold(Option<f32>), PalAt(u64)
     // Everywhere
     Do(Act), Ask(AskMsg), Fix, Escape, Enter, CloseMenu, Zoom, SaveKey, FindKey, Tab(i64), Url(str)
     Pal(Option<Hunt>), PalText(str), PalMove(i64), PalPick(u64)

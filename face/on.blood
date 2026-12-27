@@ -109,6 +109,7 @@ pub fn App.hear_msg(mut a: App, msg: Msg) {
         .SideIn(e) => if e.kind is .Wheel { dy, .. } && a.working() { a.sessions[s].sy = std.num.clamp<f64>(a.sessions[s].sy + dy.to_f64(), 0.0, a.side_most()) }
         .ValueIn(_) => {}
         .Split(y) => if has { let f = a.frame(); a.sessions[s].tabs[i].split = std.num.clamp<f32>((y - f.y) / (f.h - BAR - FOOT), 0.12, 0.88) }
+        .Hold(at) => a.look.hand.at = at
         .SideDrag(x) => { a.store.settings.side = std.num.clamp<f64>(x.to_f64(), 180.0, 520.0); a.need(.SaveSettings) }
         .Do(x) => { a.menu = .None; a.pal = .None; a.act(x) }
         .Ask(x) => a.ask_msg(x)
@@ -130,6 +131,7 @@ pub fn App.hear_msg(mut a: App, msg: Msg) {
             if y < q.sy { q.sy = y } else if y + 32.0 > q.sy + 352.0 { q.sy = y + 32.0 - 352.0 }
             a.pal = .Some(q)
         }
+        .PalAt(n) => if a.pal is .Some(p) && n < a.offers().len() { let q = p.clone(); q.at = n; a.pal = .Some(q) }
         .PalPick(n) => {
             let all = a.offers()
             a.pal = .None

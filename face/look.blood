@@ -76,6 +76,9 @@ pub struct Look {
     pick: ui.Color
     /// The strongest: what is held down.
     held: ui.Color
+    /// A switch that is off, and what slides in it.
+    off: ui.Color
+    on_off: ui.Color
     accent: ui.Color
     /// Words on the accent.
     on_accent: ui.Color
@@ -98,6 +101,14 @@ pub struct Look {
     r1: f32 = 5.0
     r2: f32 = 7.0
     r3: f32 = 14.0
+    hand: Hand = Hand {}
+}
+
+/// What the pointer holds: the control it went down on, and how far along its way a switch was drawn.
+@derive(Copy)
+pub struct Hand {
+    down: ui.Id = ui.NO_KEY
+    at: Option<f32> = .None
 }
 
 priv fn paint(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
@@ -129,6 +140,8 @@ priv fn film(ground: ui.Color, ink: ui.Color, amount: f32) -> ui.Color {
     ui.Color.with_alpha(ink, std.num.clamp<f32>((want - from) / (to - from), 0.0, 1.0))
 }
 
+priv fn lift_of(card: ui.Color, ink: ui.Color, dark: bool) -> ui.Color { if dark { ui.Color.over_srgb(card, ink, 0.055) } else { card } }
+
 /// Whichever of the two reads better on `ground`.
 priv fn best_on(ground: ui.Color, a: ui.Color, b: ui.Color) -> ui.Color { if contrast(ground, a) >= contrast(ground, b) { a } else { b } }
 
@@ -143,10 +156,11 @@ pub fn Theme2.wear(t: Theme2, want_dark: bool) -> Look {
     let bad = readable(paint(s.danger ?? if dark { 0xF08A84 } else { 0xB8352D }), ink, card, paper, 4.5)
     let toast = if dark { ui.Color.over_srgb(card, ink, 0.16) } else { ink }
     let on_toast = if dark { ink } else { card }
+    let off = readable(ui.Color.over_srgb(card, ink, 0.14), ink, lift_of(card, ink, dark), card, if dark { 1.9 } else { 3.0 })
     let round = std.num.clamp<f64>(t.round, 0.0, 2.0).to_f32()
     Look {
         id: t.id.clone(), name: t.name.clone(), dark, paper, card, ink,
-        lift: if dark { ui.Color.over_srgb(card, ink, 0.055) } else { card },
+        lift: lift_of(card, ink, dark), off, on_off: if dark { ink } else { card },
         veil: ui.Color.with_alpha(if dark { black } else { ink }, if dark { 0.5 } else { 0.18 }),
         dim: readable(card, ink, card, paper, 6.4), faint: readable(card, ink, card, paper, 4.5),
         line: film(card, ink, if dark { 0.095 } else { 0.090 }), hush: film(card, ink, if dark { 0.060 } else { 0.045 }), pick: film(card, ink, if dark { 0.115 } else { 0.085 }), held: film(card, ink, if dark { 0.17 } else { 0.14 }),
