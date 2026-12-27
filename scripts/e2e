@@ -4,6 +4,9 @@ import csv, json, os, pathlib, sqlite3, struct, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 root = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(root / "scripts/fake"))
+sys.dont_write_bytecode = True
+from github import github
 binary = os.environ.get("SNOM_BIN", str(root / "build/dev"))
 top = pathlib.Path(tempfile.mkdtemp(prefix="snom-e2e."))
 sample = (root / "scripts/sample.sql").read_text()
@@ -65,6 +68,44 @@ def shapes_index():
     d.play(*table("stops"), *keys("right", "enter"), "wait 60", "key cmd+a", "type POINT(122.5 10.75)", "key cmd+enter", "wait 60", "say", "key cmd+s", "wait 80", "key cmd+enter", "wait 120", "say")
     assert d.ask("SELECT geom FROM stops") == [(point(122.5, 10.75),)], d.said
     assert d.ask("SELECT * FROM near") == [(1, 122.5, 122.5, 10.75, 10.75)]
+
+
+TAG = "https://github.com/Blankeos/snom-sql/releases/tag/v"
+
+
+def newer_told():
+    """A newer version is told about once a day, until somebody puts it away. Nothing but the question goes out."""
+    d = Desk("newer")
+    at, asked = github(TAG + "99.10.0")
+    said = d.play("wait 3300", "idle", "say", open=[str(d.path), "--newer", at])
+    assert "newer=99.10.0" in said[0], said
+    assert len(asked) == 1 and asked[0][0] == "/Blankeos/snom-sql/releases/latest", asked
+    assert asked[0][1] == {"Host": at[7:], "User-Agent": "snom-sql", "Accept-Encoding": "identity"}, asked
+    # The next start remembers it without asking, and putting it away lasts.
+    said = d.play("wait 3300", "idle", "say", "click 1148,656", "wait 60", "say", open=[str(d.path), "--newer", at])
+    assert "newer=" in said[0] and "newer=" not in said[1] and len(asked) == 1, (said, asked)
+    assert "newer=" not in d.play("say", open=[str(d.path), "--newer", at])[0]
+    # Asking by hand brings it back.
+    assert "newer=99.10.0" in d.play("menu 17", "idle", "say", open=[str(d.path), "--newer", at])[0]
+
+
+def newer_quiet():
+    """The same, an older one, nonsense and silence: nothing is shown, and an answer comes only to who asked."""
+    mine = (root / "package.blood").read_text().split('version: "')[1].split('"')[0]
+    for name, answer, word in [("same", TAG + mine, "is the latest version"), ("older", TAG + "0.0.9", "is the latest version"),
+                               ("elsewhere", "https://example.com/v99.0.0", "did not say"), ("nonsense", b"\x00\xff nonsense\r\n\r\n", "GitHub"),
+                               ("error", b"HTTP/1.1 500 No\r\nContent-Length: 0\r\n\r\n", "did not say"), ("gone", None, "could not be reached")]:
+        d = Desk("quiet-" + name)
+        at, asked = github(answer) if answer else ("http://127.0.0.1:9", [])
+        said = d.play("wait 3300", "idle", "say", "menu 17", "idle", "say", open=[str(d.path), "--newer", at])
+        assert "newer=" not in said[0] and "toast=" not in said[0] and "newer=" not in said[1] and word in said[1], (name, said)
+
+
+def newer_off():
+    d = Desk("newer-off")
+    at, asked = github(TAG + "99.0.0")
+    (d.home / "settings.json").write_text(json.dumps({"newer": False}))
+    assert "newer=" not in d.play("wait 3300", "idle", "say", open=[str(d.path), "--newer", at])[0] and not asked
 
 
 def edit_waits():
@@ -284,7 +325,7 @@ def try_one(case):
 
 
 cases = [edit_waits, edit_saves, edit_undone, delete_row, failed_batch, drop_asks, drop_agreed, wide_delete_asks, production_asks, read_only,
-         paging, mistakes, several, imports, backs_up, restores, plain_sql_is_no_backup, exports, structure, comes_back, keeps_no_password, asks_an_agent, switches, long_list, closed_port, broken_file, shapes_index]
+         paging, mistakes, several, imports, backs_up, restores, plain_sql_is_no_backup, exports, structure, comes_back, keeps_no_password, asks_an_agent, switches, long_list, closed_port, broken_file, shapes_index, newer_told, newer_quiet, newer_off]
 if len(sys.argv) > 1:
     cases = [c for c in cases if c.__name__ in sys.argv[1:]]
 with ThreadPoolExecutor(4) as pool:
