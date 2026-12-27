@@ -98,6 +98,13 @@ pub fn Db.run(mut d: Db, sql: str, args: Vec<Option<str>>, limit: u64) -> Outcom
     o
 }
 
+/// Several questions that only read. Where every one is a trip to a far server they go together.
+pub fn Db.several(mut d: Db, all: Vec<str>) -> Vec<Outcome> needs { Line } fails { Fault } {
+    let out: Vec<Outcome> = []
+    for sql in all { out.push(d.run(sql, [], 0)?) }
+    out
+}
+
 /// The first cell of a small question.
 pub fn Db.word(mut d: Db, sql: str) -> str needs { Line } fails { Fault } { d.run(sql, [], 1)?.rows.cell(0, 0) }
 
