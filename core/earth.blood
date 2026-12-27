@@ -1,0 +1,211 @@
+/// Where coordinates are on the Earth: the systems this app can place, and true lengths and areas on the ellipsoid.
+///
+/// A system it does not know is never guessed at. Its shapes are drawn on a plain grid instead.
+namespace snom
+
+/// What a system's numbers mean.
+@derive(Copy, Eq, Show)
+pub enum System {
+    /// Longitude and latitude in degrees.
+    Globe
+    /// Web Mercator, in its own stretched metres.
+    Mercator
+    /// Metres in one of the 60 zones of UTM.
+    Utm { zone: u32, south: bool }
+    Plain
+}
+
+priv const EARTH: f64 = 6378137.0
+priv const FLAT: f64 = 0.003352810664747481
+priv const HALF_TURN: f64 = 180.0
+
+/// WGS 84 and the systems that agree with it to within a metre or two.
+pub fn system_of(srid: u32) -> System {
+    match srid {
+        4326 | 4979 | 4258 | 4269 | 4619 | 4283 | 7844 | 4167 | 6318 | 4674 | 4490 => .Globe
+        3857 | 900913 | 102100 | 102113 | 3785 => .Mercator
+        _ => {
+            if srid > 32600 && srid <= 32660 { return .Utm { zone: srid - 32600, south: false } }
+            if srid > 32700 && srid <= 32760 { return .Utm { zone: srid - 32700, south: true } }
+            // Europe's and North America's own editions of the same zones.
+            if srid >= 25828 && srid <= 25838 { return .Utm { zone: srid - 25800, south: false } }
+            if srid >= 26901 && srid <= 26923 { return .Utm { zone: srid - 26900, south: false } }
+            .Plain
+        }
+    }
+}
+
+/// `WGS 84`, `UTM zone 51N`. Nothing for a system it cannot place.
+pub fn system_name(srid: u32) -> str {
+    match system_of(srid) {
+        .Globe => match srid { 4326 | 4979 => "WGS 84", _ => "Longitude, latitude" }
+        .Mercator => "Web Mercator"
+        .Utm { zone, south } => "UTM zone $zone${if south { "S" } else { "N" }}"
+        .Plain => ""
+    }
+}
+
+/// Longitude and latitude of a place, or nothing when it is nowhere on Earth.
+pub fn System.degrees(s: System, x: f64, y: f64) -> Option<(f64, f64)> {
+    if !x.is_finite() || !y.is_finite() { return .None }
+    match s {
+        .Globe => if x.abs() <= 540.0 && y.abs() <= 90.0 { .Some((x, y)) } else { .None }
+        .Mercator => {
+            let lat = 2.0 * (y / EARTH).exp().atan() - std.f64.PI / 2.0
+            if x.abs() > 3.0 * std.f64.PI * EARTH || y.abs() > 1.0e8 { .None } else { .Some((x / EARTH * HALF_TURN / std.f64.PI, lat * HALF_TURN / std.f64.PI)) }
+        }
+        .Utm { zone, south } => utm_degrees(zone, south, x, y)
+        .Plain => .None
+    }
+}
+
+/// Krüger's series, turned round. Good to a millimetre inside a zone.
+priv fn utm_degrees(zone: u32, south: bool, x: f64, y: f64) -> Option<(f64, f64)> {
+    if x < -1.0e6 || x > 2.0e6 || y < -1.0e6 || y > 1.1e7 { return .None }
+    let n = FLAT / (2.0 - FLAT)
+    let n2 = n * n
+    let n3 = n2 * n
+    let a = EARTH / (1.0 + n) * (1.0 + n2 / 4.0 + n2 * n2 / 64.0)
+    let xi = (y - (if south { 1.0e7 } else { 0.0 })) / (0.9996 * a)
+    let eta = (x - 500000.0) / (0.9996 * a)
+    let beta: Vec<f64> = [n / 2.0 - 2.0 * n2 / 3.0 + 37.0 * n3 / 96.0, n2 / 48.0 + n3 / 15.0, 17.0 * n3 / 480.0]
+    let delta: Vec<f64> = [2.0 * n - 2.0 * n2 / 3.0 - 2.0 * n3, 7.0 * n2 / 3.0 - 8.0 * n3 / 5.0, 56.0 * n3 / 15.0]
+    let xp = xi
+    let ep = eta
+    for j in 0..3 {
+        let k = 2.0 * (j + 1).to_f64()
+        xp = xp - beta[j] * (k * xi).sin() * (k * eta).cosh()
+        ep = ep - beta[j] * (k * xi).cos() * (k * eta).sinh()
+    }
+    let t = xp.sin() / ep.cosh()
+    if t.abs() > 1.0 { return .None }
+    let chi = t.atan2((1.0 - t * t).sqrt())
+    let lat = chi
+    for j in 0..3 { lat = lat + delta[j] * (2.0 * (j + 1).to_f64() * chi).sin() }
+    let lon = ep.sinh().atan2(xp.cos())
+    .Some(((zone.to_f64() * 6.0 - 183.0) + lon * HALF_TURN / std.f64.PI, lat * HALF_TURN / std.f64.PI))
+}
+
+/// The most northern latitude a square map of the world shows.
+pub const MAP_TOP: f64 = 85.0511287798066
+
+/// A place on the square map of the world, from 0 to 1 each way, north at 0.
+pub fn world_place(lon: f64, lat: f64) -> (f64, f64) {
+    let l = lat.min(MAP_TOP).max(-MAP_TOP) * std.f64.PI / HALF_TURN
+    ((lon + HALF_TURN) / 360.0, 0.5 - (std.f64.PI / 4.0 + l / 2.0).tan().ln() / (2.0 * std.f64.PI))
+}
+
+pub fn world_degrees(x: f64, y: f64) -> (f64, f64) {
+    (x * 360.0 - HALF_TURN, (2.0 * ((0.5 - y) * 2.0 * std.f64.PI).exp().atan() - std.f64.PI / 2.0) * HALF_TURN / std.f64.PI)
+}
+
+/// Metres between two places along the ellipsoid, by Vincenty's method.
+pub fn earth_metres(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
+    let rad = std.f64.PI / HALF_TURN
+    let turns = (lon2 - lon1) / 360.0
+    let l = (turns - (turns + 0.5).floor()) * 360.0 * rad
+    let u1 = ((1.0 - FLAT) * (lat1 * rad).tan()).atan()
+    let u2 = ((1.0 - FLAT) * (lat2 * rad).tan()).atan()
+    let (s1, c1) = u1.sin_cos()
+    let (s2, c2) = u2.sin_cos()
+    if l == 0.0 && lat1 == lat2 { return 0.0 }
+    let lam = l
+    for _ in 0..200 {
+        let (sl, cl) = lam.sin_cos()
+        let ss = (c2 * sl).hypot(c1 * s2 - s1 * c2 * cl)
+        if ss == 0.0 { return 0.0 }
+        let cs = s1 * s2 + c1 * c2 * cl
+        let sigma = ss.atan2(cs)
+        let sa = c1 * c2 * sl / ss
+        let ca2 = 1.0 - sa * sa
+        let cm = if ca2 < 1.0e-14 { 0.0 } else { cs - 2.0 * s1 * s2 / ca2 }
+        let c = FLAT / 16.0 * ca2 * (4.0 + FLAT * (4.0 - 3.0 * ca2))
+        let next = l + (1.0 - c) * FLAT * sa * (sigma + c * ss * (cm + c * cs * (2.0 * cm * cm - 1.0)))
+        let done = (next - lam).abs() < 1.0e-12
+        lam = next
+        if lam.abs() > std.f64.PI { break }
+        if done {
+            let b = EARTH * (1.0 - FLAT)
+            let uu = ca2 * (EARTH * EARTH - b * b) / (b * b)
+            let aa = 1.0 + uu / 16384.0 * (4096.0 + uu * (-768.0 + uu * (320.0 - 175.0 * uu)))
+            let bb = uu / 1024.0 * (256.0 + uu * (-128.0 + uu * (74.0 - 47.0 * uu)))
+            let ds = bb * ss * (cm + bb / 4.0 * (cs * (2.0 * cm * cm - 1.0) - bb / 6.0 * cm * (4.0 * ss * ss - 3.0) * (4.0 * cm * cm - 3.0)))
+            return b * aa * (sigma - ds)
+        }
+    }
+    // Nearly opposite sides of the Earth, where the method does not settle: a round Earth is close enough.
+    let h = s1 * s2 + c1 * c2 * l.cos()
+    6371008.8 * ((1.0 - h * h).max(0.0).sqrt()).atan2(h)
+}
+
+/// The sine of the latitude on a round Earth with the same area as the real one, and its half's tangent.
+priv fn even_tangent(lat: f64) -> f64 {
+    let e2 = FLAT * (2.0 - FLAT)
+    let e = e2.sqrt()
+    let q = { let s = (lat * std.f64.PI / HALF_TURN).sin(); (1.0 - e2) * (s / (1.0 - e2 * s * s) - ((1.0 - e * s) / (1.0 + e * s)).ln() / (2.0 * e)) }
+    let top = (1.0 - e2) * (1.0 / (1.0 - e2) - ((1.0 - e) / (1.0 + e)).ln() / (2.0 * e))
+    let s = (q / top).min(1.0).max(-1.0)
+    // tan(half) = sin / (1 + cos)
+    s / (1.0 + (1.0 - s * s).sqrt())
+}
+
+/// One side's share of a ring's area, in square metres. Add them all up and drop the sign.
+pub fn earth_share(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
+    let turns = (lon2 - lon1) / 360.0
+    let l = (turns - (turns + 0.5).floor()) * std.f64.PI
+    let t1 = even_tangent(lat1)
+    let t2 = even_tangent(lat2)
+    // The square of the radius of a round Earth with the real one's area.
+    2.0 * (l.tan() * (t1 + t2)).atan2(1.0 + t1 * t2) * 40589732499314.8
+}
+
+/// How long a shape's lines are and how much its polygons cover, in metres. Nothing for a system it cannot place.
+pub fn Geo.measure(g: Geo) -> Option<(f64, f64)> {
+    let s = system_of(g.srid)
+    if s is .Plain { return .None }
+    let flat = g.straight()
+    let w = flat.wide()
+    let at: u64 = 0
+    let long: f64 = 0.0
+    let area: f64 = 0.0
+    let first = true
+    for n in flat.nodes {
+        if n.kind == G_POLYGON { first = true }
+        if n.kind != G_LINE && n.kind != G_RING { if n.kind == G_POINT { at += n.count * w }; continue }
+        let share: f64 = 0.0
+        for i in 1..std.num.max<u64>(n.count, 1) {
+            let a = at + (i - 1) * w
+            let (lon1, lat1) = s.degrees(flat.nums[a], flat.nums[a + 1])?
+            let (lon2, lat2) = s.degrees(flat.nums[a + w], flat.nums[a + w + 1])?
+            if n.kind == G_LINE { long = long + earth_metres(lon1, lat1, lon2, lat2) } else { share = share + earth_share(lon1, lat1, lon2, lat2) }
+        }
+        // The first ring is the edge, and the rest are holes in it.
+        if n.kind == G_RING { area = if first { area + share.abs() } else { area - share.abs() }; first = false }
+        at += n.count * w
+    }
+    .Some((long, area.max(0.0)))
+}
+
+/// Three figures are as many as a map this simple can stand behind.
+priv fn three(x: f64) -> str { if x >= 100.0 { grouped((x + 0.5).to_u64()) } else { short_number(x, if x >= 10.0 { 1 } else { 2 }) } }
+
+pub fn length_word(m: f64) -> str { if m < 1000.0 { "${three(m)} m" } else { "${three(m / 1000.0)} km" } }
+
+pub fn area_word(m2: f64) -> str { if m2 < 10000.0 { "${three(m2)} m²" } else if m2 < 1.0e6 { "${three(m2 / 1.0e4)} ha" } else { "${three(m2 / 1.0e6)} km²" } }
+
+/// The same shape in longitude and latitude, for files that take nothing else. Nothing when it cannot be placed.
+pub fn Geo.on_globe(g: Geo) -> Option<Geo> {
+    let s = system_of(g.srid)
+    if s is .Globe { return .Some(g.clone()) }
+    let out = g.clone()
+    let w = g.wide()
+    let i: u64 = 0
+    while i + 1 < g.nums.len() {
+        let (lon, lat) = s.degrees(g.nums[i], g.nums[i + 1])?
+        out.nums[i] = (lon * 1.0e9 + 0.5).floor() / 1.0e9
+        out.nums[i + 1] = (lat * 1.0e9 + 0.5).floor() / 1.0e9
+        i += w
+    }
+    out.srid = 4326
+    .Some(out)
+}
