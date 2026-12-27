@@ -8,7 +8,8 @@ A system counts as working once the real app ran on it. Here is what ran where, 
 | Unit tests | 306 of 306 | 306 of 306 | 306 of 306 | not run |
 | `scripts/e2e` | 37 of 37 | 37 of 37 | 37 of 37, some only one at a time ¹ | not run |
 | A real window: drawing, clicks | yes | Wayland and X11 | X11 | no |
-| Typing, clipboard, dark mode, 2× | yes | yes | not tried by hand | no |
+| Typing and running a query | yes | yes | yes | no |
+| Clipboard, dark mode, 2× | yes | yes | not tried | no |
 | SQLite | yes | yes | yes | no |
 | PostgreSQL: TLS, refused certificates, SSH tunnel | yes | yes | not tried | no |
 | Passwords | Keychain | Secret Service (gnome-keyring) | not tried | no |
