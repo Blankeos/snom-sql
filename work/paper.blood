@@ -1,0 +1,19 @@
+/// Writes a diagram to a file as a picture.
+namespace snom
+
+pub shareable extern service Paper {
+    fn png(marks: [u8], x: f64, y: f64, w: f64, h: f64, sharp: f64, ground: u64, path: [u8]) -> u64 = "snom_paper_png"
+}
+
+/// A picture that waits to be painted: its marks, and the box they are in.
+pub struct Sheet2 { marks: Vec<u8>, box: (f64, f64, f64, f64), ground: u32 }
+
+pub fn Sheet2.write(s: Sheet2, path: str) needs { Paper } fails { Fault } {
+    let code = Paper.png(s.marks.view_of(), s.box.0, s.box.1, s.box.2, s.box.3, 2.0, s.ground.to_u64(), path)
+    if code != 0 { fail Fault { text: if code == 1 { "There is not enough memory for a picture this large" } else { "The file could not be written" }, hint: path.clone() } }
+}
+
+pub fn Graph.sheet(g: Graph, r: Routes, k: Inks) -> Sheet2 {
+    let b = g.bounds(r)
+    Sheet2 { marks: g.packed(r, k), box: (b.0 - 40.0, b.1 - 40.0, b.2 - b.0 + 80.0, b.3 - b.1 + 80.0), ground: k.ground }
+}

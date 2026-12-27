@@ -66,6 +66,11 @@ static NSEvent *title_click(NSEvent *e) {
     return nil;
 }
 
+static double pinched = 1, pinch_x, pinch_y;
+// How far two fingers spread since the last time somebody asked, as a factor, and where in the window.
+static double pinch_get(uint64_t what) { double was = pinched; if (what == 0) { pinched = 1; return was; } return what == 1 ? pinch_x : pinch_y; }
+double snom_pinch(uint64_t what) { return pinch_get(what); }
+
 // An empty toolbar makes the title bar as tall as the tabs, with its buttons in the middle. Full screen has no use for it.
 static void tall_title(NSWindow *w) {
     NSToolbar *bar = [[NSToolbar alloc] initWithIdentifier:@"top"];
@@ -76,6 +81,7 @@ static void tall_title(NSWindow *w) {
     NSNotificationCenter *c = NSNotificationCenter.defaultCenter;
     [c addObserverForName:NSWindowWillEnterFullScreenNotification object:w queue:nil usingBlock:^(NSNotification *n) { (void)n; bar.visible = NO; }];
     [c addObserverForName:NSWindowWillExitFullScreenNotification object:w queue:nil usingBlock:^(NSNotification *n) { (void)n; bar.visible = YES; }];
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMagnify handler:^NSEvent *(NSEvent *e) { pinched *= 1 + e.magnification; pinch_x = e.locationInWindow.x; pinch_y = e.window.contentView.frame.size.height - e.locationInWindow.y; return e; }];
     [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMouseMoved | NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskLeftMouseDragged handler:^NSEvent *(NSEvent *e) { return title_click(e); }];
 }
 
