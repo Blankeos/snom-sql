@@ -21,6 +21,8 @@
 
 Shapes from every database become one type, `Geo` in `core/geo.blood`. `core/earth.blood` knows the systems of coordinates, `core/atlas.blood` gathers the shapes of a result, and `core/paint.blood` draws them into a picture on a thread of its own. The window moves that picture while the next one is made, and nothing is ever fetched. `core/closer.blood` does the same for the other values: it reads the beginning, with limits, away from drawing.
 
+Suggestions start with `core/scope.blood`, which reads a half-written statement into queries and what each of them reads from. `core/suggest.blood` then offers what the place of the caret can name. A list that opened by itself is `quiet`: nothing in it is chosen, so Return, Tab and Escape mean what they always do. Columns are fetched when a table is first named, and the functions of a database once, after the first columns.
+
 Each connection has two lanes, so a slow query never blocks browsing.
 
 ## How it looks
@@ -50,6 +52,7 @@ A release build on an Apple M6, December 2026:
 | Idle | about 0.1 % of one core |
 | Scrolling a result of 1,000,000 rows | 1.6 ms a picture, 3.7 ms at the 99th percentile |
 | Memory with those rows held | 320 MB |
+| Suggestions for one key, with 5,000 tables of up to 1,000 columns | up to 1 ms, 1.4 ms at the end of a long script |
 | The app on disk | 8.2 MB, 0.5 MB of it coast |
 
 ## Safety

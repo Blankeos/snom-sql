@@ -8,7 +8,7 @@ A small, quick database app for the Mac. One window for 23 databases, usable wit
 
 - **Connections.** Paste a URL. TLS, SSH tunnels through your own `ssh`, passwords in the Keychain.
 - **Rows.** Sort, filter, follow foreign keys, edit in place. Changes wait until you have read the SQL, then run in one transaction where the database has them.
-- **Queries.** Highlighting, completion, tabs that come back, history, saved queries, several results, stop.
+- **Queries.** Highlighting, completion that knows your keys, values and functions, tabs that come back, history, saved queries, several results, stop.
 - **Ask.** Say what you want and get a change to accept or discard, from a coding agent you already use or any OpenAI-compatible API. It never runs anything. [What is sent, and what is not](docs/asking.md).
 - **Maps.** Shapes from PostGIS, MySQL, GeoPackage, MongoDB and [others](docs/databases.md#shapes) on a map that works offline. Colour them by a column, find a row by its shape, edit as WKT or GeoJSON, export `.geojson`.
 - **Values.** JSON folds, vectors draw, pictures show, enums offer their words, and no number loses a digit.
