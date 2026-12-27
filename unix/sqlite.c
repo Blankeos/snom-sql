@@ -184,14 +184,6 @@ static void shape_align(sqlite3_context *c, int n, sqlite3_value **v) {
     if (sqlite3_finalize(st) != SQLITE_OK || rc != SQLITE_DONE) sqlite3_result_error(c, "The index of the shapes could not be kept up to date", -1); else sqlite3_result_int(c, 1);
 }
 
-static void add_functions(sqlite3 *db) {
-    sqlite3_create_function_v2(db, "GeometryConstraints", 3, SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_INNOCUOUS, NULL, shape_fits, NULL, NULL, NULL);
-    sqlite3_create_function_v2(db, "RTreeAlign", 3, SQLITE_UTF8, NULL, shape_align, NULL, NULL, NULL);
-    if (sqlite3_libversion_number() < 3041000) sqlite3_create_function_v2(db, "unhex", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_INNOCUOUS, NULL, unhex, NULL, NULL, NULL);
-    static const char *names[] = { "ST_MinX", "ST_MaxX", "ST_MinY", "ST_MaxY", "ST_IsEmpty" };
-    for (intptr_t i = 0; i < 5; i++) sqlite3_create_function_v2(db, names[i], 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_INNOCUOUS, (void *)i, shape_fact, NULL, NULL, NULL);
-}
-
 // unhex(text), for SQLite before 3.41, which has none. NULL when it is not hex.
 static void unhex(sqlite3_context *c, int n, sqlite3_value **v) {
     (void)n;
@@ -207,6 +199,14 @@ static void unhex(sqlite3_context *c, int n, sqlite3_value **v) {
         to[i / 2] = i % 2 ? to[i / 2] | half : half << 4;
     }
     sqlite3_result_blob(c, to, len / 2, sqlite3_free);
+}
+
+static void add_functions(sqlite3 *db) {
+    sqlite3_create_function_v2(db, "GeometryConstraints", 3, SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_INNOCUOUS, NULL, shape_fits, NULL, NULL, NULL);
+    sqlite3_create_function_v2(db, "RTreeAlign", 3, SQLITE_UTF8, NULL, shape_align, NULL, NULL, NULL);
+    if (sqlite3_libversion_number() < 3041000) sqlite3_create_function_v2(db, "unhex", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_INNOCUOUS, NULL, unhex, NULL, NULL, NULL);
+    static const char *names[] = { "ST_MinX", "ST_MaxX", "ST_MinY", "ST_MaxY", "ST_IsEmpty" };
+    for (intptr_t i = 0; i < 5; i++) sqlite3_create_function_v2(db, names[i], 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_INNOCUOUS, (void *)i, shape_fact, NULL, NULL, NULL);
 }
 
 /// Opens a file. `how` 1 only reads, 2 makes the file when it is missing. 0 and a reason when it fails.
