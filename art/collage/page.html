@@ -1,0 +1,45 @@
+<!doctype html>
+<meta charset="utf-8">
+<!-- The picture at the top of the README. scripts/collage fills in the parts in {{ }} and photographs it. -->
+<style>
+  * { box-sizing: border-box; margin: 0 }
+  html, body { background: transparent }
+  body { width: 1000px; font: 19px/1.35 system-ui, "SF Pro Text", sans-serif; color: #5B6470; -webkit-font-smoothing: antialiased }
+  main { display: grid; grid-template-columns: 400px 584px; gap: 16px }
+  section { background: #F1F3F6; border-radius: 24px; padding: 28px 30px; overflow: hidden; position: relative }
+  h2 { font: 600 28px/1.2 system-ui, "SF Pro Display", sans-serif; letter-spacing: -.01em; color: #12181F; margin-bottom: 4px }
+  .wide { grid-column: 1 / -1 }
+  .shot { position: absolute; border-radius: 12px; background-color: #fff; background-repeat: no-repeat; box-shadow: 0 1px 2px #1a263414, 0 12px 32px #1a263417 }
+
+  .logos { display: grid; grid-template-columns: repeat(7, 1fr); gap: 12px; margin-top: 22px }
+  .logos div { height: 100px; border-radius: 14px; background: #fff; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; font-size: 16px; line-height: 1; color: #2B343E }
+  .logos i { width: 36px; height: 36px; background: var(--c); -webkit-mask: var(--m) center / contain no-repeat }
+  .logos b { font: 600 32px/36px system-ui, "SF Pro Display", sans-serif; color: #12181F }
+  .others { margin-top: 18px; font-size: 17px }
+
+  .json, .ask { height: 440px }
+  .json .shot { left: 30px; top: 118px; right: 0; bottom: 0; border-radius: 12px 0 0 0; background-image: url(shots/json.png); background-size: 1344px; background-position: -986px -170px }
+  .ask .shot { left: 30px; top: 118px; right: 0; bottom: 0; border-radius: 12px 0 0 0; background-image: url(shots/ask.png); background-size: 554px; background-position: 0 -53px }
+
+  .themes { height: 380px }
+  .bands { position: absolute; left: 30px; right: 30px; top: 118px; bottom: 30px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px }
+  .bands div { border-radius: 12px; background-size: 640px; background-position: -14px -46px; background-repeat: no-repeat; box-shadow: 0 1px 2px #1a263414, 0 4px 14px #1a263414 }
+
+  .stack { display: grid; gap: 16px }
+  .stack section { display: flex; flex-direction: column; justify-content: center }
+  .big { font: 600 60px/1 system-ui, "SF Pro Display", sans-serif; letter-spacing: -.03em; color: #12181F; margin-bottom: 8px }
+</style>
+<main>
+  <section class="wide">
+    <h2>{{count}} databases, one window</h2>
+    <div class="logos">{{logos}}</div>
+    <p class="others">{{others}}</p>
+  </section>
+  <section class="json"><h2>{{json_title}}</h2><p>{{json_line}}</p><div class="shot"></div></section>
+  <section class="ask"><h2>Ask the AI you already have</h2><p>It suggests. You accept. It never runs anything.</p><div class="shot"></div></section>
+  <div class="stack">
+    <section><p class="big">{{size}}</p><p>The whole download</p></section>
+    <section><p class="big">Free</p><p>All of it. Offline, no account</p></section>
+  </div>
+  <section class="themes"><h2>Six themes, light and dark</h2><p>Or make your own from three colours</p><div class="bands">{{themes}}</div></section>
+</main>

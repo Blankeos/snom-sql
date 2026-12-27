@@ -35,6 +35,7 @@ Each connection has two lanes, so a slow query never blocks browsing.
 
 - `--probe URL` runs one driver through everything it claims. An engine counts as done when that passes on a real server. What was not tried on one is marked in the connection form and in [databases.md](databases.md).
 - `scripts/play STEPS SHOTS [URL or file]` plays keys and clicks off screen and saves pictures. It uses a settings folder of its own and never touches the Keychain. Between `film on` and `film off` it saves sixty pictures for every second, one for each step.
+- `scripts/collage` makes the picture at the top of the README from the app itself. Run it again after each release.
 - `scripts/e2e` does that for the things that must not go wrong, then looks at the data.
 
 ## Speed
