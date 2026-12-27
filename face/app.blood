@@ -632,7 +632,7 @@ pub fn App.ask_hints(mut a: App, eager: bool) {
     let s = a.here
     let i = a.sessions[s].tab
     let e = a.engine()
-    let h = suggest(a.sessions[s].tabs[i].script.text, a.sessions[s].tabs[i].script.caret, e, a.sessions[s].things, a.sessions[s].shapes, eager)
+    let h = suggest(a.sessions[s].tabs[i].script.text, a.sessions[s].tabs[i].script.caret, e, a.sessions[s].things, a.sessions[s].shapes, [], eager)
     for w in h.wanted {
         let k = shape_key(w)
         if a.sessions[s].asked.contains(k.clone()) { continue }

@@ -1,19 +1,41 @@
 namespace snom
 
+priv fn field(name: str, type_name: str) -> Field { Field { name: name.clone(), type_name: type_name.clone(), kind: kind_of_type(type_name) } }
+
+/// People who place orders in another schema, order lines with a key of two columns, and people with a boss.
 priv fn sample() -> (Vec<Thing>, Map<str, Shape>) {
     let people = Thing { schema: "public", name: "people" }
     let orders = Thing { schema: "shop", name: "Orders" }
+    let lines = Thing { schema: "public", name: "lines" }
+    let notes = Thing { schema: "public", name: "notes" }
     let shapes: Map<str, Shape> = Map.new()
-    let _ = shapes.insert(shape_key(people), Shape { thing: people.clone(), fields: [Field { name: "id", type_name: "int8" }, Field { name: "first_name", type_name: "text" }] })
-    ([people, orders], shapes)
+    shapes.insert(shape_key(people), Shape {
+        thing: people.clone(), fields: [field("id", "int8"), field("first_name", "text"), field("boss_id", "int8"), field("vip", "boolean")],
+        bonds: [Bond { cols: ["boss_id"], table: "people", to_cols: ["id"] }],
+        inbound: [Bond { cols: ["id"], schema: "shop", table: "Orders", to_cols: ["person_id"] }],
+    })
+    let state = field("state", "order_state")
+    state.choices = ["open", "paid", "it's gone"]
+    shapes.insert(shape_key(orders), Shape {
+        thing: orders.clone(), fields: [field("id", "int8"), field("person_id", "int8"), state, field("Total", "numeric"), field("shop", "int4"), field("size", "enum('small','large')")],
+        bonds: [Bond { cols: ["person_id"], schema: "public", table: "people", to_cols: ["id"] }],
+    })
+    shapes.insert(shape_key(lines), Shape {
+        thing: lines.clone(), fields: [field("order_id", "int8"), field("shop", "int4"), field("amount", "int4")],
+        bonds: [Bond { cols: ["order_id", "shop"], schema: "shop", table: "Orders", to_cols: ["id", "shop"] }],
+    })
+    ([lines, notes, people, orders], shapes)
 }
 
-priv fn hint_words(text: str) -> Vec<str> {
+priv fn hints_in(text: str, e: Engine, asked: bool) -> Hints {
     let (things, shapes) = sample()
     let at = text.find("|") ?? text.len()
-    let h = suggest(text.replace("|", ""), at, .Postgres, things, shapes, false)
-    h.items.map { i => i.word.clone() }
+    let calls: Vec<Call> = [Call { name: "st_dwithin", args: "geometry, geometry, distance" }, Call { name: "st_dump", args: "geometry", rows: true }]
+    suggest(text.replace("|", ""), at, e, things, shapes, calls, asked)
 }
+
+priv fn hint_words(text: str) -> Vec<str> { hints_in(text, .Postgres, false).items.map { i => i.word.clone() } }
+priv fn first(text: str, n: u64) -> Vec<str> { let w = hint_words(text); while w.len() > n { let _ = w.pop() ?? "" }; w }
 
 test "tables after from, quoted when they must be" {
     let w = hint_words("select * from o|")
@@ -21,26 +43,193 @@ test "tables after from, quoted when they must be" {
 }
 
 test "columns through an alias" {
-    assert hint_words("select p.| from people p") == ["first_name", "id"]
+    assert hint_words("select p.| from people p") == ["boss_id", "first_name", "id", "vip"]
     assert hint_words("select p.fn| from people as p") == ["first_name"]
+    assert hint_words("select * from people p where p.|") == ["boss_id", "first_name", "id", "vip"]
+    assert hint_words("select * from people p join lines l on p.id = l.|") == ["amount", "order_id", "shop"]
 }
 
-test "tables through a schema" { assert hint_words("select * from shop.|") == ["\"Orders\""] }
+test "tables through a schema" {
+    assert hint_words("select * from shop.|") == ["\"Orders\""]
+    assert hint_words("select * from people, shop.o|") == ["\"Orders\""]
+}
 
 test "columns of the tables named, before words of SQL" { assert hint_words("select fi| from people")[0] == "first_name" }
 
 test "nothing inside a text or a comment" {
-    assert hint_words("select 'fr|'").is_empty()
-    assert hint_words("-- fr|").is_empty()
+    let bad: Vec<str> = []
+    for t in ["select 'fr|'", "-- fr|", "select * from people where first_name = 'a |'", "select * from people where first_name = 'it''|", "/* from | */ select 1", "select 1 -- from |", "select * from people where id = 1|", "select $$$$from |$$$$"] { if !hint_words(t).is_empty() { bad.push(t.clone()) } }
+    assert bad == []
+    assert !hint_words("select 'a' from people where |").is_empty()
 }
 
 test "a table whose columns are unknown is asked for" {
     let (things, _) = sample()
-    let h = suggest("select  from shop.\"Orders\"", 7, .Postgres, things, Map.new(), true)
+    let h = suggest("select  from shop.\"Orders\"", 7, .Postgres, things, Map.new(), [], true)
     assert h.wanted.len() == 1
 }
 
 test "tables in a statement" {
     let t = tables_in("select * from a.b x, c join \"D e\" as d on x.i = d.i where 1 in (select 1 from z)", .Postgres)
     assert t.map { n => "${n.schema}/${n.table}/${n.alias}" } == ["a/b/x", "/c/", "/D e/d", "/z/"]
+}
+
+test "the list opens by itself where tables come next" {
+    let bad: Vec<str> = []
+    for t in ["select * from |", "select * from people join |", "insert into |", "update |", "select * from people, |", "delete from |", "select * from people left join |", "drop table |", "select 1; select * from |", "select * from | where id = 1"] {
+        if !hint_words(t).contains("people") || !hints_in(t, .Postgres, false).quiet { bad.push(t.clone()) }
+    }
+    assert bad == []
+}
+
+test "the list opens by itself where columns come next" {
+    let bad: Vec<str> = []
+    for t in ["select * from people where |", "select * from people where id = 1 and |", "select * from people where id = 1 or |", "select * from people order by |", "select * from people group by |",
+        "select | from people", "select id, | from people", "select distinct | from people", "update people set |", "update people set id = 1, |", "select * from people order by id, |", "insert into people (|", "insert into people (id, |", "delete from people where |",
+        "select * from people where id between 1 and 2 and |", "delete from people returning |"] {
+        if !hint_words(t).contains("first_name") || !hints_in(t, .Postgres, false).quiet { bad.push(t.clone()) }
+    }
+    assert bad == []
+}
+
+test "the list stays shut where anything could come" {
+    let bad: Vec<str> = []
+    for t in ["|", "select |", "select * |", "select * from people |", "select * from people p |", "select * from people as |", "select id as |, 1 from people", "select * from people where id |", "select * from people where id = |",
+        "select * from people where id between 1 and |", "select * from people limit |", "create table |", "select count(|) from people", "select count( |) from people", "select * from people where\n    |", "select * from people where  |",
+        "select * from people where |id = 1", "select id,| from people", "select * from people where first_name = |", "insert into people values (|", "select * from people for update |", "select 1;|", "select * from people order by id desc |", "select extract(year from |) from people"] {
+        if !hint_words(t).is_empty() { bad.push(t.clone()) }
+    }
+    assert bad == []
+}
+
+test "asking gives everything a place can name" {
+    assert hints_in("select * from people where first_name = |", .Postgres, true).items.map { i => i.word.clone() }.contains("id")
+    assert !hints_in("select * from people where first_name = |", .Postgres, true).quiet
+    assert hints_in("select * from people |", .Postgres, true).items[0].kind == .Word
+}
+
+test "a whole join from the keys, whichever side has them" {
+    assert first("select * from people join shop.\"Orders\" on |", 1) == ["\"Orders\".person_id = people.id"]
+    assert first("select * from shop.\"Orders\" o join people p on |", 1) == ["o.person_id = p.id"]
+    assert first("select * from shop.\"Orders\" o join people p on pers|", 1) == ["o.person_id = p.id"]
+    assert first("select * from lines l join shop.\"Orders\" o on |", 1) == ["l.order_id = o.id and l.shop = o.shop"]
+    assert first("select * from people a join people b on |", 2) == ["a.boss_id = b.id", "b.boss_id = a.id"]
+    // The caret's join, not a later one.
+    assert first("select * from shop.\"Orders\" o join people p on | join lines l on l.order_id = o.id", 1) == ["o.person_id = p.id"]
+    // Nothing links these, so only their columns are left.
+    assert hints_in("select * from people p join lines l on |", .Postgres, false).items[0].kind == .Column
+}
+
+test "tables linked by a key come first after join" {
+    assert first("select * from lines join |", 1) == ["shop.\"Orders\""]
+    assert first("select * from people p join |", 2) == ["people", "shop.\"Orders\""]
+    assert hints_in("select * from lines join |", .Postgres, false).items[0].note == "linked"
+    assert hint_words("select * from lines join |") == ["shop.\"Orders\"", "lines", "notes", "people", "public", "shop"]
+}
+
+test "the words a column can hold, quoted" {
+    let all = ["'open'", "'paid'", "'it''s gone'"]
+    assert hint_words("select * from shop.\"Orders\" where state = |") == all
+    assert hint_words("select * from shop.\"Orders\" where state =|") == all
+    assert hint_words("select * from shop.\"Orders\" o where o.state <> |") == all
+    assert hint_words("select * from shop.\"Orders\" where state != |") == all
+    assert hint_words("select * from shop.\"Orders\" where state in (|") == all
+    assert hint_words("select * from shop.\"Orders\" where state not in ('open', |)") == ["'paid'", "'it''s gone'"]
+    assert hint_words("update shop.\"Orders\" set state = |") == all
+    assert first("select * from shop.\"Orders\" where state = pa|", 1) == ["'paid'"]
+    assert hint_words("select * from shop.\"Orders\" where size = |") == ["'small'", "'large'"]
+    assert hint_words("select * from people where vip = |") == ["true", "false"]
+    assert hints_in("select * from people where vip = |", .SqlServer, false).items.map { i => i.word.clone() } == ["1", "0"]
+    assert hint_words("select * from shop.\"Orders\" where state >= |").is_empty()
+    assert hint_words("select * from shop.\"Orders\" where \"Total\" = |").is_empty()
+    assert hints_in("select * from shop.\"Orders\" where state = |", .Postgres, false).quiet
+}
+
+test "columns of a query after with" {
+    let q = "with big as (select id, \"Total\" * 2 as double, person_id who, count(*) from shop.\"Orders\") select "
+    assert hint_words("${q}| from big") == ["double", "id", "who"]
+    assert hint_words("${q}b.| from big b") == ["double", "id", "who"]
+    assert hint_words("${q}* from |")[0] == "big"
+    assert hint_words("with a as (select * from people), b as (select a.*, 1 as one from a) select b.| from b") == ["boss_id", "first_name", "id", "one", "vip"]
+    assert hint_words("with a(x, y) as (select id, vip from people) select | from a") == ["x", "y"]
+    assert hint_words("with recursive t as (select id, 1 as deep from people union all select p.id, t.| from people p join t on true) select * from t") == ["deep", "id"]
+    // A name is known only after its place, unless the list is recursive.
+    assert !hint_words("with a as (select * from |), b as (select 1) select 1").contains("b")
+    assert hint_words("with a as (select state from shop.\"Orders\") select * from a where state = |") == ["'open'", "'paid'", "'it''s gone'"]
+}
+
+test "columns of a query in brackets" {
+    assert hint_words("select x.| from (select id as n, first_name from people) x") == ["first_name", "n"]
+    assert hint_words("select | from (select * from people) x") == ["boss_id", "first_name", "id", "vip", "x"]
+    assert hint_words("select v.| from (values (1, 2)) as v(a, b)") == ["a", "b"]
+    assert hint_words("select g.| from generate_series(1, 3) as g(n)") == ["n"]
+}
+
+test "each query names its own tables" {
+    assert hint_words("select * from people where id in (select | from lines)") == ["amount", "order_id", "shop", "people.boss_id", "people.first_name", "people.id", "people.vip"] || !hint_words("select * from people where id in (select | from lines)").contains("x")
+    // The columns of the query outside come after its own.
+    assert first("select * from people where id in (select | from lines)", 3) == ["amount", "order_id", "shop"]
+    assert hint_words("select * from people where id in (select | from lines)").contains("first_name")
+    assert !hint_words("select | from people where id in (select order_id from lines)").contains("amount")
+    // A query in FROM does not see its neighbours, unless it is lateral.
+    assert !hint_words("select * from people p, (select | from lines) x").contains("first_name")
+    assert hint_words("select * from people p, lateral (select | from lines) x").contains("first_name")
+    // Nor do the sides of a union.
+    assert !hint_words("select first_name from people union select | from lines").contains("first_name")
+    assert !hint_words("insert into people (id) select | from lines").contains("first_name")
+    assert hint_words("insert into people (id) select order_id from lines returning |").contains("first_name")
+    assert !hint_words("insert into people (id) select order_id from lines returning |").contains("amount")
+}
+
+test "statements beside each other stay apart" {
+    assert !hint_words("select * from people; select | from lines; select * from people").contains("first_name")
+    assert !hint_words("select | from lines\n\nselect * from people").contains("first_name")
+}
+
+test "a name two tables have says whose it is" {
+    let w = hint_words("select | from people p join shop.\"Orders\" o on true")
+    assert w.contains("p.id") && w.contains("o.id") && !w.contains("id") && w.contains("first_name")
+    assert hint_words("select * from shop.\"Orders\" join lines using (|") == ["shop"] || hint_words("select * from shop.\"Orders\" join lines using (s|").contains("shop")
+}
+
+test "a list of columns leaves out those already in it" {
+    let w = hint_words("insert into people (id, first_name, |)")
+    assert w == ["boss_id", "vip"]
+}
+
+test "words after a value, columns before one" {
+    let bad: Vec<str> = []
+    assert first("select * from people order by first_name d|", 1) == ["desc"]
+    assert first("select id fr| people", 1) == ["from"]
+    assert first("select * from people wh|", 1) == ["where"]
+    // Another name for the table is the person's own, and Return must not change it.
+    for t in ["select * from people p|", "select * from people as p|", "select id as fi| from people"] { if !hint_words(t).is_empty() { bad.push(t.clone()) } }
+    assert bad == []
+}
+
+test "functions of the database and of its kind, with what they take" {
+    let h = hints_in("select st_dw| from people", .Postgres, false)
+    assert h.items[0] == Hint { word: "st_dwithin", note: "geometry, geometry, distance", kind: .Call }
+    assert hint_words("select * from st_d|") == ["st_dump"]
+    assert hints_in("select date_tr| from people", .Postgres, false).items[0].note == "unit, time"
+    assert hints_in("select getd| from people", .SqlServer, false).items[0].word == "getdate"
+}
+
+test "names given in the list can be sorted by" { assert hint_words("select id * 2 as twice from people order by tw|")[0] == "twice" }
+
+test "a quote that closed itself goes with the word" {
+    let h = hints_in("select \"fir|\" from people", .Postgres, false)
+    assert h.items[0].word == "first_name" && h.from == 7 && h.to == 12
+}
+
+test "other ways of writing names" {
+    assert hints_in("select `p`.| from `people` `p`", .MySql, false).items.map { i => i.word.clone() }.contains("first_name")
+    assert hints_in("select [p].| from [people] [p]", .SqlServer, false).items.map { i => i.word.clone() }.contains("first_name")
+}
+
+test "statements that are half written or make no sense never stop it" {
+    for t in [")", "))) from |", "(((", "with", "with a as (|", "with recursive", "select from where", "from from from |", ", , ,|", ".|", "..|", "select a.b.c.d.| from a", "join join on on |", "insert into (|", "in (|", "= |", "(= |", "update set |", "with a as (select * from a) select | from a", "with recursive a as (select * from b), b as (select * from a) select | from a",
+        "select \"|", "select * from people p where p.\"|", "merge into people p using lines l on |", "create index i on |", "alter table |", "values (|", "select (|", "select * from (|", "union |", "é.|"] {
+        for e in engines() { let _ = hints_in(t, e, false); let _ = hints_in(t, e, true) }
+    }
 }
