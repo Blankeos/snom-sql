@@ -1,0 +1,33 @@
+namespace snom
+
+/// One column of numbers, from 1 on.
+priv fn counted(n: u64) -> Tab {
+    let r = Rows.new([Column { name: "n", kind: NUMBER }])
+    for i in 0..n { r.put_str(NUMBER, "${(i + 1) * 100}") }
+    let t = Tab { id: 1 }
+    t.results = [Outcome { rows: r }]
+    t
+}
+
+test "row numbers have room for all their digits" {
+    let g = Grid { letter: 8.0 }
+    g.limit(9999)
+    assert g.gut == GUTTER
+    let some: Vec<u64> = [100000, 1000000, 100000000]
+    for n in some {
+        g.limit(n)
+        assert g.gut >= "${n}".len().to_f32() * 7.2 + 18.0
+    }
+}
+
+test "a column is as wide as its last rows need" {
+    let t = counted(1000)
+    t.measure(20.0)
+    assert t.grid.widths[0] == 140.0
+}
+
+test "a glance gives the kind and no more text than asked" {
+    let t = counted(3)
+    let (kind, text, _, long) = t.peek(1, 0, 0)
+    assert kind == NUMBER && text == "" && long == 3
+}
