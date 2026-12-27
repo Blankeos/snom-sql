@@ -135,7 +135,55 @@ static void shape_fact(sqlite3_context *c, int n, sqlite3_value **v) {
     if (which == 4) sqlite3_result_int(c, !s.any); else if (s.any) sqlite3_result_double(c, s.box[which]);
 }
 
+// SpatiaLite keeps its shapes in a form of its own, with the box in the head, and has two such functions.
+
+static bool lite_shape(sqlite3_value *v, Shape *s, int32_t *srid, int32_t *type) {
+    const uint8_t *b = sqlite3_value_type(v) == SQLITE_BLOB ? sqlite3_value_blob(v) : NULL;
+    size_t n = b ? (size_t)sqlite3_value_bytes(v) : 0;
+    if (n < 45 || b[0] != 0 || b[1] > 1 || b[38] != 0x7C || b[n - 1] != 0xFE) return false;
+    memset(s, 0, sizeof *s);
+    s->at = b + 2; s->n = n - 2;
+    bool little = b[1] == 1;
+    *srid = (int32_t)shape_u32(s, little);
+    s->box[0] = shape_f64(s, little); s->box[2] = shape_f64(s, little); s->box[1] = shape_f64(s, little); s->box[3] = shape_f64(s, little);
+    s->at++; s->n--;
+    *type = (int32_t)shape_u32(s, little) % 1000000; // those above are the same kinds, with their points squeezed
+    return s->box[0] == s->box[0];
+}
+
+// GeometryConstraints(shape, type, srid): 1 when the shape may go into such a column.
+static void shape_fits(sqlite3_context *c, int n, sqlite3_value **v) {
+    (void)n;
+    Shape s;
+    int32_t srid, type, want = sqlite3_value_int(v[1]);
+    if (sqlite3_value_type(v[0]) == SQLITE_NULL) sqlite3_result_int(c, 1);
+    else if (!lite_shape(v[0], &s, &srid, &type)) sqlite3_result_int(c, -1);
+    else sqlite3_result_int(c, srid == sqlite3_value_int(v[2]) && (type == want || (want % 1000 == 0 && type / 1000 == want / 1000)));
+}
+
+// RTreeAlign(index, row, shape): puts the shape's box into the index.
+static void shape_align(sqlite3_context *c, int n, sqlite3_value **v) {
+    (void)n;
+    Shape s;
+    int32_t srid, type;
+    const char *table = (const char *)sqlite3_value_text(v[0]);
+    if (!table || sqlite3_value_type(v[1]) != SQLITE_INTEGER || !lite_shape(v[2], &s, &srid, &type)) { sqlite3_result_int(c, sqlite3_value_type(v[2]) == SQLITE_NULL ? 1 : -1); return; }
+    sqlite3 *db = sqlite3_context_db_handle(c);
+    char *sql = sqlite3_mprintf("INSERT INTO \"%w\" (pkid, xmin, xmax, ymin, ymax) VALUES (?, ?, ?, ?, ?)", table);
+    sqlite3_stmt *st = NULL;
+    int rc = sql ? sqlite3_prepare_v2(db, sql, -1, &st, NULL) : SQLITE_NOMEM;
+    sqlite3_free(sql);
+    if (rc == SQLITE_OK) {
+        sqlite3_bind_int64(st, 1, sqlite3_value_int64(v[1]));
+        for (int i = 0; i < 4; i++) sqlite3_bind_double(st, i + 2, s.box[i]);
+        rc = sqlite3_step(st);
+    }
+    if (sqlite3_finalize(st) != SQLITE_OK || rc != SQLITE_DONE) sqlite3_result_error(c, "The index of the shapes could not be kept up to date", -1); else sqlite3_result_int(c, 1);
+}
+
 static void add_shape_facts(sqlite3 *db) {
+    sqlite3_create_function_v2(db, "GeometryConstraints", 3, SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_INNOCUOUS, NULL, shape_fits, NULL, NULL, NULL);
+    sqlite3_create_function_v2(db, "RTreeAlign", 3, SQLITE_UTF8, NULL, shape_align, NULL, NULL, NULL);
     static const char *names[] = { "ST_MinX", "ST_MaxX", "ST_MinY", "ST_MaxY", "ST_IsEmpty" };
     for (intptr_t i = 0; i < 5; i++) sqlite3_create_function_v2(db, names[i], 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_INNOCUOUS, (void *)i, shape_fact, NULL, NULL, NULL);
 }

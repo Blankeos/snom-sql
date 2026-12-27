@@ -1139,6 +1139,10 @@ pub fn type_srid(type_name: str) -> u32 {
 /// A shape as text or bytes that the column it goes into understands. `peer` is another cell of that column, or empty:
 /// a file does not say which of the three forms its shapes are kept in, but its shapes do.
 pub fn Geo.stored(g: Geo, e: Engine, type_name: str, peer: str, packaged: bool) -> str fails { NotGeo } {
+    if peer.starts_with("{") || e is .Surreal {
+        if g.srid != 0 && g.srid != 4326 { fail NotGeo { why: "This column keeps GeoJSON, which is always SRID 4326" } }
+        return g.geojson()
+    }
     match e.traits().speech {
         .Click => g.tuples(type_name)?
         .Sqlite | .Hrana => {

@@ -165,6 +165,7 @@ test "a typed shape takes the form its column has" {
     let g = typed_geo("POLYGON((0 0,4 0,4 4,0 0))")?
     g.srid = 4326
     assert g.stored(.Postgres, "geometry(Polygon,4326)", "", false)? == "SRID=4326;POLYGON((0 0,4 0,4 4,0 0))"
+    assert g.stored(.Surreal, "geometry", "", false)? .contains("[[[0,0],[4,0],[4,4],[0,0]]]")
     assert g.stored(.ClickHouse, "Polygon", "", false)? == "[[(0,0),(4,0),(4,4),(0,0)]]"
     assert g.stored(.ClickHouse, "Ring", "", false)? == "[(0,0),(4,0),(4,4),(0,0)]"
     assert try { let _ = g.stored(.ClickHouse, "Point", "", false)?; false } catch { NotGeo { .. } => true }
