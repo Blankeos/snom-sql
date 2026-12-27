@@ -46,10 +46,13 @@ size_t snom_tool_find(const uint8_t *name, size_t n, uint8_t *out, size_t cap) {
     if (n == 0 || n >= sizeof word || memchr(name, '/', n)) return 0;
     memcpy(word, name, n);
     word[n] = 0;
-    search_path(list, sizeof list);
+    // For trying out what happens when a program is missing or old.
+    const char *only = getenv("SNOM_TOOLS_ONLY");
+    if (only) snprintf(list, sizeof list, "%s", only); else search_path(list, sizeof list);
     size_t got = 0;
     char *rest = list, *dir;
     while ((dir = strsep(&rest, ":"))) { snprintf(path, sizeof path, "%s/%s", dir, word); got = add_path((char *)out, got, cap, path); }
+    if (only) return got;
     static const char *more[] = {
         "/opt/homebrew/opt/*/bin", "/usr/local/opt/*/bin", "/usr/local/mysql/bin", "/Applications/Postgres.app/Contents/Versions/*/bin", "/Library/PostgreSQL/*/bin",
         "/Library/Frameworks/Firebird.framework/Versions/*/Resources/bin", "~/.dotnet/tools", "/usr/local/share/dotnet", "/opt/sqlpackage",

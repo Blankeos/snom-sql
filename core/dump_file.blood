@@ -14,6 +14,8 @@ pub struct FileHead {
     key: str = ""
     /// It makes or picks a database by itself.
     picks: bool = false
+    /// The words its end must have. Without them it is only a part.
+    ends: str = ""
 }
 
 /// How much of a file is looked at.
@@ -108,21 +110,24 @@ pub fn read_file_head(b: [u8], packed: bool) -> FileHead {
     let top = "${text[0..text.floor_char_boundary(std.num.min<u64>(text.len(), 600))]}"
     if top.contains("-- PostgreSQL database dump") || top.contains("-- PostgreSQL database cluster dump") {
         h.kind = .PgText
+        h.ends = "database dump complete"
         h.maker = "pg_dump ${version_of(after(text, "-- Dumped by pg_dump version "))}"
         h.key = after(text, "\n\\restrict ")
         h.picks = text.contains("\n\\connect ") || text.contains("\nCREATE DATABASE ") || top.contains("cluster dump")
     } else if top.contains("-- MySQL dump ") || top.contains("-- MariaDB dump ") {
         h.kind = .MyText
+        h.ends = "-- Dump completed"
         h.maker = if top.contains("-- MariaDB dump ") { "mariadb-dump ${version_of("Ver ${after(top, "Distrib ")}")}" } else { "mysqldump ${version_of("Ver ${after(top, "Distrib ")}")}" }
         h.base = after(top, "Database: ")
         h.picks = text.contains("\nUSE `") || text.contains("\nCREATE DATABASE ")
-    } else if top.starts_with("PRAGMA foreign_keys=OFF;") { h.kind = .LiteText }
+    } else if top.starts_with("PRAGMA foreign_keys=OFF;") { h.kind = .LiteText; h.ends = "COMMIT;" }
     else if top.starts_with("-- snom-sql backup of ") {
         h.maker = "snom-sql"
         h.base = after(top, "\n-- database: ")
         let what = after(top, "-- snom-sql backup of ")
         h.kind = if what == "CockroachDB" { .CockText } else if what == "Cassandra" || what == "ScyllaDB" { .CqlText } else { .None }
-    } else if top.starts_with("{\"backup_of\":\"DynamoDB\"") { h.kind = .DynamoText; h.maker = "snom-sql" }
+        h.ends = "-- complete"
+    } else if top.starts_with("{\"backup_of\":\"DynamoDB\"") { h.kind = .DynamoText; h.maker = "snom-sql"; h.ends = "\"complete\"" }
     else if top.contains("OPTION IMPORT") { h.kind = .Surql }
     h
 }

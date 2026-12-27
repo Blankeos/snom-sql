@@ -343,6 +343,7 @@ pub fn plan_run(d: Door, ask: CopyAsk, tool: str, folder: str, to: str) -> Run f
         }
         .MyText if !ask.restore => {
             let maria = p.engine is .MariaDb
+            if p.database.contains("'") || p.database.contains("\"") || p.database.contains("\\") { fail Fault { text: "${if maria { "mariadb-dump" } else { "mysqldump" }} cannot back up a database with a quote in its name", hint: "It gets the name wrong when it looks for procedures and events. Rename the database, or copy it to one with a plain name." } }
             let r = my_run(d, tool, maria)?
             for w in ["--single-transaction", "--quick", "--hex-blob", "--default-character-set=utf8mb4", "--no-tablespaces", "--verbose", "--result-file=${file}"] { r.args.push(w.clone()) }
             if !maria { r.args.push("--set-gtid-purged=OFF"); r.args.push("--column-statistics=0") }
@@ -471,7 +472,7 @@ pub fn tool_fault(tool: str, said: str, code: u64) -> Fault {
     if cut_at(best, "\tFailed: ") is .Some((_, why)) { best = why }
     let low = std.text.ascii_lower_str(said).clone()
     let f = Fault { text: if best.len() > 0 { best } else if code >= 512 { "${tool} was ended by the system" } else { "${tool} failed with code ${code & 255}" } }
-    if low.contains("no space left") || low.contains("errcode: 28") || low.contains("disk is full") || low.contains("disk full") { f.text = "The disk is full"; f.hint = "Make some room, or save to another disk." }
+    if low.contains("no space left") || low.contains("errcode: 28") || low.contains("errno 28") || low.contains("errno: 28") || low.contains("disk is full") || low.contains("disk full") { f.text = "The disk is full"; f.hint = "Make some room, or save to another disk." }
     else if low.contains("server version mismatch") { f.text = "${tool} is too old for this server"; f.hint = "brew upgrade libpq"; f.code = "old" }
     else if low.contains("mysql_native_password' cannot be loaded") { f.hint = "brew install mysql-client@8.4"; f.code = "old" }
     else if low.contains("password authentication failed") || low.contains("access denied for user") || low.contains("authentication failed") || low.contains("login failed for user") || low.contains("user name and password are not defined") || low.contains("wrongpass") || low.contains("noauth") { f.hint = "The server did not accept the user or the password." }

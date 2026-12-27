@@ -229,14 +229,24 @@ pub fn Seat.backup(mut s: Seat, ask: CopyAsk, tool: str, room: str, out: std.syn
 
 /// `sqlite3` ends well even when it had to give up. Its last line says which it was.
 priv fn lite_whole(file: str) needs { std.sys.Fs } fails { Fault } {
+    if !last_words(file).trim().ends_with("COMMIT;") { fail Fault { text: "SQLite could not read the whole database", hint: "It may be damaged. The command sqlite3 has .recover for that." } }
+}
+
+/// The end of a file.
+priv fn last_words(file: str) -> str needs { std.sys.Fs } {
     let size = file_size(file)
     let last = std.bytes.Bytes.new()
     try {
         let fd = std.sys.Fs.open(file, .Read)?
-        let _ = std.sys.Fs.read_at(fd, if size > 200 { size - 200 } else { 0 }, 200, mut last) ?? 0
+        let _ = std.sys.Fs.read_at(fd, if size > 400 { size - 400 } else { 0 }, 400, mut last) ?? 0
         std.sys.Fs.close(move fd)?
-    } catch { std.sys.IoError { .. } => fail Fault.of("The file could not be read back") }
-    if !std.text.from_utf8_lossy(last.view_of()).trim().ends_with("COMMIT;") { fail Fault { text: "SQLite could not read the whole database", hint: "It may be damaged. The command sqlite3 has .recover for that." } }
+    } catch { std.sys.IoError { .. } => return "" }
+    std.text.from_utf8_lossy(last.view_of())
+}
+
+/// These programs end their text with a line that says so. Without it the file is only a part.
+priv fn whole_text(ask: CopyAsk) needs { std.sys.Fs } fails { Fault } {
+    if ask.head.ends.len() > 0 && !last_words(ask.path).contains(ask.head.ends) { fail Fault { text: "This file stops early", hint: "Its last line is missing, so it is only a part of a backup." } }
 }
 
 /// A table that points at one that is left out could not be restored, so that is said before it is too late.
@@ -280,6 +290,7 @@ pub fn Seat.restore(mut s: Seat, ask: CopyAsk, tool: str, sure: bool, room: str,
     if !(std.sys.Fs.exists(ask.path) ?? false) { fail Fault { text: "The file is not there any more", hint: ask.path.clone() } }
     let e = p.engine
     if ask.head.kind is .PgText | .MyText && ask.head.picks { fail Fault { text: "This file picks its own database", hint: "It was made with --create or --databases, so it would write there and not into ${ask.into}. Run it with ${ask.kind.tool(e, true)} yourself, or make a backup without that." } }
+    whole_text(ask)?
     if ask.kind is .PgText { t.step.now = "Checking the file"; pg_text_ok(ask, out, mut t)?; t.step = CopyStep {} }
     if ask.kind is .MyText { t.step.now = "Checking the file"; my_text_ok(ask, out, mut t)?; t.step = CopyStep {} }
     let own = tool.len() == 0
@@ -305,7 +316,8 @@ pub fn Seat.restore(mut s: Seat, ask: CopyAsk, tool: str, sure: bool, room: str,
     }
     s.ready()?
     let fire = e is .Firebird
-    let there: Option<u64> = if fire { .None } else { s.holds(ask.into)? }
+    // An account holds the tables of many. Only the file's own matter there, and those are looked at later.
+    let there: Option<u64> = if fire { .None } else if e is .Dynamo { .Some(0) } else { s.holds(ask.into)? }
     let full = ask.clone()
     if there is .Some(n) && n > 0 {
         if !ask.kind.replaces() { fail Fault { text: "${ask.into} already holds ${n} ${if n == 1 { "thing" } else { "things" }}", hint: if e.traits().databases { "This kind of file needs an empty database. Give it another name." } else { "This kind of file needs an empty one. Connect to that, then restore." } } }
@@ -316,7 +328,7 @@ pub fn Seat.restore(mut s: Seat, ask: CopyAsk, tool: str, sure: bool, room: str,
     let port: u16 = if s.hop.is_empty() { 0 } else { s.hop[0].port }
     if there is .None { provide { Way.Tunnel(port) } { made = s.db[0].make_database(ask.into)? } }
     try {
-        if own { provide { Way.Tunnel(port) } { s.db[0].copy_in(full, out, mut t)? } }
+        if own { s.pour(full, port, out, mut t)? }
         else {
             let d = s.door()?
             if ask.kind is .PgDump { t.step.total = pg_list(d, full, tool, room, out, mut t)? }
@@ -328,12 +340,28 @@ pub fn Seat.restore(mut s: Seat, ask: CopyAsk, tool: str, sure: bool, room: str,
             // What was made for this goes again. It was empty a moment ago and nobody else knows of it.
             let left = there is .None && !(try { provide { Stop.Never, Way.Tunnel(port) } { s.fresh_db()?; s.db[0].drop_database(ask.into, made)? } } catch { Fault { .. } => false })
             if left { f.hint = "${f.hint}${if f.hint.len() > 0 { "\n" } else { "" }}${ask.into} may be left half filled." }
+            else if own && !(e is .Dynamo) && there is .Some(_) && f.text != "Stopped" { f.hint = "${f.hint}${if f.hint.len() > 0 { "\n" } else { "" }}Some of it may be restored already." }
             else if there is .Some(n) && n > 0 && !(ask.kind is .PgDump) { f.hint = "${f.hint}${if f.hint.len() > 0 { "\n" } else { "" }}Some of ${ask.into} may be replaced already." }
             fail f
         }
     }
     end.bytes = file_size(ask.path)
     false
+}
+
+/// Restores over the app's own connection, to the database that is to be filled.
+priv fn Seat.pour(mut s: Seat, ask: CopyAsk, port: u16, out: std.sync.Channel<Note>, mut t: Teller) needs { Tools, Stop } fails { Fault } {
+    let .Some(p) = s.profile else { fail Fault.lost("Not connected") }
+    // A keyspace is made by the file itself.
+    if ask.into == p.database || !p.engine.traits().databases || ask.kind is .CqlText { provide { Way.Tunnel(port) } { s.db[0].copy_in(ask, out, mut t)? }; return }
+    let q = p.clone()
+    q.database = ask.into.clone()
+    provide { Way.Tunnel(port) } {
+        let d = Db.open(q, s.password)?
+        let wrong: Option<Fault> = try { d.copy_in(ask, out, mut t)?; .None } catch { f => .Some(f) }
+        d.close()
+        if wrong is .Some(f) { fail f }
+    }
 }
 
 /// The connection may have broken while a program ran, or been stopped, so tidying up gets a new one.
@@ -441,6 +469,7 @@ priv fn Db.make_database(mut d: Db, name: str) -> bool needs { Line } fails { Fa
     match e {
         .Postgres => { let _ = d.run("CREATE DATABASE ${e.ident(name)} TEMPLATE template0", [], 0)?; true }
         .Cockroach | .MySql | .MariaDb | .TiDb | .ClickHouse => { let _ = d.run("CREATE DATABASE ${e.ident(name)}", [], 0)?; true }
+        .Surreal => { let (space, base) = cut_at(name, "/") ?? (name.clone(), name.clone()); let _ = d.run("DEFINE NAMESPACE IF NOT EXISTS ${e.ident(space)}", [], 0)?; let _ = d.run("USE NS ${e.ident(space)}", [], 0)?; let _ = d.run("DEFINE DATABASE ${e.ident(base)}", [], 0)?; true }
         _ => false
     }
 }
@@ -448,6 +477,7 @@ priv fn Db.make_database(mut d: Db, name: str) -> bool needs { Line } fails { Fa
 /// Takes away what a restore made and could not finish. False when that did not work.
 priv fn Db.drop_database(mut d: Db, name: str, made: bool) -> bool needs { Line } fails { Fault } {
     let e = d.engine
+    if e is .Surreal { if made { let (space, base) = cut_at(name, "/") ?? (name.clone(), name.clone()); let _ = d.run("USE NS ${e.ident(space)}", [], 0)?; let _ = d.run("REMOVE DATABASE ${e.ident(base)}", [], 0)? }; return made }
     if made { let _ = d.run("DROP DATABASE ${e.ident(name)}", [], 0)?; return true }
     match e {
         .SqlServer => { let _ = d.run("DROP DATABASE IF EXISTS ${e.ident(name)}", [], 0)?; true }
