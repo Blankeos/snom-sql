@@ -1,0 +1,385 @@
+/// Finds a place for every card of a diagram.
+///
+/// Cards stand in columns, and columns in rows, like shelves. The links run in the gutters between them, which is why
+/// none ever has to pass under a card. Tables that point at each other are gathered into groups first, so that a group
+/// stays in one piece, and then cards change places for as long as that makes the links shorter.
+///
+/// The same tables always end up in the same places: nothing here is left to chance.
+namespace snom
+
+/// One shelf: its columns from left to right, each with its cards from top to bottom.
+pub struct Shelf {
+    cols: Vec<Vec<u64>> = []
+    /// Where a group begins, so that the gutter before it is a little wider.
+    starts: Vec<u64> = []
+    /// From this column on are the tables without links.
+    loose: u64 = 0
+}
+
+pub struct Plan { shelves: Vec<Shelf> = [] }
+
+/// How far apart cards stand in a column, and about how wide a column is with its gutter.
+pub const CARD_GAP: f64 = 30.0
+priv const COLUMN: f64 = 330.0
+/// How tall a shelf is when there are many, and how much one group holds.
+priv const SHELF: f64 = 1300.0
+priv const GROUP: f64 = 4200.0
+/// How much wider than tall the whole should be.
+priv const ASPECT: f64 = 1.55
+
+/// Who is linked to whom, and how strongly: the links of card `i` are `to[start[i]..start[i + 1]]`.
+priv struct Net { start: Vec<u64>, to: Vec<u64>, how: Vec<f64> }
+
+priv fn net_of(g: Graph) -> Net {
+    let n = g.cards.len()
+    // The same pair can be linked twice, which makes it no closer but a little stronger.
+    let pairs: Vec<(u64, u64)> = []
+    for t in g.ties { if t.from != t.to { pairs.push((t.from, t.to)); pairs.push((t.to, t.from)) } }
+    pairs.sort()
+    let net = Net { start: Vec.filled(n + 1, 0), to: [], how: [] }
+    let last: Option<(u64, u64)> = .None
+    for p in pairs {
+        if last == Option.Some(p) { let k = net.how.len() - 1; net.how[k] = net.how[k] + 0.5; continue }
+        last = .Some(p)
+        net.to.push(p.1)
+        net.how.push(1.0)
+        net.start[p.0 + 1] += 1
+    }
+    for i in 0..n { net.start[i + 1] += net.start[i] }
+    net
+}
+
+priv fn Net.degree(net: Net, i: u64) -> u64 { net.start[i + 1] - net.start[i] }
+
+/// Which group each card belongs to, as sets that are joined.
+priv struct Heap2 { up: Vec<u64>, mass: Vec<f64>, count: Vec<u64> }
+
+priv fn Heap2.top(mut h: Heap2, i: u64) -> u64 {
+    let k = i
+    while h.up[k] != k { h.up[k] = h.up[h.up[k]]; k = h.up[k] }
+    k
+}
+
+priv fn Heap2.join(mut h: Heap2, a: u64, b: u64, most: f64) -> bool {
+    let (x, y) = (h.top(a), h.top(b))
+    if x == y || h.mass[x] + h.mass[y] > most { return false }
+    let (big, small) = if h.count[x] > h.count[y] || h.count[x] == h.count[y] && x < y { (x, y) } else { (y, x) }
+    h.up[small] = big
+    h.mass[big] = h.mass[big] + h.mass[small]
+    h.count[big] += h.count[small]
+    true
+}
+
+/// Gathers linked cards into groups small enough to take in at once. Tables of different schemas are never mixed.
+priv fn groups_of(g: Graph, net: Net, most: f64) -> Vec<Vec<u64>> {
+    let n = g.cards.len()
+    let h = Heap2 { up: Vec.with_capacity(n), mass: Vec.with_capacity(n), count: Vec.filled(n, 1) }
+    for i in 0..n { h.up.push(i); h.mass.push(g.cards[i].h + CARD_GAP) }
+    // A link counts for more where neither end has many, so a table everybody points at does not swallow them all.
+    let ties: Vec<(f64, u64, u64)> = []
+    for i in 0..n { for k in net.start[i]..net.start[i + 1] { let j = net.to[k]; if i < j && g.cards[i].thing.schema == g.cards[j].thing.schema { ties.push((net.how[k] / (net.degree(i) * net.degree(j)).to_f64().sqrt(), i, j)) } } }
+    ties.sort_by { a, b => if a.0 != b.0 { if a.0 > b.0 { .Less } else { .Greater } } else if a.1 < b.1 || a.1 == b.1 && a.2 < b.2 { .Less } else { .Greater } }
+    for t in ties { let _ = h.join(t.1, t.2, most) }
+    // Small ones that are left over go with whom they are linked to, and otherwise with others like them.
+    for round in 0..2u64 {
+        let pull: Vec<(u64, u64, u64)> = []
+        for i in 0..n {
+            if net.degree(i) == 0 { continue }
+            let mine = h.top(i)
+            if h.count[mine] >= 5 { continue }
+            for k in net.start[i]..net.start[i + 1] { let other = h.top(net.to[k]); if other != mine && g.cards[other].thing.schema == g.cards[mine].thing.schema { pull.push((mine, other, i)) } }
+        }
+        if round == 0 { for p in pull { let _ = h.join(p.0, p.1, most * 1.2) }; continue }
+        // Those whose neighbours are full stand together near the same neighbour.
+        let near: Vec<(str, u64, u64)> = []
+        let told: Vec<bool> = Vec.filled(n, false)
+        for p in pull { let mine = h.top(p.0); if !told[mine] { told[mine] = true; near.push((g.cards[mine].thing.schema.clone(), p.1, mine)) } }
+        for i in 0..n { if net.degree(i) > 0 { let mine = h.top(i); if !told[mine] && h.count[mine] < 5 { told[mine] = true; near.push((g.cards[mine].thing.schema.clone(), n, mine)) } } }
+        near.sort()
+        let i: u64 = 0
+        while i < near.len() {
+            let k = i + 1
+            while k < near.len() && near[k].0 == near[i].0 && near[k].1 == near[i].1 && h.join(near[i].2, near[k].2, most) { k += 1 }
+            i = k
+        }
+    }
+    let place: Vec<u64> = Vec.filled(n, n)
+    let out: Vec<Vec<u64>> = []
+    for i in 0..n {
+        if net.degree(i) == 0 { continue }
+        let t = h.top(i)
+        if place[t] == n { place[t] = out.len(); out.push([]) }
+        out[place[t]].push(i)
+    }
+    out
+}
+
+/// A group while its cards are being placed.
+priv struct Block { cols: Vec<Vec<u64>> = [], x: f64 = 0.0, y: f64 = 0.0 }
+
+/// The cards in the order they are met, going from the most linked one outwards.
+priv fn outwards(g: Graph, net: Net, of: Vec<u64>, group: Vec<u64>, me: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    let rank: Vec<u64> = of.clone()
+    rank.sort_by { a, b => let (x, y) = (net.degree(a), net.degree(b)); if x > y || x == y && a < b { .Less } else { .Greater } }
+    let _ = g
+    for r in rank {
+        if seen.contains(r) { continue }
+        let _ = seen.insert(r)
+        out.push(r)
+        let at = out.len() - 1
+        while at < out.len() {
+            let i = out[at]
+            at += 1
+            for k in net.start[i]..net.start[i + 1] { let j = net.to[k]; if group[j] == me && !seen.contains(j) { let _ = seen.insert(j); out.push(j) } }
+        }
+    }
+    out
+}
+
+/// Fills columns from the middle outwards, so that the card with the most links has some on both sides.
+priv fn fill(g: Graph, order: Vec<u64>, count: u64) -> Block {
+    let b = Block {}
+    for _ in 0..count { b.cols.push([]) }
+    let total: f64 = 0.0
+    for i in order { total += g.cards[i].h + CARD_GAP }
+    let most = total / count.to_f64()
+    let turn: Vec<u64> = []
+    let mid = (count - 1) / 2
+    turn.push(mid)
+    for d in 1..count + 1 { if mid + d < count { turn.push(mid + d) }; if mid >= d { turn.push(mid - d) } }
+    let k: u64 = 0
+    let tall: f64 = 0.0
+    for i in order {
+        if tall > 0.0 && tall + (g.cards[i].h + CARD_GAP) / 2.0 > most && k + 1 < turn.len() { k += 1; tall = 0.0 }
+        b.cols[turn[k]].push(i)
+        tall += g.cards[i].h + CARD_GAP
+    }
+    b
+}
+
+/// Where every card is while places are being tried: which column, counted over a whole shelf, and the middle of its height.
+priv struct Spots { col: Vec<f64>, y: Vec<f64> }
+
+/// How bad it is for two linked cards to stand so far apart.
+priv fn strain(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let d = (ax - bx).abs()
+    // Next to each other is best. In one column the link has to go around, and past the next one it has to go through.
+    let side = if d < 0.5 { 150.0 } else if d < 1.5 { 0.0 } else { (d - 1.0) * 260.0 }
+    side + (ay - by).abs()
+}
+
+priv fn pull_at(net: Net, s: Spots, i: u64, x: f64, y: f64, skip: u64) -> f64 {
+    let sum: f64 = 0.0
+    for k in net.start[i]..net.start[i + 1] { let j = net.to[k]; if j != skip { sum += strain(x, y, s.col[j], s.y[j]) * net.how[k] } }
+    sum
+}
+
+priv fn Block.settle(b: Block, g: Graph, mut s: Spots, c: u64) {
+    let y = b.y
+    for i in b.cols[c] { s.col[i] = b.x + c.to_f64(); s.y[i] = y + g.cards[i].h / 2.0; y += g.cards[i].h + CARD_GAP }
+}
+
+/// Lets cards of one group change places for as long as that makes its links shorter.
+priv fn Block.improve(mut b: Block, g: Graph, net: Net, mut s: Spots, rounds: u64) {
+    for c in 0..b.cols.len() { b.settle(g, mut s, c) }
+    for _ in 0..rounds {
+        let better = false
+        // Every column in the order its cards would like to be in.
+        for c in 0..b.cols.len() {
+            let want: Vec<(f64, u64)> = []
+            for i in b.cols[c] {
+                let (sum, n) = (0.0f64, 0.0f64)
+                for k in net.start[i]..net.start[i + 1] { sum += s.y[net.to[k]] * net.how[k]; n += net.how[k] }
+                want.push((if n > 0.0 { sum / n } else { s.y[i] }, i))
+            }
+            let before: f64 = 0.0
+            for i in b.cols[c] { before += pull_at(net, s, i, s.col[i], s.y[i], i) }
+            let was = b.cols[c].clone()
+            want.sort_by { p, q => if p.0 < q.0 || p.0 == q.0 && p.1 < q.1 { .Less } else { .Greater } }
+            let now: Vec<u64> = []
+            for w in want { now.push(w.1) }
+            if now == was { continue }
+            b.cols[c] = now
+            b.settle(g, mut s, c)
+            let after: f64 = 0.0
+            for i in b.cols[c] { after += pull_at(net, s, i, s.col[i], s.y[i], i) }
+            if after < before - 1.0 { better = true } else { b.cols[c] = was; b.settle(g, mut s, c) }
+        }
+        for c in 0..b.cols.len() { for r in 0..b.cols[c].len() { for c2 in c..b.cols.len() {
+            let from: u64 = if c2 == c { r + 1 } else { 0 }
+            for r2 in from..b.cols[c2].len() {
+                let (i, j) = (b.cols[c][r], b.cols[c2][r2])
+                let before = pull_at(net, s, i, s.col[i], s.y[i], j) + pull_at(net, s, j, s.col[j], s.y[j], i)
+                let after = pull_at(net, s, i, s.col[j], s.y[j], j) + pull_at(net, s, j, s.col[i], s.y[i], i)
+                // A tall card and a short one also move everything below them, which is not free.
+                if after + (g.cards[i].h - g.cards[j].h).abs() * 0.2 < before - 8.0 {
+                    b.cols[c][r] = j
+                    b.cols[c2][r2] = i
+                    b.settle(g, mut s, c)
+                    if c2 != c { b.settle(g, mut s, c2) }
+                    better = true
+                }
+            }
+        } } }
+        if !better { break }
+    }
+}
+
+priv fn Block.tall(b: Block, g: Graph) -> f64 {
+    let most: f64 = 0.0
+    for c in b.cols { let h: f64 = 0.0; for i in c { h += g.cards[i].h + CARD_GAP }; most = most.max(h) }
+    most
+}
+
+/// The whole arrangement, from nothing.
+pub fn arrange(g: Graph) -> Plan {
+    let n = g.cards.len()
+    let net = net_of(g)
+    let groups = groups_of(g, net, GROUP)
+    let group: Vec<u64> = Vec.filled(n, groups.len())
+    for k in 0..groups.len() { for i in groups[k] { group[i] = k } }
+    let mass: f64 = 0.0
+    for c in g.cards { mass += c.h + CARD_GAP }
+    // The height of a shelf: all there is, when it is little, and otherwise as tall as a group comes to.
+    let linked: f64 = 0.0
+    for k in groups { for i in k { linked += g.cards[i].h + CARD_GAP } }
+    let shelf = (linked * COLUMN / ASPECT).sqrt().min(SHELF).max(320.0)
+    let s = Spots { col: Vec.filled(n, 0.0), y: Vec.filled(n, 0.0) }
+    let blocks: Vec<Block> = []
+    let columns: u64 = 0
+    for k in 0..groups.len() {
+        let total: f64 = 0.0
+        for i in groups[k] { total += g.cards[i].h + CARD_GAP }
+        let count = std.num.min<u64>(std.num.max<u64>((total / shelf).ceil().to_u64(), if groups[k].len() > 1 { 2 } else { 1 }), groups[k].len())
+        let b = fill(g, outwards(g, net, groups[k], group, k), count)
+        b.improve(g, net, mut s, 1)
+        columns += count
+        blocks.push(b)
+    }
+    let plan = Plan {}
+    if !blocks.is_empty() {
+        let per = std.num.max<u64>(((columns.to_f64() * shelf * ASPECT / COLUMN).sqrt()).ceil().to_u64(), 1)
+        let rows = place_blocks(g, net, blocks, group, per)
+        // Now that everybody knows where the other groups are, once more with them in mind.
+        for round in 0..2u64 {
+            let top: f64 = 0.0
+            for r in rows {
+                let x: f64 = 0.0
+                let tall: f64 = 0.0
+                for k in r { blocks[k].x = x; blocks[k].y = top; x += blocks[k].cols.len().to_f64(); tall = tall.max(blocks[k].tall(g)) }
+                top += tall + 120.0
+                if round == 0 { for k in r { for c in 0..blocks[k].cols.len() { blocks[k].settle(g, mut s, c) } } }
+            }
+            for r in rows { for k in r { blocks[k].improve(g, net, mut s, 5) } }
+        }
+        for r in rows {
+            let one = Shelf {}
+            for k in r { one.starts.push(one.cols.len()); for c in blocks[k].cols { one.cols.push(c.clone()) } }
+            one.loose = one.cols.len()
+            plan.shelves.push(one)
+        }
+    }
+    plan.add_loose(g, net, mass)
+    plan
+}
+
+/// The tables without links, by name, in columns at the side.
+priv fn Plan.add_loose(mut p: Plan, g: Graph, net: Net, mass: f64) {
+    let rest: Vec<u64> = []
+    let placed: Vec<bool> = Vec.filled(g.cards.len(), false)
+    for s in p.shelves { for c in s.cols { for i in c { placed[i] = true } } }
+    for i in 0..g.cards.len() { if !placed[i] { rest.push(i) } }
+    let _ = net
+    if rest.is_empty() { return }
+    let tall: Vec<f64> = []
+    for s in p.shelves { let most: f64 = 0.0; for c in s.cols { let h: f64 = 0.0; for i in c { h += g.cards[i].h + CARD_GAP }; most = most.max(h) }; tall.push(most) }
+    if p.shelves.is_empty() { p.shelves.push(Shelf {}); tall.push((mass * COLUMN / ASPECT).sqrt()) }
+    let total: f64 = 0.0
+    for i in rest { total += g.cards[i].h + CARD_GAP }
+    let room: f64 = 0.0
+    for t in tall { room += t }
+    // So many columns on every shelf, each as full as the others.
+    let count = (total / room).ceil().max(1.0)
+    let most = (total / (count * room)).min(1.0)
+    let k: u64 = 0
+    for r in 0..p.shelves.len() {
+        let own = tall[r] * most
+        for _ in 0..count.to_u64() {
+            if k >= rest.len() { break }
+            let col: Vec<u64> = []
+            let h: f64 = 0.0
+            while k < rest.len() && (col.is_empty() || h + (g.cards[rest[k]].h + CARD_GAP) / 2.0 <= own) { h += g.cards[rest[k]].h + CARD_GAP; col.push(rest[k]); k += 1 }
+            p.shelves[r].cols.push(col)
+        }
+    }
+    let last = p.shelves.len() - 1
+    while k < rest.len() {
+        let col: Vec<u64> = []
+        let h: f64 = 0.0
+        while k < rest.len() && (col.is_empty() || h + g.cards[rest[k]].h <= tall[last]) { h += g.cards[rest[k]].h + CARD_GAP; col.push(rest[k]); k += 1 }
+        p.shelves[last].cols.push(col)
+    }
+}
+
+/// Puts the groups on shelves so that those that are linked, and those of one schema, are near each other.
+priv fn place_blocks(g: Graph, net: Net, blocks: Vec<Block>, group: Vec<u64>, per: u64) -> Vec<Vec<u64>> {
+    let n = blocks.len()
+    if n == 1 { return [[0]] }
+    let between: Map<(u64, u64), f64> = Map.new()
+    for i in 0..g.cards.len() { for k in net.start[i]..net.start[i + 1] { let (a, b) = (group[i], group[net.to[k]]); if a < b { between.insert((a, b), (between.get((a, b)) ?? 0.0) + net.how[k]) } } }
+    let ties: Vec<(u64, u64, f64)> = []
+    for a in 0..n { for b in a + 1..n {
+        let how = between.get((a, b)) ?? 0.0
+        if g.schemas > 1 && g.cards[blocks[a].cols[0][0]].thing.schema == g.cards[blocks[b].cols[0][0]].thing.schema { how += 1.5 }
+        if how > 0.0 { ties.push((a, b, how)) }
+    } }
+    let of: Vec<Vec<(u64, f64)>> = []
+    let sum: Vec<f64> = Vec.filled(n, 0.0)
+    for _ in 0..n { of.push([]) }
+    for t in ties { of[t.0].push((t.1, t.2)); of[t.1].push((t.0, t.2)); sum[t.0] = sum[t.0] + t.2; sum[t.1] = sum[t.1] + t.2 }
+    // Always next the one that is most drawn to those already standing.
+    let order: Vec<u64> = []
+    let done: Vec<bool> = Vec.filled(n, false)
+    let drawn: Vec<f64> = Vec.filled(n, 0.0)
+    for _ in 0..n {
+        let best = n
+        for k in 0..n { if !done[k] && (best == n || drawn[k] > drawn[best] || drawn[k] == drawn[best] && sum[k] > sum[best]) { best = k } }
+        done[best] = true
+        order.push(best)
+        for x in of[best] { drawn[x.0] = drawn[x.0] + x.1 }
+    }
+    let rows: Vec<Vec<u64>> = [[]]
+    let wide: u64 = 0
+    for k in order {
+        let w = blocks[k].cols.len()
+        if wide > 0 && wide + w / 2 >= per { rows.push([]); wide = 0 }
+        let r = rows.len() - 1
+        rows[r].push(k)
+        wide += w
+    }
+    for r in 0..rows.len() { if r % 2 == 1 { rows[r].reverse() } }
+    // Then they change places too.
+    let (px, py): (Vec<f64>, Vec<f64>) = (Vec.filled(n, 0.0), Vec.filled(n, 0.0))
+    let spots: Vec<(u64, u64)> = []
+    for r in 0..rows.len() { let x: f64 = 0.0; for k in 0..rows[r].len() { let b = rows[r][k]; let w = blocks[b].cols.len().to_f64(); px[b] = x + w / 2.0; py[b] = r.to_f64() * 3.5; x += w + 0.5; spots.push((r, k)) } }
+    for _ in 0..12u64 {
+        let better = false
+        for a in 0..spots.len() { for b in a + 1..spots.len() {
+            let (i, j) = (rows[spots[a].0][spots[a].1], rows[spots[b].0][spots[b].1])
+            let (before, after) = (0.0f64, 0.0f64)
+            for x in of[i] { if x.0 != j { before += ((px[i] - px[x.0]).abs() + (py[i] - py[x.0]).abs()) * x.1; after += ((px[j] - px[x.0]).abs() + (py[j] - py[x.0]).abs()) * x.1 } }
+            for x in of[j] { if x.0 != i { before += ((px[j] - px[x.0]).abs() + (py[j] - py[x.0]).abs()) * x.1; after += ((px[i] - px[x.0]).abs() + (py[i] - py[x.0]).abs()) * x.1 } }
+            if after < before - 0.01 {
+                rows[spots[a].0][spots[a].1] = j
+                rows[spots[b].0][spots[b].1] = i
+                let (x, y) = (px[i], py[i])
+                px[i] = px[j]; py[i] = py[j]; px[j] = x; py[j] = y
+                better = true
+            }
+        } }
+        if !better { break }
+    }
+    rows
+}
