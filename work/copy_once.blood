@@ -44,7 +44,7 @@ pub fn copy_once(url: str, restore: bool, file: str, into: str, extra: Vec<str>)
             let tool = ""
             if name.len() > 0 {
                 let server = if e.traits().file { "" } else { seat.ready()?; seat.db[0].greeting.clone() }
-                let t = pick_tool(name, find_tools(name), server)?
+                let t = pick_tool(name, find_tools(name), server, Packs.of(Programs.packs()))?
                 std.sys.Stdio.write_out("${t.path} ${t.version}\n") ?? ()
                 tool = t.path.clone()
             }

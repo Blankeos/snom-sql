@@ -299,12 +299,12 @@ pub fn App.copy_escape(mut a: App) {
 /// True when this was about a copy.
 pub fn App.hear_copy(mut a: App, n: News) -> bool {
     match n {
-        .Tools { found } => {
+        .Tools { found, packs } => {
             let .Some(now) = a.copying else { return true }
             let (name, server) = (now.kind.tool(now.profile.engine, now.restore), if now.profile.engine.traits().file { "" } else { now.greeting.clone() })
             for f in found {
                 if f.0 != name { continue }
-                let (tool, fault): (Option<Tool>, Option<Fault>) = try { (.Some(pick_tool(name, f.1, server)?), .None) } catch { x => (.None, .Some(x)) }
+                let (tool, fault): (Option<Tool>, Option<Fault>) = try { (.Some(pick_tool(name, f.1, server, packs)?), .None) } catch { x => (.None, .Some(x)) }
                 a.copy_with { mut c => c.tool = tool.clone(); c.fault = fault.clone() }
             }
         }
@@ -603,7 +603,7 @@ priv fn copy_foot(mut v: ui.View<Msg>, a: App, c: Copying) {
             if c.end is .Some(e) {
                 if e.fault is .Some(_) { press(mut v, l, "no", "Close", .Bare, .Escape); press_key(mut v, l, "yes", "Back", "⌘↩", .Soft, .Back(.Again)); return }
                 if c.restore { press(mut v, l, "no", "Close", .Bare, .Escape); press_key(mut v, l, "yes", "Open it", "⌘↩", .Main, .Back(.Open)); return }
-                press(mut v, l, "show", "Show in Finder", .Soft, .Back(.Reveal))
+                press(mut v, l, "show", SHOW_FILE, .Soft, .Back(.Reveal))
                 press_key(mut v, l, "yes", "Done", "⌘↩", .Main, .Back(.Go))
             }
         }

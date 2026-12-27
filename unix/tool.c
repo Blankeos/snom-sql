@@ -73,6 +73,17 @@ size_t snom_tool_find(const uint8_t *name, size_t n, uint8_t *out, size_t cap) {
     return got;
 }
 
+/// Where programs come from here: 1 Homebrew, 2 apt, 3 dnf, 4 pacman, 5 zypper, 0 none that is known.
+uint64_t snom_tool_packs(void) {
+#ifdef __APPLE__
+    return 1;
+#else
+    static const char *each[] = { "/usr/bin/apt", "/usr/bin/dnf", "/usr/bin/pacman", "/usr/bin/zypper" };
+    for (uint64_t i = 0; i < 4; i++) if (runs(each[i])) return i + 2;
+    return 0;
+#endif
+}
+
 /// Starts a program. `words` are its name and arguments, `env` is `KEY=value`, each ended by a zero byte.
 /// It reads `in` and writes `out`, or nothing and the log when they are empty. `out` must not exist yet.
 uint64_t snom_tool_start(const uint8_t *words, size_t words_n, const uint8_t *env, size_t env_n, const uint8_t *cwd, size_t cwd_n, const uint8_t *in, size_t in_n, const uint8_t *out, size_t out_n) {

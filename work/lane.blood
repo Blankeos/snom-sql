@@ -63,7 +63,7 @@ pub enum News {
     /// The shapes in rows that are on their way too.
     Chart { to: Ticket, chore: Chore }
     Drawn { drawn: Drawn }
-    Tools { found: Vec<(str, Vec<Tool>)> }
+    Tools { found: Vec<(str, Vec<Tool>)>, packs: Packs }
     Copying { step: CopyStep }
     /// A restore waits, because the database has things in it.
     CopyHeld { holds: u64 }
@@ -95,7 +95,7 @@ pub fn lane(id: u64, jobs: std.sync.Channel<Job>, out: std.sync.Channel<Note>) n
             continue
         }
         if job is .FindAgents { send_news(out, id, .Agents { found: find_agents() }); continue }
-        if job is .FindTools { names } { let found: Vec<(str, Vec<Tool>)> = []; for n in names { found.push((n.clone(), find_tools(n))) }; send_news(out, id, .Tools { found }); continue }
+        if job is .FindTools { names } { let found: Vec<(str, Vec<Tool>)> = []; for n in names { found.push((n.clone(), find_tools(n))) }; send_news(out, id, .Tools { found, packs: Packs.of(Programs.packs()) }); continue }
         if job is .Peek { path, chosen } { send_news(out, id, .Peeked { path: path.clone(), head: peek_file(path), size: file_size(path), mark: file_mark(path), chosen }); continue }
         if job is .Copy { ask, tool, sure } { provide { Stop.On(id) } { seat.carry(id, ask, tool, sure, out) }; continue }
         provide { Stop.On(id) } { seat.take(id, job, out) }

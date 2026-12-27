@@ -12,6 +12,9 @@ pub shareable extern service DuckLib {
 
 pub struct DuckDb { priv h: u64 }
 
+priv const DUCK_GET: str = if std.os.macos() { "Run brew install duckdb, then connect again." } else { "Put libduckdb.so from duckdb.org/install in ~/.local/share/snom-sql, then connect again." }
+priv const DUCK_NEW: str = if std.os.macos() { "Run brew upgrade duckdb, then connect again." } else { "Replace libduckdb.so with the one from duckdb.org/install, then connect again." }
+
 pub fn DuckDb.open(p: Profile) -> DuckDb needs { Line } fails { Fault } {
     if p.path.len() == 0 { fail Fault.lost("No file was chosen") }
     let path = full_path(p.path)
@@ -24,8 +27,8 @@ pub fn DuckDb.open(p: Profile) -> DuckDb needs { Line } fails { Fault } {
     let end: u64 = 0
     while end < 1024 && why[end] != 0 { end += 1 }
     let text = std.text.from_utf8_lossy(why.view_of()[0..end])
-    if text == "missing" { fail Fault { text: "DuckDB's library is not on this Mac", hint: "Run brew install duckdb, then connect again.", gone: true } }
-    if text == "old" { fail Fault { text: "The DuckDB library on this Mac is too old", hint: "Run brew upgrade duckdb, then connect again.", gone: true } }
+    if text == "missing" { fail Fault { text: "DuckDB's library is not on this ${MACHINE}", hint: DUCK_GET.clone(), gone: true } }
+    if text == "old" { fail Fault { text: "The DuckDB library on this ${MACHINE} is too old", hint: DUCK_NEW.clone(), gone: true } }
     if text.contains("Conflicting lock") { fail Fault { text: "Another program has this file open", hint: "DuckDB lets one program write at a time. Close it there, or connect read-only.", gone: true } }
     fail Fault { text, hint: p.path.clone(), gone: true }
 }

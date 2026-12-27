@@ -103,19 +103,46 @@ pub fn Kind.tool(k: Kind, e: Engine, restore: bool) -> str {
     }
 }
 
-/// How to get a program: a command to copy, or a page to open when Homebrew does not have it.
-pub fn tool_from(name: str) -> (str, str) {
-    match name {
-        "pg_dump" | "pg_restore" | "psql" => ("brew install libpq", "")
-        "mysqldump" | "mysql" => ("brew install mysql-client", "")
-        "mariadb-dump" | "mariadb" => ("brew install mariadb", "")
-        "mongodump" | "mongorestore" => ("brew install mongodb/brew/mongodb-database-tools", "")
-        "redis-cli" => ("brew install redis", "")
-        "sqlpackage" => ("brew install dotnet && dotnet tool install -g microsoft.sqlpackage", "")
-        "gbak" => ("", "https://firebirdsql.org/en/server-packages/")
-        _ => ("", "")
+/// How to get a program: a command to copy, or a page to open when nobody here packs it, or not under one name.
+pub fn tool_from(name: str, from: Packs) -> (str, str) {
+    let page = match name {
+        "pg_dump" | "pg_restore" | "psql" => PG_PAGE.clone()
+        "mysqldump" | "mysql" => "https://dev.mysql.com/downloads/mysql/"
+        "mariadb-dump" | "mariadb" => "https://mariadb.com/downloads/"
+        "mongodump" | "mongorestore" => "https://www.mongodb.com/docs/database-tools/installation/"
+        "redis-cli" => "https://redis.io/docs/latest/operate/oss_and_stack/install/"
+        "sqlpackage" => "https://learn.microsoft.com/sql/tools/sqlpackage/sqlpackage-download"
+        "gbak" => "https://firebirdsql.org/en/server-packages/"
+        _ => ""
     }
+    let word = match (from, name) {
+        (.Brew, "pg_dump" | "pg_restore" | "psql") => "libpq"
+        (.Brew, "mysqldump" | "mysql") => "mysql-client"
+        (.Brew, "mariadb-dump" | "mariadb") => "mariadb"
+        (.Brew, "mongodump" | "mongorestore") => "mongodb/brew/mongodb-database-tools"
+        (.Brew, "redis-cli") => "redis"
+        (.Brew, "sqlpackage") => "dotnet && dotnet tool install -g microsoft.sqlpackage"
+        (.Apt, "pg_dump" | "pg_restore" | "psql") => "postgresql-client"
+        (.Apt, "mysqldump" | "mysql") => "default-mysql-client"
+        (.Apt | .Zypper, "mariadb-dump" | "mariadb") => "mariadb-client"
+        (.Apt, "redis-cli") => "redis-tools"
+        (.Dnf | .Pacman | .Zypper, "pg_dump" | "pg_restore" | "psql") => "postgresql"
+        (.Dnf, "mariadb-dump" | "mariadb") => "mariadb"
+        (.Pacman, "mariadb-dump" | "mariadb") => "mariadb-clients"
+        (.Apt | .Zypper, "sqlite3") => "sqlite3"
+        (.Dnf | .Pacman, "sqlite3") => "sqlite"
+        _ => ""
+    }
+    if word.len() == 0 { return ("", page) }
+    let get = match from { .Brew => "brew install", .Apt => "sudo apt install", .Dnf => "sudo dnf install", .Pacman => "sudo pacman -S", _ => "sudo zypper install" }
+    ("${get} ${word}", "")
 }
+
+/// Where every version of Postgres is, also ones that a system does not pack.
+priv const PG_PAGE: str = "https://www.postgresql.org/download/"
+
+/// How to get a newer `pg_dump`. Only Homebrew has the newest under the usual name.
+priv fn newer_pg(from: Packs) -> str { if from is .Brew { "brew upgrade libpq" } else { PG_PAGE.clone() } }
 
 // ---- Programs
 
@@ -149,9 +176,9 @@ pub fn numbers_of(version: str) -> (u64, u64) {
 
 /// Picks the program for a server. `pg_dump` refuses servers newer than itself, and a much newer one writes
 /// things an older server does not know, so the closest one that is not older is best.
-pub fn pick_tool(name: str, tools: Vec<Tool>, server: str) -> Tool fails { Fault } {
-    let (from, page) = tool_from(name)
-    if tools.is_empty() { fail Fault { text: "${name} is not on this Mac", hint: if from.len() > 0 { from.clone() } else { page.clone() }, code: "missing" } }
+pub fn pick_tool(name: str, tools: Vec<Tool>, server: str, packs: Packs) -> Tool fails { Fault } {
+    let (from, page) = tool_from(name, packs)
+    if tools.is_empty() { fail Fault { text: "${name} is not on this ${MACHINE}", hint: if from.len() > 0 { from.clone() } else { page.clone() }, code: "missing" } }
     let (major, minor) = numbers_of(server)
     let strict = name == "pg_dump" || name == "pg_restore" || name == "psql"
     let closest = strict || name.starts_with("mysql")
@@ -165,7 +192,7 @@ pub fn pick_tool(name: str, tools: Vec<Tool>, server: str) -> Tool fails { Fault
     }
     let _ = minor
     if closest && best is .Some(b) { return b }
-    if strict { fail Fault { text: "${name} ${newest.version} is too old for this server", hint: from.replace("install", "upgrade"), code: "old" } }
+    if strict { fail Fault { text: "${name} ${newest.version} is too old for this server", hint: newer_pg(packs), code: "old" } }
     newest
 }
 
@@ -190,6 +217,7 @@ pub struct Door {
     password: str = ""
     /// Where a tunnel ends on this Mac. 0 is no tunnel.
     hop: u16 = 0
+    packs: Packs = .Brew
 }
 
 /// What somebody asked for.
@@ -224,11 +252,13 @@ pub fn my_value(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\""
 /// An argument of one of `sqlite3`'s own commands.
 pub fn lite_word(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")}\"" }
 
-/// Where the Mac keeps the certificates it trusts, as a file.
-priv const ROOTS: str = "/etc/ssl/cert.pem"
+/// Where the system keeps the certificates it trusts, as a file.
+priv fn Packs.roots(p: Packs) -> str {
+    match p { .Brew => "/etc/ssl/cert.pem", .Dnf => "/etc/pki/tls/certs/ca-bundle.crt", .Zypper => "/etc/ssl/ca-bundle.pem", _ => "/etc/ssl/certs/ca-certificates.crt" }
+}
 
 priv fn unnameable(tool: str) -> Fault {
-    Fault { text: "${tool} cannot check the server's name through an SSH tunnel", hint: "The certificate names the server, but the tunnel ends on this Mac. The tunnel itself is encrypted, so “Encrypted” without the check is enough here." }
+    Fault { text: "${tool} cannot check the server's name through an SSH tunnel", hint: "The certificate names the server, but the tunnel ends on this ${MACHINE}. The tunnel itself is encrypted, so “Encrypted” without the check is enough here." }
 }
 
 priv fn pg_run(d: Door, tool: str, base: str) -> Run {
@@ -252,9 +282,9 @@ priv fn my_run(d: Door, tool: str, maria: bool) -> Run fails { Fault } {
     let r = Run { tool: tool.clone() }
     let own = "[client]\npassword=${my_value(d.password)}\n"
     if maria {
-        own.push(match p.secure { .Off => "skip-ssl\n", .Try => "skip-ssl-verify-server-cert\n", .On => "ssl\nskip-ssl-verify-server-cert\n", .Check => "ssl\nssl-verify-server-cert\nssl-ca=${ROOTS}\n" })
+        own.push(match p.secure { .Off => "skip-ssl\n", .Try => "skip-ssl-verify-server-cert\n", .On => "ssl\nskip-ssl-verify-server-cert\n", .Check => "ssl\nssl-verify-server-cert\nssl-ca=${d.packs.roots()}\n" })
     } else {
-        own.push(match p.secure { .Off => "ssl-mode=DISABLED\n", .Try => "ssl-mode=PREFERRED\n", .On => "ssl-mode=REQUIRED\n", .Check => "ssl-mode=VERIFY_IDENTITY\nssl-ca=${ROOTS}\n" })
+        own.push(match p.secure { .Off => "ssl-mode=DISABLED\n", .Try => "ssl-mode=PREFERRED\n", .On => "ssl-mode=REQUIRED\n", .Check => "ssl-mode=VERIFY_IDENTITY\nssl-ca=${d.packs.roots()}\n" })
         // A password over plain text is protected by the server's own key, which has to be asked for.
         if !(p.secure is .Check) { own.push("get-server-public-key\n") }
     }
@@ -299,7 +329,7 @@ priv fn mssql_run(d: Door, tool: str, action: str, side: str, base: str) -> Run 
         .Check => { r.args.push("/${side}EncryptConnection:True"); if d.hop > 0 { r.args.push("/${side}HostNameInCertificate:${p.host}") } }
     }
     // The file it reads has no way to write a double quote.
-    if d.password.contains("\"") { fail Fault { text: "sqlpackage cannot take a password with a double quote", hint: "Not without showing it to every program on this Mac. Use a login with another password for this." } }
+    if d.password.contains("\"") { fail Fault { text: "sqlpackage cannot take a password with a double quote", hint: "Not without showing it to every program on this ${MACHINE}. Use a login with another password for this." } }
     r.args.push("@{room}/more.rsp")
     r.files.push(("more.rsp", "/${side}Password:\"${d.password}\"\n"))
     r.env = [("DOTNET_CLI_TELEMETRY_OPTOUT", "1"), ("DOTNET_NOLOGO", "1"), ("DACFX_TELEMETRY_OPTOUT", "true")]
@@ -422,7 +452,7 @@ pub fn plan_run(d: Door, ask: CopyAsk, tool: str, folder: str, to: str) -> Run f
             let r = Run { tool: tool.clone(), env: [("REDISCLI_AUTH", d.password.clone())] }
             r.args = ["-h", if d.hop > 0 { "127.0.0.1" } else { p.host.clone() }, "-p", "${if d.hop > 0 { d.hop } else { p.port }}", "--no-auth-warning"]
             if p.user.len() > 0 && d.password.len() > 0 { r.args.push("--user"); r.args.push(p.user.clone()) }
-            match p.secure { .Off | .Try => {}, .On => { r.args.push("--tls"); r.args.push("--insecure") }, .Check => { r.args.push("--tls"); r.args.push("--cacert"); r.args.push(ROOTS.clone()); r.args.push("--sni"); r.args.push(p.host.clone()) } }
+            match p.secure { .Off | .Try => {}, .On => { r.args.push("--tls"); r.args.push("--insecure") }, .Check => { r.args.push("--tls"); r.args.push("--cacert"); r.args.push(d.packs.roots()); r.args.push("--sni"); r.args.push(p.host.clone()) } }
             r.args.push("--rdb"); r.args.push(file)
             return r
         }
@@ -471,7 +501,7 @@ pub fn step_of(line: str) -> str {
 }
 
 /// The reason in what a program printed, in one line, and what to do about it when that is known.
-pub fn tool_fault(tool: str, said: str, code: u64) -> Fault {
+pub fn tool_fault(tool: str, said: str, code: u64, packs: Packs) -> Fault {
     let lines: Vec<str> = []
     for l in said.split("\n") { let t = l.trim(); if t.len() > 0 { lines.push(t.clone()) } }
     let best = ""
@@ -488,8 +518,8 @@ pub fn tool_fault(tool: str, said: str, code: u64) -> Fault {
     let f = Fault { text: if best.len() > 0 { best } else if code >= 512 { "${tool} was ended by the system" } else { "${tool} failed with code ${code & 255}" } }
     if low.contains("no space left") || low.contains("errcode: 28") || low.contains("errno 28") || low.contains("errno: 28") || low.contains("disk is full") || low.contains("disk full") { f.text = "The disk is full"; f.hint = "Make some room, or save to another disk." }
     else if low.contains("could not read from input file") || low.contains("unexpected end of file") || low.contains("unexpected eof") { f.text = "The file is cut short or damaged"; f.hint = "Use another copy of it, or make the backup again." }
-    else if low.contains("server version mismatch") { f.text = "${tool} is too old for this server"; f.hint = "brew upgrade libpq"; f.code = "old" }
-    else if low.contains("mysql_native_password' cannot be loaded") { f.hint = "brew install mysql-client@8.4"; f.code = "old" }
+    else if low.contains("server version mismatch") { f.text = "${tool} is too old for this server"; f.hint = newer_pg(packs); f.code = "old" }
+    else if low.contains("mysql_native_password' cannot be loaded") { f.hint = if packs is .Brew { "brew install mysql-client@8.4" } else { "https://dev.mysql.com/downloads/mysql/8.4.html" }; f.code = "old" }
     else if low.contains("password authentication failed") || low.contains("access denied for user") || low.contains("authentication failed") || low.contains("login failed for user") || low.contains("user name and password are not defined") || low.contains("wrongpass") || low.contains("noauth") { f.hint = "The server did not accept the user or the password." }
     else if low.contains("permission denied") || low.contains("command denied") { f.hint = "This user may not read everything. Use one that may, or choose only the tables it can see." }
     f
