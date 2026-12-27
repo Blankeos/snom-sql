@@ -388,7 +388,9 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
             let shown: ui.engine.FrameKind = if kind is .Idle && touched { .Paint } else { kind }
             // Telling the display that more is coming is what makes it keep time for a fade.
             let active = scene.wants_frame()
-            if !(shown is .Idle) { sh.encode(scene, shown); drawn += 1 }
+            // A step that had something to do has already written the picture.
+            if kind is .Idle && !(shown is .Idle) { sh.encode(scene, shown) }
+            if !(shown is .Idle) { drawn += 1 }
             if watching { if !(shown is .Idle) { let _ = sh.present_offscreen(mut scene, shown, active) } }
             else if !(shown is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) { let _ = sh.present(mut scene, shown, active) }
             if first && start.watch == "-" { std.sys.Stdio.write_out("first picture after ${(std.sys.Clock.now() - began) / 1_000_000} ms\n") ?? () }
