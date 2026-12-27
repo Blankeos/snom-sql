@@ -242,8 +242,12 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
     let near = ui.Id.none()
     // A long scroll by a script, and how long each picture of it took.
     let glide: u64 = 0
-    let slide: f32 = 0.0
+    let slide: (f32, f32) = (0.0, 0.0)
+    let stood: (f64, f64) = (0.0, 0.0)
     let took: Vec<u64> = []
+    // What a script timed: since when, and the longest the window was busy with one turn since then.
+    let timed: u64 = 0
+    let longest: u64 = 0
     // A script can have everything move as it would on a screen, and take sixty pictures of each second of it.
     let lively = false
     let film: u64 = 0
@@ -276,7 +280,17 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
 
         // A script plays the part of the person. In a real window it leaves the app open for one.
         let woke = std.sys.Clock.now()
-        if glide > 0 { scene.input(mut a, .Wheel { x: a.w * 0.6, y: a.h * 0.7, dy: slide, dx: 0.0, precise: true }); touched = true }
+        if glide > 0 {
+            // At an edge it turns round, so that every picture has something new in it.
+            if a.has_tab() {
+                let g: view Grid = a.sessions[a.here].tabs[a.sessions[a.here].tab].grid
+                if g.x == stood.0 { slide.0 = -slide.0 }
+                if g.y == stood.1 { slide.1 = -slide.1 }
+                stood = (g.x, g.y)
+            }
+            scene.input(mut a, .Wheel { x: a.w * 0.6, y: a.h * 0.7, dy: slide.1, dx: slide.0, precise: true })
+            touched = true
+        }
         if (watching || cue < start.script.len()) && glide == 0 && shot.len() == 0 && (rush || !((a.awaits() || a.map_unready()) && now < pause + 20 * SECOND)) && now >= pause {
             if cue >= start.script.len() { break }
             else {
@@ -302,7 +316,17 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
                     // At a place: x,y and how far.
                     "roll" => if cut_at(s.with, " ") is .Some((p, by)) { let (x, y) = point_of(p); let (dx, dy) = point_of(by); scene.input(mut a, .Wheel { x, y, dy, dx, precise: true }) }
                     "wheel" => { let (x, y) = point_of(s.with); scene.input(mut a, .Wheel { x: a.w * 0.6, y: a.h * 0.7, dy: y, dx: x, precise: true }) }
-                    "glide" => { let (n, dy) = point_of(s.with); glide = n.to_u64(); slide = dy; took = [] }
+                    // So many pictures, each scrolled this far from the one before: 300,0,40.
+                    "glide" => if cut_at(s.with, ",") is .Some((n, by)) { glide = whole(n) ?? 0; slide = point_of(by); stood = (-1.0, -1.0); took = [] }
+                    // Time since the last `clock`, under a name.
+                    "clock" => {
+                        if s.with.len() > 0 {
+                            let ran = if a.has_tab() { a.sessions[a.here].tabs[a.sessions[a.here].tab].took_ns } else { 0 }
+                            std.sys.Stdio.write_out("clock ${s.with} all=${(woke - timed) / 1000} busy=${longest / 1000} ran=${ran / 1000}\n") ?? ()
+                        }
+                        timed = std.sys.Clock.now()
+                        longest = 0
+                    }
                     "menu" => { a.hear_msg(menu_msg(std.num.parse_u64(s.with) ?? 0)); a.settle() }
                     // A press of the real window, which goes the way of a real one.
                     "press" => if !watching { let (x, y) = point_of(s.with); Shell.try_click(x.to_f64(), y.to_f64()) }
@@ -369,6 +393,7 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
             else if !(shown is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) { let _ = sh.present(mut scene, shown, active) }
             if first && start.watch == "-" { std.sys.Stdio.write_out("first picture after ${(std.sys.Clock.now() - began) / 1_000_000} ms\n") ?? () }
         }
+        if timed > 0 && woke > timed { longest = std.num.max<u64>(longest, std.sys.Clock.now() - woke) }
         if glide > 0 {
             took.push(std.sys.Clock.now() - woke)
             glide -= 1
@@ -376,7 +401,7 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
                 took.sort()
                 let all: u64 = 0
                 for t in took { all += t }
-                std.sys.Stdio.write_out("${took.len()} pictures: ${all / took.len() / 1000} µs each, ${took[took.len() / 2] / 1000} in the middle, ${took[took.len() * 99 / 100] / 1000} at the 99th, ${took[took.len() - 1] / 1000} at worst\n") ?? ()
+                std.sys.Stdio.write_out("${took.len()} pictures: ${all / took.len() / 1000} µs each, ${took[took.len() / 2] / 1000} in the middle, ${took[took.len() * 95 / 100] / 1000} at the 95th, ${took[took.len() * 99 / 100] / 1000} at the 99th, ${took[took.len() - 1] / 1000} at worst\n") ?? ()
             }
         }
         if film > 0 { let _ = sh.screenshot("${start.watch}/film-${10000 + film}.png"); film += 1 }
