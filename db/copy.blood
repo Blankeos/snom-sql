@@ -82,7 +82,8 @@ pub fn Source.statements(mut s: Source, mut hold: std.bytes.Bytes, e: Engine) ->
 /// Whether a table is part of this copy.
 priv fn CopyAsk.has(a: CopyAsk, schema: str, name: str) -> bool { a.tables.is_empty() || (a.tables.any { t => t.name == name && (t.schema == schema || t.schema.len() == 0) }) }
 
-/// Replaces the database's own name in front of its tables, so a copy can live under another one.
+/// Replaces the database's own name in front of its tables, so a copy can live under another one. CockroachDB
+/// also writes the schema, and only with both is it surely a database and not a table.
 pub fn rename_base(sql: str, from: str, to: str, e: Engine) -> str {
     if from == to || from.len() == 0 { return "${sql}" }
     let out = std.bytes.Bytes.new()
@@ -91,7 +92,7 @@ pub fn rename_base(sql: str, from: str, to: str, e: Engine) -> str {
         let p = all[i]
         let t = std.text.from_utf8_lossy(sql[p.at..p.end])
         let name = p.part is .Name | .Word | .Keyword && (t == from || p.part is .Name && t == e.ident(from))
-        let next = i + 1 < all.len() && sql[all[i + 1].at..all[i + 1].end] == "."
+        let next = i + 1 < all.len() && sql[all[i + 1].at..all[i + 1].end] == "." && (!(e is .Cockroach) || i + 3 < all.len() && sql[all[i + 3].at..all[i + 3].end] == ".")
         let keyspace = if i >= 2 { let w = "${sql[all[i - 2].at..all[i - 2].end]}"; std.text.eq_ignore_ascii_case(w, "keyspace") } else { false }
         if name && (next || keyspace) && !(i > 0 && sql[all[i - 1].at..all[i - 1].end] == ".") { out.push_str(e.ident(to)) } else { out.push_str(t) }
     }
@@ -124,7 +125,7 @@ pub fn Db.copy_in(mut d: Db, ask: CopyAsk, out: std.sync.Channel<Note>, mut t: T
     t.step.size = s.size
     let wrong: Option<Fault> = try {
         match ask.kind {
-            .LiteText | .CockText => d.text_in(mut s, out, mut t)?
+            .LiteText | .CockText => d.text_in(ask.head.base, mut s, out, mut t)?
             .CqlText => d.cql_in(ask, mut s, out, mut t)?
             .ClickTar => d.click_in(ask, mut s, out, mut t)?
             .RedisText => d.redis_in(mut s, out, mut t)?
@@ -143,7 +144,7 @@ priv fn stop_here() needs { Stop } fails { Fault } { if Stop.asked() { fail Faul
 priv fn Teller.wrote(mut t: Teller, s: Sink, out: std.sync.Channel<Note>) needs { std.sys.Clock } { t.step.bytes = s.bytes + s.buf.len(); t.tell(out, false) }
 
 /// Runs a text statement by statement.
-priv fn Db.text_in(mut d: Db, mut s: Source, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+priv fn Db.text_in(mut d: Db, base: str, mut s: Source, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
     let hold = std.bytes.Bytes.new()
     while true {
         let all = s.statements(mut hold, d.engine)?
@@ -158,7 +159,14 @@ priv fn Db.text_in(mut d: Db, mut s: Source, out: std.sync.Channel<Note>, mut t:
                 if some.len() > 200_000 { d.hrana[0].many("BEGIN;\n${some}COMMIT;")?; some = ""; stop_here()? }
             }
             if some.len() > 0 { d.hrana[0].many("BEGIN;\n${some}COMMIT;")? }
-        } else { for x in all { let _ = d.run(x, [], 0)?; stop_here()? } }
+        } else {
+            for x in all {
+                // Rows are never touched, only what makes things.
+                let sql = if d.engine is .Cockroach && !x.starts_with("INSERT ") { rename_base(x, base, d.home, d.engine) } else { x.clone() }
+                let _ = d.run(sql, [], 0)?
+                stop_here()?
+            }
+        }
         t.step.bytes = s.at
         t.tell(out, false)
     }
@@ -270,7 +278,7 @@ priv fn Db.cock_out(mut d: Db, ask: CopyAsk, mut s: Sink, out: std.sync.Channel<
                         for k in 0..cols.len() {
                             if k > 0 { s.put(", ")? }
                             let cell = r.rows.cell(i, k)
-                            s.put(match r.rows.kind(i, k) { NULL => "NULL", BYTES => "x'${cell[2..]}'", _ => if types[k].starts_with("bit") || types[k].starts_with("varbit") { "B'${cell}'" } else { cock_text(cell) } })?
+                            s.put(match r.rows.kind(i, k) { NULL => "NULL", BYTES => "x'${cell[2..]}'", NUMBER if cell.len() > 0 && cell.byte(cell.len() - 1) <= '9' => cell.clone(), _ => if types[k].starts_with("bit") || types[k].starts_with("varbit") { "B'${cell}'" } else { cock_text(cell) } })?
                         }
                         s.put(if i + 1 < n { "),\n" } else { ");\n" })?
                     }

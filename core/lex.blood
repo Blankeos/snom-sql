@@ -99,7 +99,9 @@ pub fn lex(text: str, engine: Engine) -> Vec<Piece> {
             i = note_end(b, i)
             part = .Note
         } else if c == '\'' {
-            i = quoted_end(b, i, '\'', slashes || speech is .Mongo)
+            // `e'…'` is the one place where these take a backslash.
+            let e_text = speech is .Pg | .Duck && i > 0 && (b[i - 1] == 'e' || b[i - 1] == 'E') && (i == 1 || !(letter(b[i - 2]) || digit(b[i - 2])))
+            i = quoted_end(b, i, '\'', slashes || speech is .Mongo || e_text)
             part = .Text
         } else if c == '"' {
             i = quoted_end(b, i, '"', slashes || speech is .Mongo)

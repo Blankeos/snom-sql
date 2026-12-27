@@ -3,7 +3,7 @@
 
     scripts/try-copies postgres mysql …      SNOM_TOOLS=dir:dir puts other tools in front
 """
-import hashlib, os, pathlib, re, shutil, signal, subprocess, sys, tempfile, time
+import os, pathlib, re, shutil, signal, subprocess, sys, tempfile, time
 
 root = pathlib.Path(__file__).resolve().parent.parent
 binary = os.environ.get("SNOM_BIN", str(root / "build/dev"))
@@ -45,15 +45,16 @@ snom = Snom()
 class Server:
     """A container of our own, gone at the end whatever happens."""
 
-    def __init__(self, image, port, *args, ready, env=(), mem="700m", more=()):
+    def __init__(self, image, port, *args, ready, env=(), mem="700m", more=(), wait=70):
         self.name = f"snom-copies-{os.getpid()}"
         sh("docker", "run", "-d", "--name", self.name, "-m", mem, "-p", f"127.0.0.1:{PORT}:{port}", *[x for v in env for x in ("-e", v)], *more, image, *args, wait=300)
-        self.ready = ready
+        self.ready, self.wait = ready, wait
 
     def __enter__(self):
-        end = time.time() + 70
+        end = time.time() + self.wait
         while time.time() < end:
-            if subprocess.run(["docker", "exec", self.name, "sh", "-c", self.ready], capture_output=True).returncode == 0: return self
+            if self.ready == "true" or subprocess.run(["docker", "exec", self.name, "sh", "-c", self.ready], capture_output=True).returncode == 0: return self
+            if not sh("docker", "ps", "-q", "-f", f"name={self.name}"): break
             time.sleep(0.5)
         said = subprocess.run(["docker", "logs", "--tail", "20", self.name], capture_output=True, text=True)
         self.__exit__()
@@ -300,6 +301,204 @@ def redis(image="redis:7-alpine"):
         ok("snapshot: restore is explained", not snom("--restore", url(2), r, "2"), snom.said)
         print("     " + snom.said.strip()[:300])
         refusals(url(2), url(2).replace(enc, "wrong"), f, "redis")
+
+
+def cockroach():
+    with Server("cockroachdb/cockroach:latest-v25.4", 26257, "start-single-node", "--insecure", "--store=type=mem,size=700m", "--cache=64MiB", ready="cockroach sql --insecure -e 'SELECT 1'", mem="1700m") as s:
+        sql = lambda d, text: s.run("cockroach", "sql", "--insecure", "-d", d, "--format=tsv", text=text.rstrip().rstrip(";") + ";\n")
+        sql("defaultdb", 'CREATE DATABASE "sh-op"')
+        sql("sh-op", data("cock.sql"))
+        url = f"cockroachdb://root@127.0.0.1:{PORT}/sh-op?sslmode=disable"
+        def finger(d):
+            out = sql(d, "SHOW CREATE ALL TYPES; SHOW CREATE ALL SCHEMAS; SHOW CREATE ALL TABLES; SELECT create_statement FROM crdb_internal.create_function_statements WHERE database_name=current_database() ORDER BY 1; SELECT last_value FROM ids")
+            for t in ("people", "kids", '"odd.""ta ble"', "more.deep", "nokey", "v"): out += t + sql(d, f"SELECT to_json(t)::string, md5(t::string) FROM (SELECT * FROM {t}) t ORDER BY 1")
+            return out.replace('""' + d + '"".', "X.").replace(d + ".", "X.")
+        f = there_and_back("text", url, "sh-op", finger, "sql")
+        ok("into one that is full: refused", not snom("--restore", url, f, "new_one", "replace") and "needs an empty" in snom.said, snom.said[-300:])
+        ok("structure", snom("--backup", url, top / "bare.sql", "structure") and snom("--restore", url, top / "bare.sql", "bare") and "\n0\n" in sql("bare", "SELECT count(*) FROM people"), snom.said[-300:])
+        g = top / "some.sql"
+        ok("chosen tables", snom("--backup", url, g, "only=people,odd.\"ta ble") and snom("--restore", url, g, "chosen"), snom.said[-500:])
+        ok("what a failed restore made is gone", not cut(url, f, "sql") and "cut_one" not in sql("defaultdb", "SHOW DATABASES"), snom.said[-300:])
+        ok("the server is gone: said", not snom("--backup", url.replace(str(PORT), "56399"), top / "x.sql") and not (top / "x.sql").exists(), snom.said)
+        ok("a full disk", full_disk(url, "sql"), snom.said[-300:])
+        tidy()
+
+
+def full_disk(url, ext, *how):
+    small = disk()
+    right = not snom("--backup", url, small / f"x.{ext}", *how) and "disk is full" in snom.said.lower() and not (small / f"x.{ext}").exists()
+    tidy(small)
+    subprocess.run(["hdiutil", "detach", "-force", str(small)], capture_output=True)
+    return right
+
+
+def clickhouse():
+    pw, enc = "p:a s'\"w", "p%3Aa%20s%27%22w"
+    with Server("clickhouse/clickhouse-server:latest", 8123, ready="clickhouse-client --user me --password 'p:a s'\\''\"w' -q 'SELECT 1'", env=["CLICKHOUSE_USER=me", f"CLICKHOUSE_PASSWORD={pw}", "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1"], mem="1500m", more=("--ulimit", "nofile=65536:65536")) as s:
+        sql = lambda d, text: s.run("clickhouse-client", "--user", "me", "--password", pw, "-d", d, "--multiquery", text=text)
+        sql("default", "CREATE DATABASE `sh-op`")
+        sql("sh-op", data("click.sql"))
+        url = f"clickhouse://me:{enc}@127.0.0.1:{PORT}/sh-op"
+        def finger(d):
+            names = sql(d, "SELECT name FROM system.tables WHERE database=currentDatabase() AND name NOT LIKE '.inner%' ORDER BY 1 FORMAT TSVRaw").split("\n")[:-1]
+            out = sql(d, "SELECT name, engine, create_table_query FROM system.tables WHERE database=currentDatabase() AND name NOT LIKE '.inner%' ORDER BY 1 FORMAT TSVRaw")
+            for n in names: out += n + sql(d, f"SELECT count(), sum(cityHash64(*)) FROM `{n}`".replace("cityHash64(*)", "sipHash64(toString(tuple(*)))"))
+            return out.replace("`" + d + "`", "X").replace(d + ".", "X.").replace("'" + d + "'", "X")
+        f = there_and_back("tar", url, "sh-op", finger, "tar", into="new one")
+        ok("a tar others can read", "structure.sql" in sh("tar", "tf", str(f)) and "CREATE TABLE" in sh("tar", "xOf", str(f), "structure.sql"))
+        ok("into one that is full: refused", not snom("--restore", url, f, "new one", "replace") and "needs an empty" in snom.said, snom.said[-300:])
+        ok("structure", snom("--backup", url, top / "bare.tar", "structure") and snom("--restore", url, top / "bare.tar", "bare") and sql("bare", "SELECT count() FROM people").strip() == "0", snom.said[-300:])
+        g = top / "some.tar"
+        ok("chosen tables", snom("--backup", url, g, "only=people,odd.`ta ble") and snom("--restore", url, g, "chosen") and sorted(sql("chosen", "SHOW TABLES FORMAT TSVRaw").split("\n")[:-1]) == ["odd.`ta ble", "people"], snom.said[-500:])
+        refusals(url, url.replace(enc, "wrong"), f, "tar")
+        ok("what a failed restore made is gone", "cut_one" not in sql("default", "SHOW DATABASES"))
+
+
+def libsql():
+    with Server("ghcr.io/tursodatabase/libsql-server:latest", 8080, ready="true", mem="400m") as s:
+        url = f"libsql://127.0.0.1:{PORT}?tls=0"
+        import json, urllib.request
+        def pipe(*sql, port=PORT):
+            body = {"requests": [{"type": "sequence", "sql": q} for q in sql[:-1]] + [{"type": "execute", "stmt": {"sql": sql[-1]}}]}
+            for _ in range(40):
+                try: return [r for r in json.load(urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/v2/pipeline", json.dumps(body).encode(), {"Content-Type": "application/json"}), timeout=20))["results"]]
+                except (ConnectionError, OSError) as e: why = e; time.sleep(0.3)
+            raise why
+        said = pipe(data("lite.sql").replace("PRAGMA user_version = 7;\n", ""), "UPDATE people SET f = 9e999 WHERE id = 3")
+        if any(r["type"] == "error" for r in said): raise SystemExit(said)
+        f = top / "a.sql"
+        ok("text: backup", snom("--backup", url, f), snom.said[-500:])
+        sh("sqlite3", str(top / "twin.db"), text=f.read_text())
+        want = sh("sqlite3", str(top / "want.db"), text=data("lite.sql") + "UPDATE people SET f=9e999 WHERE id=3;\n.dump")
+        got = sh("sqlite3", str(top / "twin.db"), ".dump")
+        ok("text: sqlite3 reads the same from it", got == want and len(got) > 10000, first_difference(want, got))
+        ok("into one that is full: refused", not snom("--restore", url, f, "", "replace") and "needs an empty" in snom.said, snom.said[-300:])
+        ok("chosen tables", snom("--backup", url, top / "some.sql", "only=people") and "kids" not in (top / "some.sql").read_text(), snom.said[-300:])
+    with Server("ghcr.io/tursodatabase/libsql-server:latest", 8080, ready="true", mem="400m") as s:
+        pipe("SELECT 1")
+        ok("text: restore into an empty one", snom("--restore", url, f), snom.said[-500:])
+        g = top / "b.sql"
+        ok("text: the same", snom("--backup", url, g) and g.read_text() == f.read_text(), snom.said[-300:] + first_difference(f.read_text(), g.read_text() if g.exists() else ""))
+        ok("a full disk", full_disk(url, "sql"), snom.said[-300:])
+        tidy()
+
+
+def surreal():
+    enc = "p%3Aa%20s%27%22w"
+    with Server("surrealdb/surrealdb:v3", 8000, "start", "--user", "root", "--pass", "p:a s'\"w", "memory", ready="true", mem="600m") as s:
+        import base64, json, urllib.request
+        def sql(d, text):
+            head = {"Accept": "application/json", "Authorization": "Basic " + base64.b64encode(b"root:p:a s'\"w").decode(), "Surreal-NS": "shop", "Surreal-DB": d}
+            for _ in range(40):
+                try: said = json.load(urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{PORT}/sql", text.encode(), head), timeout=20)); break
+                except urllib.error.HTTPError as e: raise SystemExit(e.read())
+                except (ConnectionError, OSError): time.sleep(0.3)
+            for r in said:
+                if r["status"] != "OK": print("     " + str(r)[:300])
+            return "\n".join(json.dumps(r["result"], sort_keys=True) for r in said)
+        sql("main", "DEFINE NAMESPACE IF NOT EXISTS shop; DEFINE DATABASE IF NOT EXISTS main;")
+        said = sql("main", data("surreal.surql"))
+        url = f"surrealdb://root:{enc}@127.0.0.1:{PORT}/shop/main?tls=0"
+        finger = lambda d: sql(d, "INFO FOR DB; INFO FOR TABLE people; SELECT * FROM people ORDER BY id; SELECT * FROM kids ORDER BY id; SELECT * FROM knows ORDER BY id; SELECT * FROM `odd ta-ble`;")
+        f = there_and_back("surql", url, "main", lambda d: finger(d.split("/")[-1]), "surql", into="shop/new_one")
+        ok("into one that is full: refused", not snom("--restore", url, f, "shop/new_one", "replace") and "needs an empty" in snom.said, snom.said[-300:])
+        ok("structure", snom("--backup", url, top / "bare.surql", "structure") and "INSERT" not in (top / "bare.surql").read_text(), snom.said[-300:])
+        ok("chosen tables", snom("--backup", url, top / "some.surql", "only=kids") and "INSERT [ { id: people" not in (top / "some.surql").read_text(), snom.said[-300:])
+        ok("wrong password: refused", not snom("--backup", url.replace(enc, "wrong"), top / "no.surql") and not (top / "no.surql").exists(), snom.said)
+        ok("a full disk", full_disk(url, "surql"), snom.said[-300:])
+        ok("a file that is cut short: refused", not cut2(url, f, "surql", "shop/cut_one"), snom.said[-300:])
+        tidy()
+
+
+def cut2(url, f, ext, into):
+    b = f.read_bytes(); g = top / f"cut.{ext}"; g.write_bytes(b[:len(b) * 2 // 3])
+    return snom("--restore", url, g, into)
+
+
+def dynamo():
+    import json, urllib.request
+    where = {}
+    def call(what, **body):
+        head = {"X-Amz-Target": "DynamoDB_20120810." + what, "Content-Type": "application/x-amz-json-1.0", "Authorization": "AWS4-HMAC-SHA256 Credential=me/20260101/us-east-1/dynamodb/aws4_request, SignedHeaders=host, Signature=x", "X-Amz-Date": "20260101T000000Z"}
+        for _ in range(60):
+            try: return json.load(urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{PORT}/", json.dumps(body).encode(), head), timeout=20))
+            except urllib.error.HTTPError as e: raise SystemExit(e.read())
+            except (ConnectionError, OSError) as e: why = e; time.sleep(0.5)
+        raise why
+    def finger():
+        out = []
+        for t in call("ListTables")["TableNames"]:
+            d = call("DescribeTable", TableName=t)["Table"]
+            out.append(json.dumps([t, d["KeySchema"], sorted(map(str, d["AttributeDefinitions"])), d.get("BillingModeSummary", {}).get("BillingMode"), [(i["IndexName"], i["KeySchema"], i["Projection"]) for k in ("GlobalSecondaryIndexes", "LocalSecondaryIndexes") for i in d.get(k, [])], call("DescribeTimeToLive", TableName=t)["TimeToLiveDescription"]], sort_keys=True))
+            items, more = [], {}
+            while True:
+                r = call("Scan", TableName=t, **more); items += r["Items"]
+                if "LastEvaluatedKey" not in r: break
+                more = {"ExclusiveStartKey": r["LastEvaluatedKey"]}
+            out += sorted(json.dumps(i, sort_keys=True) for i in items)
+        return "\n".join(out)
+    url = f"dynamodb://me:secret@127.0.0.1:{PORT}/us-east-1?tls=0"
+    args = ("amazon/dynamodb-local:latest", 8000, "-jar", "DynamoDBLocal.jar", "-inMemory", "-sharedDb")
+    f = top / "a.jsonl"
+    with Server(*args, ready="true", mem="600m") as s:
+        call("CreateTable", TableName="people", AttributeDefinitions=[{"AttributeName": n, "AttributeType": t} for n, t in (("id", "N"), ("at", "S"), ("name", "S"))], KeySchema=[{"AttributeName": "id", "KeyType": "HASH"}, {"AttributeName": "at", "KeyType": "RANGE"}], BillingMode="PAY_PER_REQUEST", GlobalSecondaryIndexes=[{"IndexName": "by.name", "KeySchema": [{"AttributeName": "name", "KeyType": "HASH"}], "Projection": {"ProjectionType": "INCLUDE", "NonKeyAttributes": ["big"]}}], LocalSecondaryIndexes=[{"IndexName": "local", "KeySchema": [{"AttributeName": "id", "KeyType": "HASH"}, {"AttributeName": "name", "KeyType": "RANGE"}], "Projection": {"ProjectionType": "ALL"}}])
+        call("CreateTable", TableName="b_in", AttributeDefinitions=[{"AttributeName": "k", "AttributeType": "B"}], KeySchema=[{"AttributeName": "k", "KeyType": "HASH"}], ProvisionedThroughput={"ReadCapacityUnits": 3, "WriteCapacityUnits": 2})
+        call("UpdateTimeToLive", TableName="people", TimeToLiveSpecification={"Enabled": True, "AttributeName": "gone"})
+        call("PutItem", TableName="people", Item={"id": {"N": "12345678901234567890123456789012345678"}, "at": {"S": "Ünïcödé 🐘 \"\n"}, "name": {"S": "x"}, "n": {"NULL": True}, "l": {"L": [{"M": {"a": {"BOOL": False}}}]}, "ss": {"SS": ["a", "b"]}, "bs": {"BS": ["AAE="]}, "b": {"B": "/wA="}, "ns": {"NS": ["1", "1E-130"]}, "e": {"S": ""}})
+        call("PutItem", TableName="b_in", Item={"k": {"B": "AP8="}})
+        for k in range(0, 1500, 25): call("BatchWriteItem", RequestItems={"people": [{"PutRequest": {"Item": {"id": {"N": str(i)}, "at": {"S": "t"}, "name": {"S": "n" * 900}, "big": {"N": str(i)}}}} for i in range(k, k + 25)]})
+        want = finger()
+        ok("items: backup", snom("--backup", url, f), snom.said[-500:])
+        ok("into one that has the tables: refused, and nothing gone", not snom("--restore", url, f) and "already" in snom.said and finger() == want, snom.said[-300:])
+        ok("chosen tables", snom("--backup", url, top / "some.jsonl", "only=b_in") and "people" not in (top / "some.jsonl").read_text(), snom.said[-300:])
+        ok("a full disk", full_disk(url, "jsonl"), snom.said[-300:])
+    with Server(*args, ready="true", mem="600m") as s:
+        call("ListTables")
+        ok("a file that is cut short: refused", not cut(url, f, "jsonl") and not call("ListTables")["TableNames"], snom.said[-300:])
+        ok("items: restore into an empty one", snom("--restore", url, f), snom.said[-500:])
+        got = finger()
+        ok("items: the same", got == want and len(want) > 10000, first_difference(want, got))
+        tidy()
+
+
+def cassandra(image="cassandra:5.0", more=("-e", "MAX_HEAP_SIZE=512M", "-e", "HEAP_NEWSIZE=128M"), args=(), engine="cassandra", version="5"):
+    with Server(image, 9042, *args, ready="cqlsh -e 'DESCRIBE KEYSPACES'", mem="1800m", more=more, wait=170) as s:
+        cql = lambda text: s.run("cqlsh", text=text)
+        cql(data("cassandra.cql"))
+        url = f"{engine}://127.0.0.1:{PORT}/shop"
+        def finger(d):
+            out = cql(f"DESCRIBE KEYSPACE {d}")
+            for t in ("people", '"Odd"', "hits", "nested", "v"): out += t + "\n".join(sorted(cql(f"PAGING OFF; SELECT JSON * FROM {d}.{t}" if t != "hits" else f"SELECT * FROM {d}.hits").split("\n")))
+            return out.replace(d + ".", "X.").replace("KEYSPACE " + d, "KEYSPACE X")
+        f = there_and_back("text", url, "shop", finger, "cql")
+        ok("into one that is full: refused", not snom("--restore", url, f, "new_one", "replace") and "needs an empty" in snom.said, snom.said[-300:])
+        ok("chosen tables", snom("--backup", url, top / "some.cql", "only=people") and snom("--restore", url, top / "some.cql", "chosen") and "hits" not in cql("DESCRIBE KEYSPACE chosen"), snom.said[-300:])
+        ok("a file that is cut short: refused", not cut(url, f, "cql"), snom.said[-300:])
+        ok("what a failed restore made is gone", "cut_one" not in cql("DESCRIBE KEYSPACES"))
+        ok("a full disk", full_disk(url, "cql"), snom.said[-300:])
+        tidy()
+
+
+def firebird():
+    pw, enc = "p:a s'w", "p%3Aa%20s%27w"
+    with Server("firebirdsql/firebird:5", 3050, ready="test -f /var/lib/firebird/data/shop.fdb && sleep 1", env=[f"FIREBIRD_ROOT_PASSWORD=start", "FIREBIRD_DATABASE=shop.fdb", "FIREBIRD_DATABASE_DEFAULT_CHARSET=UTF8"], mem="500m") as s:
+        at = "/var/lib/firebird/data/"
+        isql = lambda d, text, pw=pw: s.run("isql", "-q", "-ch", "UTF8", "-u", "SYSDBA", "-p", pw, "127.0.0.1:" + at + d, text=text)
+        isql("shop.fdb", "ALTER USER SYSDBA SET PASSWORD 'p:a s''w'; COMMIT;", "start")
+        isql("shop.fdb", data("fire.sql"))
+        url = f"firebird://SYSDBA:{enc}@127.0.0.1:{PORT}/{at}shop.fdb"
+        def finger(d):
+            out = s.run("isql", "-x", "-ch", "UTF8", "-u", "SYSDBA", "-p", pw, "127.0.0.1:" + at + d).replace(d, "X")
+            return out + isql(d, "SET LIST ON; SET BLOB ALL; SELECT * FROM PEOPLE ORDER BY ID; SELECT * FROM KIDS ORDER BY ID; SELECT * FROM \"odd ta\"\"ble\"; SELECT * FROM V ORDER BY 1; SELECT GEN_ID(IDS, 0) FROM RDB$DATABASE;")
+        f = there_and_back("gbak", url, "shop.fdb", lambda d: finger(d.split("/")[-1]), "fbk", into=at + "new one.fdb")
+        ok("into one that is there: refused", not snom("--restore", url, f, at + "new one.fdb", "replace") and finger("shop.fdb") == finger("new one.fdb"), snom.said[-300:])
+        print("     " + " | ".join(snom.said.strip().split("\n")[-3:])[:300])
+        ok("structure", snom("--backup", url, top / "bare.fbk", "structure") and snom("--restore", url, top / "bare.fbk", at + "bare.fdb") and "0" in isql("bare.fdb", "SELECT count(*) FROM PEOPLE;"), snom.said[-300:])
+        ok("wrong password: refused", not snom("--backup", url.replace(enc, "wrong"), top / "no.fbk") and not (top / "no.fbk").exists(), snom.said)
+        ok("a file that is cut short: refused", not cut2(url, f, "fbk", at + "cut.fdb"), snom.said[-300:])
+        ok("what a failed restore made is gone", "cut.fdb" not in s.run("ls", at), s.run("ls", at))
+        ok("a full disk", full_disk(url, "fbk"), snom.said[-300:])
+        tidy()
 
 
 if __name__ == "__main__":

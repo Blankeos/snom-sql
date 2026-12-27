@@ -1,0 +1,13 @@
+DEFINE TABLE people SCHEMAFULL;
+DEFINE FIELD name ON people TYPE option<string>;
+DEFINE FIELD big ON people TYPE option<decimal>;
+DEFINE FIELD b ON people TYPE option<bytes>;
+DEFINE FIELD at ON people TYPE option<datetime>;
+DEFINE FIELD more ON people TYPE option<object> FLEXIBLE;
+DEFINE INDEX low ON people FIELDS name;
+DEFINE FUNCTION fn::twice($i: int) { RETURN $i * 2; };
+CREATE people:1 SET name = "Ünïcödé 🐘 '\"\\", big = 1234567890.12345678901234567890dec, b = <bytes>"ab", at = d"2026-01-01T00:00:00.123456Z", more = { a: [1, NULL, { b: 1h }] };
+CREATE people:⟨odd id⟩ SET name = NONE;
+CREATE |kids:1..300| SET who = people:1, u = u"00000000-0000-0000-0000-000000000001";
+RELATE people:1->knows->people:⟨odd id⟩ SET since = 3;
+CREATE `odd ta-ble`:1 SET `a b` = 1;

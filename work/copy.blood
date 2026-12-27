@@ -218,7 +218,9 @@ pub fn Seat.backup(mut s: Seat, ask: CopyAsk, tool: str, room: str, out: std.syn
             t.step.total = 0
             for x in things { if x.sort is .Table | .Collection && !(ask.rest.any { r => r.name == x.name && r.schema == x.schema }) { t.step.total += 1 } }
         } else { t.step.total = 0 }
-        run_tool(plan_run(d, ask, tool, folder, part)?, std.path.file_name(tool) ?? tool.clone(), room, file, out, mut t)?
+        try { run_tool(plan_run(d, ask, tool, folder, part)?, std.path.file_name(tool) ?? tool.clone(), room, file, out, mut t)? }
+        // Not every program says that the disk was the reason.
+        catch { f => { if f.text != "Stopped" { has_room(folder)? }; fail f } }
         if ask.kind is .LiteText && ask.part is .Both { lite_whole(file)? }
         if ask.kind is .LiteText && !(ask.part is .Rows) {
             // Some numbers it writes it cannot read again, so this is the only way to know. An empty name is a database that is thrown away.
@@ -376,6 +378,7 @@ pub fn Seat.restore(mut s: Seat, ask: CopyAsk, tool: str, sure: bool, room: str,
     let fire = e is .Firebird
     // An account holds the tables of many. Only the file's own matter there, and those are looked at later.
     let there: Option<u64> = if fire { .None } else if e is .Dynamo { .Some(0) } else { s.holds(ask.into)? }
+    if fire && s.fire_there(ask.into) { fail Fault { text: "There is a database at that place already", hint: ask.into.clone() } }
     let full = ask.clone()
     if there is .Some(n) && n > 0 {
         if !ask.kind.replaces() { fail Fault { text: "${ask.into} already holds ${n} ${if n == 1 { "thing" } else { "things" }}", hint: if e.traits().databases { "This kind of file needs an empty database. Give it another name." } else { "This kind of file needs an empty one. Connect to that, then restore." } } }
@@ -397,7 +400,7 @@ pub fn Seat.restore(mut s: Seat, ask: CopyAsk, tool: str, sure: bool, room: str,
         g => {
             let f = needs_tables(g, e)
             // What was made for this goes again. It was empty a moment ago and nobody else knows of it.
-            let left = there is .None && !(try { provide { Stop.Never, Way.Tunnel(port) } { s.fresh_db()?; s.db[0].drop_database(ask.into, made)? } } catch { Fault { .. } => false })
+            let left = there is .None && !f.text.contains("already exists") && !(try { provide { Stop.Never, Way.Tunnel(port) } { if fire { s.fire_drop(ask.into)? } else { s.fresh_db()?; s.db[0].drop_database(ask.into, made)? } } } catch { Fault { .. } => false })
             if left { f.hint = "${f.hint}${if f.hint.len() > 0 { "\n" } else { "" }}${ask.into} may be left half filled." }
             else if own && !(e is .Dynamo) && there is .Some(_) && f.text != "Stopped" { f.hint = "${f.hint}${if f.hint.len() > 0 { "\n" } else { "" }}Some of it may be restored already." }
             else if there is .Some(n) && n > 0 && !(ask.kind is .PgDump) { f.hint = "${f.hint}${if f.hint.len() > 0 { "\n" } else { "" }}Some of ${ask.into} may be replaced already." }
@@ -406,6 +409,27 @@ pub fn Seat.restore(mut s: Seat, ask: CopyAsk, tool: str, sure: bool, room: str,
     }
     end.bytes = file_size(ask.path)
     false
+}
+
+/// Whether a Firebird server has a database at a path.
+priv fn Seat.fire_there(mut s: Seat, into: str) -> bool needs { Tools, Stop } {
+    let .Some(p) = s.profile else { return false }
+    let q = p.clone()
+    q.database = into.clone()
+    let port: u16 = if s.hop.is_empty() { 0 } else { s.hop[0].port }
+    try { provide { Way.Tunnel(port) } { let d = Db.open(q, s.password)?; d.close() }; true } catch { Fault { .. } => false }
+}
+
+/// A database that a restore left half filled goes, from inside itself.
+priv fn Seat.fire_drop(mut s: Seat, into: str) -> bool needs { Tools, Stop, Way } fails { Fault } {
+    let .Some(p) = s.profile else { return false }
+    let q = p.clone()
+    q.database = into.clone()
+    let d = Db.open(q, s.password)?
+    let wrong: Option<Fault> = try { d.fire[0].drop_all()?; .None } catch { f => .Some(f) }
+    d.close()
+    if wrong is .Some(f) { fail f }
+    true
 }
 
 /// Restores over the app's own connection, to the database that is to be filled.

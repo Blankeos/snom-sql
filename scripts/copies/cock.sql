@@ -1,0 +1,17 @@
+CREATE SCHEMA more;
+CREATE SEQUENCE ids START 5;
+SELECT nextval('ids'), nextval('ids');
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'it''s');
+CREATE TABLE people(id INT PRIMARY KEY, name STRING, big DECIMAL(60,20), b BYTES, j JSONB, m mood, ts TIMESTAMPTZ, l INT[], st STRING[], u UUID, f FLOAT8, iv INTERVAL, ip INET, bits BIT(4), low STRING AS (lower(name)) STORED, INDEX byname (name) STORING (big), UNIQUE (u), CHECK (id > 0));
+INSERT INTO people(id,name,big,b,j,m,ts,l,st,u,f,iv,ip,bits) VALUES (1, e'Ünïcödé 🐘 \'"\\ \n\t', 1234567890123456789012345678901234567890.01234567890123456789, x'00ff270a', '{"a":[1,null,"é\\n"]}', 'it''s', '2026-01-01 00:00:00.123456+08', ARRAY[1,NULL], ARRAY['a,"b"',NULL,''], '00000000-0000-0000-0000-000000000001', 'NaN', '1 day 02:00:00', '10.0.0.1/8', B'1010'), (2,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,1e-300,NULL,NULL,NULL), (3,'','0','','null',NULL,'infinity',ARRAY[],ARRAY[],NULL,'-Infinity',NULL,NULL,NULL);
+INSERT INTO people(id, name) SELECT i, 'n' || i::string FROM generate_series(4, 1800) g(i);
+CREATE TABLE kids(id INT DEFAULT nextval('ids') PRIMARY KEY, who INT REFERENCES people(id) ON DELETE CASCADE, me INT REFERENCES kids(id));
+INSERT INTO kids(who) SELECT id FROM people LIMIT 100;
+CREATE TABLE "odd.""ta ble"("a b" INT, "select" STRING);
+INSERT INTO "odd.""ta ble" VALUES (1, 'x'), (NULL, NULL);
+CREATE TABLE more.deep(x INT PRIMARY KEY);
+INSERT INTO more.deep VALUES (7);
+CREATE TABLE nokey(x INT);
+INSERT INTO nokey VALUES (1), (1);
+CREATE VIEW v AS SELECT p.name, k.id FROM people p JOIN kids k ON k.who = p.id;
+CREATE FUNCTION twice(i INT) RETURNS INT LANGUAGE SQL AS $$ SELECT i * 2 $$;
