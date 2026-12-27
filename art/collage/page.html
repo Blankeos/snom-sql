@@ -17,6 +17,10 @@
   .logos b { font: 600 32px/36px system-ui, "SF Pro Display", sans-serif; color: #12181F }
   .others { margin-top: 18px; font-size: 17px }
 
+  .map { height: 420px }
+  .map .shot { left: 330px; top: 28px; right: 0; bottom: 0; border-radius: 12px 0 0 0; background-image: url(shots/map.png); background-size: 892px; background-position: -222px -36px }
+  .map p { width: 250px }
+
   .json, .ask { height: 440px }
   .json .shot { left: 30px; top: 118px; right: 0; bottom: 0; border-radius: 12px 0 0 0; background-image: url(shots/json.png); background-size: 1344px; background-position: -986px -170px }
   .ask .shot { left: 30px; top: 118px; right: 0; bottom: 0; border-radius: 12px 0 0 0; background-image: url(shots/ask.png); background-size: 554px; background-position: 0 -53px }
@@ -35,6 +39,7 @@
     <div class="logos">{{logos}}</div>
     <p class="others">{{others}}</p>
   </section>
+  {{map}}
   <section class="json"><h2>{{json_title}}</h2><p>{{json_line}}</p><div class="shot"></div></section>
   <section class="ask"><h2>Ask the AI you already have</h2><p>It suggests. You accept. It never runs anything.</p><div class="shot"></div></section>
   <div class="stack">
