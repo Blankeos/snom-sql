@@ -1,0 +1,164 @@
+/// What a file is, read from its first bytes. Names lie and endings get lost, so they are not asked.
+namespace snom
+
+@derive(Eq, Show)
+pub struct FileHead {
+    kind: Kind = .None
+    /// The database it was made from, when it says so.
+    base: str = ""
+    /// The program that wrote it, with its version.
+    maker: str = ""
+    /// Packed with gzip as a whole.
+    packed: bool = false
+    /// `pg_dump` locks its text files with this word.
+    key: str = ""
+    /// It makes or picks a database by itself.
+    picks: bool = false
+}
+
+/// How much of a file is looked at.
+pub const HEAD_MOST: u64 = 262_144
+
+priv fn starts(b: [u8], mark: str) -> bool {
+    if b.len() < mark.len() { return false }
+    for i in 0..mark.len() { if b[i] != mark.byte(i) { return false } }
+    true
+}
+
+/// Where `mark` first stands in these bytes.
+pub fn place_of_bytes(b: [u8], mark: [u8], from: u64) -> Option<u64> {
+    if mark.len() == 0 || b.len() < mark.len() { return .None }
+    let i = from
+    while i + mark.len() <= b.len() {
+        if b[i] == mark[0] {
+            let k: u64 = 1
+            while k < mark.len() && b[i + k] == mark[k] { k += 1 }
+            if k == mark.len() { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The rest of the line after `mark`. Empty when it is not there.
+priv fn after(text: str, mark: str) -> str {
+    let .Some((_, rest)) = cut_at(text, mark) else { return "" }
+    if cut_at(rest, "\n") is .Some((line, _)) { line.trim().clone() } else { rest.trim().clone() }
+}
+
+/// A number in a PostgreSQL archive: its sign, then its bytes from low to high.
+priv fn arch_int(b: [u8], mut at: u64, size: u64) -> u64 {
+    if at + 1 + size > b.len() { at = b.len(); return 0 }
+    let n: u64 = 0
+    for i in 0..size { if i < 8 { n = n | (b[at + 1 + i].to_u64() << (i * 8).to_u32()) } }
+    let below = b[at] != 0
+    at += 1 + size
+    if below { 0 } else { n }
+}
+
+priv fn arch_text(b: [u8], mut at: u64, size: u64) -> str {
+    let n = arch_int(b, mut at, size)
+    if at + n > b.len() { at = b.len(); return "" }
+    let t = std.text.from_utf8_lossy(b[at..at + n])
+    at += n
+    t
+}
+
+pub fn read_file_head(b: [u8], packed: bool) -> FileHead {
+    let h = FileHead { packed }
+    if starts(b, "PGDMP") && b.len() > 12 {
+        h.kind = .PgDump
+        let minor = b[6]
+        let size = b[8].to_u64()
+        let at: u64 = 11
+        if minor >= 15 { at += 1 } else { let _ = arch_int(b, mut at, size) }
+        for _ in 0..7u64 { let _ = arch_int(b, mut at, size) }
+        h.base = arch_text(b, mut at, size)
+        let _ = arch_text(b, mut at, size)
+        h.maker = "pg_dump ${version_of(arch_text(b, mut at, size))}"
+        return h
+    }
+    if starts(b, "SQLite format 3") { h.kind = .LiteFile; return h }
+    if b.len() > 12 && starts(b[8..], "DUCK") { h.kind = .DuckFile; return h }
+    if starts(b, "REDIS00") { h.kind = .Rdb; return h }
+    if b.len() > 4 && b[0] == 0x6d && b[1] == 0xe2 && b[2] == 0x99 && b[3] == 0x81 {
+        h.kind = .Archive
+        if place_of_bytes(b, [2, 'd', 'b', 0], 0) is .Some(at) {
+            let k = at + 4
+            if k + 4 < b.len() {
+                let n = b[k].to_u64() | (b[k + 1].to_u64() << 8)
+                if n > 0 && k + 4 + n <= b.len() { h.base = std.text.from_utf8_lossy(b[k + 4..k + 3 + n]) }
+            }
+        }
+        if place_of_bytes(b, bytes_of("tool_version").view_of(), 0) is .Some(at) { if at + 18 < b.len() { h.maker = "mongodump ${version_of(std.text.from_utf8_lossy(b[at + 17..std.num.min<u64>(at + 40, b.len())]))}" } }
+        return h
+    }
+    if starts(b, "PK") && (place_of_bytes(b, bytes_of("DacMetadata.xml").view_of(), 0) is .Some(_) || place_of_bytes(b, bytes_of("model.xml").view_of(), 0) is .Some(_) || place_of_bytes(b, bytes_of("Data/dbo.").view_of(), 0) is .Some(_)) { h.kind = .Bacpac; return h }
+    if b.len() > 262 && starts(b[257..], "ustar") {
+        if starts(b, "snom-sql.txt") { h.kind = .ClickTar; h.base = after(std.text.from_utf8_lossy(b[512..std.num.min<u64>(b.len(), 1024)]), "database: "); h.maker = "snom-sql" }
+        return h
+    }
+    if gbak_head(b) { h.kind = .Gbak; return h }
+    if b.len() > 4 && b[0] == '*' && place_of_bytes(b[0..std.num.min<u64>(b.len(), 40)], bytes_of("RESTORE").view_of(), 0) is .Some(_) { h.kind = .RedisText; h.maker = "snom-sql"; return h }
+    if oracle_head(b) { h.kind = .OracleDump; return h }
+    // The rest is text, or nothing known.
+    let look = b[0..std.num.min<u64>(b.len(), 65536)]
+    for c in look { if c == 0 { return h } }
+    let text = std.text.from_utf8_lossy(look)
+    let top = "${text[0..text.floor_char_boundary(std.num.min<u64>(text.len(), 600))]}"
+    if top.contains("-- PostgreSQL database dump") || top.contains("-- PostgreSQL database cluster dump") {
+        h.kind = .PgText
+        h.maker = "pg_dump ${version_of(after(text, "-- Dumped by pg_dump version "))}"
+        h.key = after(text, "\n\\restrict ")
+        h.picks = text.contains("\n\\connect ") || text.contains("\nCREATE DATABASE ") || top.contains("cluster dump")
+    } else if top.contains("-- MySQL dump ") || top.contains("-- MariaDB dump ") {
+        h.kind = .MyText
+        h.maker = if top.contains("-- MariaDB dump ") { "mariadb-dump ${version_of("Ver ${after(top, "Distrib ")}")}" } else { "mysqldump ${version_of("Ver ${after(top, "Distrib ")}")}" }
+        h.base = after(top, "Database: ")
+        h.picks = text.contains("\nUSE `") || text.contains("\nCREATE DATABASE ")
+    } else if top.starts_with("PRAGMA foreign_keys=OFF;") { h.kind = .LiteText }
+    else if top.starts_with("-- snom-sql backup of ") {
+        h.maker = "snom-sql"
+        h.base = after(top, "\n-- database: ")
+        let what = after(top, "-- snom-sql backup of ")
+        h.kind = if what == "CockroachDB" { .CockText } else if what == "Cassandra" || what == "ScyllaDB" { .CqlText } else { .None }
+    } else if top.starts_with("{\"backup_of\":\"DynamoDB\"") { h.kind = .DynamoText; h.maker = "snom-sql" }
+    else if top.contains("OPTION IMPORT") { h.kind = .Surql }
+    h
+}
+
+/// A Firebird backup begins with a record that says what it is: a version, then how it was made.
+priv fn gbak_head(b: [u8]) -> bool { b.len() > 16 && b[0] == 0 && place_of_bytes(b[0..std.num.min<u64>(b.len(), 200)], bytes_of(".fdb").view_of(), 0) is .Some(_) }
+
+priv fn oracle_head(b: [u8]) -> bool { b.len() > 4096 && place_of_bytes(b[0..4096], bytes_of("SYS_EXPORT_").view_of(), 0) is .Some(_) }
+
+/// The kind to take a text for when it does not say what it is: whatever text this database takes.
+pub fn plain_text_kind(e: Engine) -> Kind {
+    match e { .Postgres => .PgText, .MySql | .MariaDb | .TiDb => .MyText, .Sqlite | .LibSql => .LiteText, .Surreal => .Surql, _ => .None }
+}
+
+/// A name for the file of a backup: the database and the day.
+pub fn backup_name(p: Profile, k: Kind, today: u64) -> str {
+    let base = if p.engine.traits().file { stem_of(p.path) } else if p.database.len() > 0 { p.database.clone() } else { p.label() }
+    if cut_last(base, "/") is .Some((_, own)) { base = own }
+    let out = std.bytes.Bytes.new()
+    for i in 0..base.len() { let c = base.byte(i); out.push_byte(if c < 32 || c == '/' || c == ':' || c == '\\' { '-' } else { c }) }
+    let clean = std.text.from_utf8_lossy(out.view_of())
+    if clean.starts_with(".") || clean.starts_with("-") || clean.len() == 0 { clean = "database${clean}" }
+    "${clean} ${std.time.format_date(std.time.civil_from_days((today / 86400).to_i64()))}.${k.ext()}"
+}
+
+/// `shop` when nothing is called that yet, otherwise `shop_2` and so on.
+pub fn free_name(want: str, taken: Vec<str>) -> str {
+    let base = if want.len() > 0 { want.clone() } else { "restored" }
+    let name = base.clone()
+    let n: u64 = 2
+    while (taken.any { t => std.text.eq_ignore_ascii_case(t, name) }) { name = "${base}_${n}"; n += 1 }
+    name
+}
+
+/// `/a/shop.db` as `shop`.
+pub fn stem_of(path: str) -> str {
+    let name = std.path.file_name(path) ?? path.clone()
+    if cut_last(name, ".") is .Some((a, _)) && a.len() > 0 { a.clone() } else { name }
+}

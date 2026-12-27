@@ -1,0 +1,131 @@
+namespace snom
+
+priv fn door(e: Engine) -> Door {
+    let p = Profile.fresh(e)
+    p.host = "db.example"
+    p.user = "me"
+    p.database = "shop"
+    Door { profile: p, password: "p:a\\s\"s'" }
+}
+
+test "every database has a clear answer for both ways" {
+    for e in engines() {
+        let (why, instead) = e.no_copy()
+        let ways = e.kinds()
+        assert ways.is_empty() == (why.len() > 0) && (why.len() == 0 || instead.len() > 0)
+        if !ways.is_empty() { assert e.takes(ways[0]) }
+    }
+}
+
+test "no password reaches the words, the surroundings or the shown command" {
+    for e in [Engine.Postgres, .MySql, .MariaDb, .TiDb, .Mongo, .SqlServer, .Firebird, .Redis] {
+        for k in e.kinds() {
+            for restore in [false, true] {
+                if k.tool(e, restore).len() == 0 || restore && !e.takes(k) { continue }
+                let d = door(e)
+                d.password = "hunter2"
+                let ask = CopyAsk { restore, kind: k, path: "/tmp/x", into: "new", head: FileHead { kind: k, base: "shop" } }
+                let r = try { plan_run(d, ask, "/bin/tool", "/tmp", "part")? } catch { Fault { .. } => { assert false; return } }
+                for a in r.args { assert !a.contains("hunter2") }
+                // redis-cli has no file for it, and the surroundings of a program are its owner's alone.
+                for v in r.env { assert !v.1.contains("hunter2") || v.0 == "REDISCLI_AUTH" }
+                assert !r.shown().contains("hunter2")
+            }
+        }
+    }
+}
+
+test "odd names stay names" {
+    let d = door(.Postgres)
+    let ask = CopyAsk { kind: .PgDump, tables: [Thing { schema: "s", name: "a" }], rest: [Thing { schema: "my \"s", name: "-x.*" }] }
+    let r = try { plan_run(d, ask, "/bin/pg_dump", "/tmp", "part")? } catch { Fault { .. } => { assert false; return } }
+    assert r.args.contains("--exclude-table=\"my \"\"s\".\"-x.*\"")
+    assert r.files[0].1 == "*:*:*:*:p\\:a\\\\s\"s'\n"
+    assert conninfo("it's \\") == "'it\\'s \\\\'"
+    assert my_value("a\"b\\c#") == "\"a\\\"b\\\\c#\""
+    assert mongo_name("a*b$$c") == "a\\*b\\$$c"
+    assert shell_word("it's") == "'it'\\''s'"
+}
+
+test "a tunnel keeps the server's name where the tool can check it, and says so where it cannot" {
+    let d = door(.Postgres)
+    d.hop = 5000
+    d.profile.secure = .Check
+    let r = try { plan_run(d, CopyAsk { kind: .PgDump }, "/bin/pg_dump", "/tmp", "part")? } catch { Fault { .. } => { assert false; return } }
+    assert r.env.contains(("PGHOST", "db.example")) && r.env.contains(("PGHOSTADDR", "127.0.0.1")) && r.env.contains(("PGPORT", "5000")) && r.env.contains(("PGSSLMODE", "verify-full"))
+    let m = door(.MySql)
+    m.hop = 5000
+    m.profile.secure = .Check
+    let failed = try { let _ = plan_run(m, CopyAsk { kind: .MyText }, "/bin/mysqldump", "/tmp", "part")?; false } catch { Fault { .. } => true }
+    assert failed
+}
+
+test "versions are read from what each program says" {
+    assert version_of("pg_dump (PostgreSQL) 18.7 (Homebrew)") == "18.7"
+    assert version_of("mysqldump  Ver 26.10.0 for macos27.2 on arm64 (Homebrew)") == "26.10.0"
+    assert version_of("/x/mariadb/13.1.2_1/bin/mariadb-dump from 13.1.2-MariaDB, client 10.20 for osx10.23 (arm64)") == "13.1.2"
+    assert version_of("mysqldump  Ver 10.19 Distrib 10.11.6-MariaDB, for osx10.18 (arm64)") == "10.11.6"
+    assert version_of("mongodump version: 100.14.0\ngit version: 1") == "100.14.0"
+    assert version_of("gbak:gbak version UA-V5.0.5.2084 Firebird 5.0") == "5.0.5.2084"
+    assert version_of("PostgreSQL 17.12") == "17.12"
+}
+
+priv fn picked(name: str, versions: Vec<u64>, server: str) -> u64 {
+    let all: Vec<Tool> = []
+    for v in versions { all.push(Tool { path: "/${v}", version: "${v}.1", major: v, minor: 1 }) }
+    try { pick_tool(name, all, server)?.major } catch { f => if f.code == "old" { 1 } else { 0 } }
+}
+
+test "the closest program that is not older than the server is taken" {
+    assert picked("pg_dump", [18, 16, 14], "PostgreSQL 16.2") == 16
+    assert picked("pg_dump", [18, 14], "PostgreSQL 16.2") == 18
+    assert picked("pg_dump", [14, 15], "PostgreSQL 16.2") == 1
+    assert picked("pg_dump", [], "PostgreSQL 16.2") == 0
+    assert picked("mongodump", [99, 100], "MongoDB 8.0") == 100
+    assert picked("mysqldump", [8, 26], "MySQL 8.4.1") == 8
+}
+
+priv fn head_of(t: str) -> FileHead { read_file_head(bytes_of(t).view_of(), false) }
+
+test "files are known by what is in them" {
+    let pg = head_of("--\n-- PostgreSQL database dump\n--\n\n\\restrict abc123\n\n-- Dumped from database version 17.1\n-- Dumped by pg_dump version 18.7 (Homebrew)\n")
+    assert pg.kind is .PgText && pg.key == "abc123" && pg.maker == "pg_dump 18.7" && !pg.picks
+    assert head_of("--\n-- PostgreSQL database dump\n--\n\\connect other\n").picks
+    let my = head_of("-- MySQL dump 10.13  Distrib 9.1.0, for macos (arm64)\n--\n-- Host: localhost    Database: shop\n-- ---\n")
+    assert my.kind is .MyText && my.base == "shop" && my.maker == "mysqldump 9.1.0"
+    let maria = head_of("/*M!999999\\- enable the sandbox mode */ \n-- MariaDB dump 10.19-11.8.2-MariaDB, for osx (arm64)\n--\n-- Host: localhost    Database: shop\n")
+    assert maria.kind is .MyText && maria.base == "shop"
+    assert head_of("SQLite format 3").kind is .LiteFile
+    assert head_of("PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\n").kind is .LiteText
+    assert head_of("REDIS0012").kind is .Rdb
+    assert head_of("-- snom-sql backup of ScyllaDB\n-- database: shop\n").base == "shop"
+    assert head_of("hello").kind is .None && head_of("").kind is .None
+}
+
+test "steps and reasons are found in what programs print" {
+    assert step_of("pg_dump: dumping contents of table \"public.a b\"") == "public.a b"
+    assert step_of("-- Retrieving table structure for table customers...") == "customers"
+    assert step_of("2026-01-01T00:00:00.000+0000\tdone dumping shop.orders (12 documents)") == "shop.orders"
+    assert step_of("Processing Table '[dbo].[Orders]'.") == "dbo.Orders"
+    assert step_of("pg_dump: saving encoding = UTF8") == ""
+    let f = tool_fault("pg_dump", "pg_dump: last built-in OID is 16383\npg_dump: error: connection to server failed: FATAL:  password authentication failed for user \"x\"\n", 257)
+    assert f.text.starts_with("connection to server failed") && f.hint.len() > 0
+    assert tool_fault("pg_dump", "pg_dump: error: could not write to file: No space left on device", 257).text == "The disk is full"
+    assert tool_fault("x", "", 521).text == "x was ended by the system"
+}
+
+test "names for files and new databases" {
+    let p = Profile.fresh(.Postgres)
+    p.database = "a/b"
+    assert backup_name(p, .PgDump, 86400) == "b 1970-01-02.dump"
+    p.database = "-rf"
+    assert backup_name(p, .PgDump, 0) == "database-rf 1970-01-01.dump"
+    assert free_name("shop", ["Shop", "shop_2"]) == "shop_3"
+}
+
+test "a choice that needs another kind of file gets it" {
+    assert kind_for(.Sqlite, .LiteFile, .Both, false) is .LiteFile
+    assert kind_for(.Sqlite, .LiteFile, .Both, true) is .LiteText
+    assert kind_for(.Sqlite, .LiteFile, .Structure, false) is .LiteText
+    assert kind_for(.Postgres, .PgText, .Rows, true) is .PgText
+}
