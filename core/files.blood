@@ -164,6 +164,19 @@ pub fn file_rows(f: Format, r: Rows, from: u64, end: u64, first: bool, e: Engine
     out
 }
 
+/// Some of the cells as TSV without names, for the clipboard: the rows and columns from the first up to the last.
+pub fn tsv_part(r: Rows, top: u64, bottom: u64, left: u64, right: u64) -> str {
+    // About as long as such cells are on average, so that it seldom has to move while it grows.
+    let part = (bottom + 1 - top) * (right + 1 - left)
+    let out = std.bytes.Bytes.with_capacity(if part < 1000 { 0 } else { (r.weight() / std.num.max<u64>(r.cells(), 1) - 3) * part })
+    for y in top..bottom + 1 {
+        for x in left..right + 1 { if x > left { out.push_byte('\t') }; csv_bytes(mut out, r, y, x, '\t') }
+        out.push_byte('\n')
+    }
+    // Always whole letters: a cell with anything else in it was mended on the way.
+    out.into_str() ?? ""
+}
+
 /// The columns that hold shapes, judged by their first rows.
 pub fn shape_columns(r: Rows, e: Engine) -> Vec<u64> {
     let out: Vec<u64> = []

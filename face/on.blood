@@ -439,6 +439,11 @@ pub fn App.copy_cells(mut a: App, f: Option<Format>) {
     if t.count() == 0 || t.width() == 0 { return }
     let (r0, r1, c0, c1) = t.grid.area()
     if f is .None && r0 == r1 && c0 == c1 { let text = t.value(r0, c0) ?? ""; a.need(.Copy { text }); return }
+    if f is .None && !t.drafts() {
+        a.need(.Copy { text: tsv_part(t.results[t.at].rows, r0, r1, c0, c1) })
+        a.tell("${grouped(r1 + 1 - r0)} ${if r0 == r1 { "row" } else { "rows" }} copied", false)
+        return
+    }
     let form = f ?? Format.Tsv
     let rows = t.taken()
     let table = if t.kind is .Table { t.thing.name.clone() } else { "rows" }

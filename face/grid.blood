@@ -104,6 +104,9 @@ pub fn Grid.area(g: Grid) -> (u64, u64, u64, u64) {
     (std.num.min<u64>(g.row, g.to_row), std.num.max<u64>(g.row, g.to_row), std.num.min<u64>(g.col, g.to_col), std.num.max<u64>(g.col, g.to_col))
 }
 
+/// Whether changes wait to be saved, so that some cells are not what the database sent.
+pub fn Tab.drafts(t: Tab) -> bool { t.kind is .Table && !t.draft.is_empty() }
+
 /// The selection as a small table of its own, for the clipboard.
 pub fn Tab.taken(t: Tab) -> Rows {
     let (a, b, c, d) = t.grid.area()
@@ -113,7 +116,7 @@ pub fn Tab.taken(t: Tab) -> Rows {
     let r = Rows.new(move cols)
     let from: view Rows = t.results[t.at].rows
     let whole = from.count()
-    let drafts = t.kind is .Table && !t.draft.is_empty()
+    let drafts = t.drafts()
     for y in a..b + 1 {
         if !drafts && y < whole { for x in c..d + 1 { r.put(from.kind(y, x), from.bytes(y, x)) }; continue }
         for x in c..d + 1 { let (k, text, _) = t.cell(y, x); if k == NULL { r.put_null() } else { r.put_str(k, text) } }
