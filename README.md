@@ -40,3 +40,7 @@ build/dev --probe postgres://user:pass@localhost/db   # one driver against a rea
 ```
 
 [How it fits together](docs/design.md) · [Credits](docs/credits.md) · The [first snom-sql](https://github.com/Blankeos/snom-sql-old) was Tauri and SolidJS.
+
+## License
+
+[MIT](LICENSE). The database names and logos belong to their owners, who have no part in this app.
