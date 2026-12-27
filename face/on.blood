@@ -465,7 +465,7 @@ pub fn App.pasted(mut a: App, text: str) {
 
 pub fn App.escape(mut a: App) {
     if a.pal is .Some(_) { a.pal = .None; a.refocus(); return }
-    if !(a.menu is .None) { a.menu = .None; return }
+    if !(a.menu is .None) { let back = a.sheet is .None && !(a.menu is .Column { .. } | .Op { .. }); a.menu = .None; if back { a.refocus() }; return }
     if !(a.sheet is .None) { a.sheet = .None; a.refocus(); return }
     if !a.has_tab() { if a.home && !a.sessions.is_empty() { a.home = false }; return }
     let s = a.here
