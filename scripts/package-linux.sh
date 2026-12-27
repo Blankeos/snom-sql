@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds the app on Linux and packs it for a release: dist/snom-sql-ARCH-linux.tar.gz and .sha256.
-# Needs what docs/linux.md lists. What it runs on is decided by the oldest system it is built on.
+# Needs what docs/platforms.md lists. What it runs on is decided by the oldest system it is built on.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$PATH:$HOME/.blood/bin"
@@ -22,7 +22,7 @@ cp linux/snom-sql.desktop "$out/"
 install -m 755 linux/install.sh "$out/install.sh"
 cp LICENSE "$out/licenses/LICENSE.txt"
 cp docs/credits.md "$out/licenses/credits.md"
-cp linux/wgpu-LICENSE.txt "$out/licenses/"
+cp linux/wgpu-LICENSE.txt linux/phosphor-LICENSE.txt "$out/licenses/"
 blood_home=$(dirname "$(readlink -f "$(command -v blood)")")
 [ -f "$blood_home/LICENSE" ] || blood_home="$HOME/.blood/toolchains/v$(sed -n 's/^    toolchain: "\(.*\)"$/\1/p' package.blood)"
 cp "$blood_home/LICENSE" "$out/licenses/blood-LICENSE.txt"
