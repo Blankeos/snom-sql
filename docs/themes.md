@@ -31,6 +31,6 @@ Those three colours are enough for a side: everything else is mixed from them. L
 | `good`, `warning`, `danger` | Development, staging and changes, production and faults |
 | `corners` | `square`, `small`, `usual` or `round` |
 
-Colours are written `#1B6E8C` or `#18C`. A line that starts with `#` and a space is a note.
+Colours are written `#1B6E8C` or `#18C`. A line that starts with `#` is a note.
 
 Files live in `~/Library/Application Support/snom-sql/themes`, one theme each, ending in `.txt`. When one is wrong, Settings says which line and why, and the last good look stays until it is mended. Text that would be hard to read on its background counts as wrong.
