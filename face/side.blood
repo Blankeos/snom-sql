@@ -116,7 +116,7 @@ priv fn side_list(mut v: ui.View<Msg>, a: App, s: Session, w: f32) {
                                     if odd { glyph(mut v, "kind", thing_sign(t.sort), 10.0, l.faint) }
                                 }
                             }
-                            v.on_input { move e => if e.kind is .Down { button, .. } && !(button is .Left) { .Send(.ThingMenu(ix, e.rect.x + e.x, e.rect.y + e.y)) } else { .Pass } }
+                            v.on_input { move e => if e.kind is .Down { button, .. } && !(button is .Left) { .Send(.ThingMenu(ix, e.rect.x + e.x, e.rect.y + e.y)) } else if e.kind is .Wheel { .. } { .Send(.SideIn(e)) } else { .Pass } }
                         }
                     }
                 }
