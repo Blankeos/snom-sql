@@ -25,6 +25,11 @@
   .json .shot { left: 30px; top: 118px; right: 0; bottom: 0; border-radius: 12px 0 0 0; background-image: url(shots/json.png); background-size: 1344px; background-position: -986px -170px }
   .ask .shot { left: 30px; top: 118px; right: 0; bottom: 0; border-radius: 12px 0 0 0; background-image: url(shots/ask.png); background-size: 554px; background-position: 0 -53px }
 
+  .agents { position: absolute; left: 30px; right: 30px; top: 108px; height: 32px; display: flex; justify-content: space-between }
+  .agents span { display: flex; align-items: center; gap: 8px; font-size: 16px; color: #2B343E; white-space: nowrap }
+  .agents .roomy { margin: 0 -10px }  /* OpenAI's file has its clear space built in */
+  .ask .shot { top: 160px }
+
   .themes { height: 380px }
   .bands { position: absolute; left: 30px; right: 30px; top: 118px; bottom: 30px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px }
   .bands div { border-radius: 12px; background-size: 640px; background-position: -14px -46px; background-repeat: no-repeat; box-shadow: 0 1px 2px #1a263414, 0 4px 14px #1a263414 }
@@ -41,7 +46,8 @@
   </section>
   {{map}}
   <section class="json"><h2>{{json_title}}</h2><p>{{json_line}}</p><div class="shot"></div></section>
-  <section class="ask"><h2>Ask the AI you already have</h2><p>It suggests. You accept. It never runs anything.</p><div class="shot"></div></section>
+  <section class="ask"><h2>Ask the AI you already have</h2><p>It suggests. You accept. It never runs anything.</p>
+    <div class="agents"><span><img src="agents/claude.svg" height="26">Claude Code</span><span><img src="agents/openai.svg" height="46" class="roomy">Codex</span><span><img src="agents/opencode.svg" height="24">OpenCode</span><span><img src="agents/acp.svg" height="17">Any ACP agent</span></div><div class="shot"></div></section>
   <div class="stack">
     <section><p class="big">{{size}}</p><p>The whole download</p></section>
     <section><p class="big">Free</p><p>All of it. Offline, no account</p></section>
