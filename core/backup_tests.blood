@@ -131,8 +131,7 @@ test "a choice that needs another kind of file gets it" {
 }
 
 test "a Cassandra row keeps its numbers exact and leaves out what is empty" {
-    assert cql_row("{\"id\": 1, \"d\": 1.10, \"\\\"a B\\\"\": \"1 -2\", \"n\": null, \"l\": [-1e5, true]}", "t", ["id"], ["at"])? == "INSERT INTO t JSON '{\"id\": \"1\", \"d\": \"1.10\", \"\\\"a B\\\"\": \"1 -2\", \"l\": [\"-1e5\", true]}' DEFAULT UNSET;\n"
-    assert cql_row("{\"id\": 1, \"at\": null, \"st\": \"it's\"}", "t", ["id"], ["at"])? == "UPDATE t SET \"st\" = fromJson('\"it''s\"') WHERE \"id\" = fromJson('\"1\"');\n"
+    assert cql_row("{\"id\": 1, \"d\": 1.10, \"\\\"a B\\\"\": \"1 -2\", \"n\": null, \"l\": [-1e5, true]}", "t")? == "INSERT INTO t (\"id\", \"d\", \"a B\", \"l\") VALUES (1, 1.10, fromJson('\"1 -2\"'), fromJson('[\"-1e5\", true]'));\n"
 }
 
 test "only the database's own name is changed" {

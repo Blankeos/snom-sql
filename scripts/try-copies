@@ -466,8 +466,8 @@ def dynamo():
         tidy()
 
 
-def cassandra(image="cassandra:5.0", more=("-e", "MAX_HEAP_SIZE=512M", "-e", "HEAP_NEWSIZE=128M"), args=("bash", "-c", "sed -i 's/materialized_views_enabled: false/materialized_views_enabled: true/' /etc/cassandra/cassandra.yaml; exec docker-entrypoint.sh cassandra -f"), engine="cassandra", version="5"):
-    with Server(image, 9042, *args, ready="cqlsh -e 'DESCRIBE KEYSPACES'", mem="1800m", more=more, wait=170) as s:
+def cassandra(image="cassandra:5.0", more=("-e", "MAX_HEAP_SIZE=512M", "-e", "HEAP_NEWSIZE=128M"), args=("bash", "-c", "sed -i 's/materialized_views_enabled: false/materialized_views_enabled: true/' /etc/cassandra/cassandra.yaml; exec docker-entrypoint.sh cassandra -f"), engine="cassandra", mem="1800m"):
+    with Server(image, 9042, *args, ready="cqlsh -e 'DESCRIBE KEYSPACES'", mem=mem, more=more, wait=170) as s:
         cql = lambda text: s.run("cqlsh", text=text.rstrip().rstrip(";") + ";\n")
         cql(data("cassandra.cql"))
         url = f"{engine}://127.0.0.1:{PORT}/shop"
@@ -482,6 +482,9 @@ def cassandra(image="cassandra:5.0", more=("-e", "MAX_HEAP_SIZE=512M", "-e", "HE
         ok("what a failed restore made is gone", "cut_one" not in cql("DESCRIBE KEYSPACES"))
         ok("a full disk", full_disk(url, "cql"), snom.said[-300:])
         tidy()
+
+
+def scylla(): cassandra("scylladb/scylla:6.2.3", (), ("--smp", "1", "--memory", "750M", "--overprovisioned", "1", "--developer-mode", "1"), "scylla", "2600m")
 
 
 def firebird():
