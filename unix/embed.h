@@ -1,4 +1,4 @@
-// Databases that live inside this process: SQLite (mac/sqlite.c) and DuckDB (mac/duck.c).
+// Databases that live inside this process: SQLite (sqlite.c) and DuckDB (duck.c).
 // Each one runs a statement on its own thread, so the caller can keep looking whether it should stop.
 #pragma once
 #include <pthread.h>

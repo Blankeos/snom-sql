@@ -17,7 +17,7 @@
 - `db/` is one file for each protocol, behind `Db`: `open`, `run`, `things`, `shape`, `page`, `count`, `apply`. `Traits` says what an engine can do, and the window only offers that.
 - `work/` runs each connection on its own thread and talks to the window through channels.
 - `face/` is the window.
-- `mac/` is the thin part of macOS that Blood has no door for. Linux or Windows would need their own copy of it. Neither has been built yet.
+- `mac/` is the thin part of macOS that Blood has no door for. `unix/` is C that Linux can use as it is.
 
 Shapes from every database become one type, `Geo` in `core/geo.blood`. `core/earth.blood` knows the systems of coordinates, `core/atlas.blood` gathers the shapes of a result, and `core/paint.blood` draws them into a picture on a thread of its own. The window moves that picture while the next one is made, and nothing is ever fetched. `core/closer.blood` does the same for the other values: it reads the beginning, with limits, away from drawing.
 
