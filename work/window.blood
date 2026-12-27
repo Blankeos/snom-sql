@@ -454,6 +454,11 @@ pub fn App.report(a: App) -> str {
         if t.count() > 0 && t.width() > 0 { head.push(" cell=${one_space(t.value(t.grid.row, t.grid.col) ?? "NULL")}") }
         if t.total is .Some(n) { head.push(" total=${n}") }
         if t.fault is .Some(f) { head.push(" error=${f.text}") }
+        if t.kind is .Query { head.push(" sql=[${t.script.text.replace("\n", "\\n")}]") }
+        if t.hints is .Some(h) {
+            head.push(" hints=${h.hints.items.len()}${if h.hints.quiet { " quiet" } else { " chosen=${h.hints.items[h.at].word}" }}:")
+            for i in 0..std.num.min<u64>(h.hints.items.len(), 6) { head.push(" ${h.hints.items[i].word} (${h.hints.items[i].note});") }
+        }
     }
     if a.toast.len() > 0 { head.push(" toast=${a.toast}") }
     head

@@ -1,0 +1,40 @@
+/// Functions to offer: a short list for each kind of database, and what the database itself says it has.
+namespace snom
+
+@derive(Eq, Show)
+pub struct Call {
+    name: str
+    /// What it takes, in words.
+    args: str = ""
+    /// It gives rows, so it can stand where a table does.
+    rows: bool = false
+}
+
+// `name|what it takes`, and `*` in front of those that give rows.
+priv const ANY: str = "count|*;sum|number;avg|number;min|value;max|value;coalesce|value, other, …;nullif|value, other;lower|text;upper|text;trim|text;replace|text, from, to;round|number, digits;abs|number;cast|value as type;row_number|;rank|;dense_rank|;lag|value, rows, default;lead|value, rows, default;first_value|value;last_value|value;ntile|parts"
+priv const PG: str = "length|text;substring|text, from, count;concat|value, …;floor|number;ceil|number;now|;date_trunc|unit, time;extract|field from time;age|time, time;to_char|value, format;to_date|text, format;to_timestamp|seconds;string_agg|text, separator;array_agg|value;json_agg|value;jsonb_agg|value;jsonb_build_object|key, value, …;jsonb_set|json, path, value;split_part|text, separator, n;regexp_replace|text, pattern, to, flags;regexp_match|text, pattern;left|text, count;right|text, count;lpad|text, length, fill;position|part in text;greatest|value, …;least|value, …;random|;gen_random_uuid|;array_length|array, dimension;*unnest|array;*generate_series|start, stop, step;*jsonb_array_elements|json;*jsonb_each|json;*regexp_split_to_table|text, pattern"
+priv const MY: str = "length|text;char_length|text;substring|text, from, count;concat|value, …;concat_ws|separator, value, …;floor|number;ceil|number;now|;curdate|;date_format|time, format;date_add|time, interval;date_sub|time, interval;datediff|day, day;timestampdiff|unit, from, to;str_to_date|text, format;unix_timestamp|time;from_unixtime|seconds;year|time;month|time;group_concat|value;json_extract|json, path;json_unquote|json;json_object|key, value, …;json_arrayagg|value;ifnull|value, other;if|test, then, else;left|text, count;right|text, count;lpad|text, length, fill;find_in_set|text, list;greatest|value, …;least|value, …;rand|;uuid|;last_insert_id|"
+priv const LITE: str = "length|text;substr|text, from, count;instr|text, part;printf|format, value, …;ifnull|value, other;iif|test, then, else;date|time, change, …;time|time, change, …;datetime|time, change, …;julianday|time;unixepoch|time;strftime|format, time;group_concat|value, separator;json|text;json_extract|json, path;json_object|key, value, …;json_array|value, …;json_group_array|value;typeof|value;random|;changes|;last_insert_rowid|;*json_each|json, path;*json_tree|json, path;*pragma_table_info|table"
+priv const TDS: str = "len|text;substring|text, from, count;concat|value, …;isnull|value, other;convert|type, value, style;try_cast|value as type;getdate|;sysutcdatetime|;dateadd|unit, count, time;datediff|unit, from, to;datepart|unit, time;datename|unit, time;eomonth|time;format|value, format;string_agg|text, separator;charindex|part, text;left|text, count;right|text, count;stuff|text, from, count, new;iif|test, then, else;floor|number;ceiling|number;json_value|json, path;json_query|json, path;newid|;scope_identity|;*string_split|text, separator;*openjson|json, path"
+priv const DUCK: str = "length|text;substring|text, from, count;concat|value, …;floor|number;ceil|number;now|;date_trunc|unit, time;date_part|unit, time;date_diff|unit, from, to;strftime|time, format;strptime|text, format;string_agg|text, separator;list|value;list_contains|list, value;list_transform|list, x -> …;struct_pack|name := value, …;json_extract|json, path;regexp_replace|text, pattern, to;arg_max|value, by;arg_min|value, by;median|number;quantile_cont|number, part;approx_count_distinct|value;*unnest|list;*generate_series|start, stop, step;*range|start, stop, step;*read_csv|path;*read_parquet|path;*read_json|path"
+priv const CLICK: str = "length|text;substring|text, from, count;concat|value, …;now|;today|;toDate|value;toDateTime|value;toString|value;toStartOfDay|time;toStartOfHour|time;toStartOfMonth|time;toStartOfInterval|time, interval;dateDiff|unit, from, to;formatDateTime|time, format;uniq|value;uniqExact|value;quantile(0.95)|number;argMax|value, by;argMin|value, by;countIf|test;sumIf|number, test;groupArray|value;arrayJoin|array;has|array, value;if|test, then, else;multiIf|test, then, …, else;JSONExtractString|json, key;*numbers|count;*file|path"
+priv const ORA: str = "length|text;substr|text, from, count;instr|text, part;nvl|value, other;nvl2|value, then, else;decode|value, from, to, …;to_char|value, format;to_date|text, format;to_number|text;trunc|time, unit;add_months|time, count;months_between|time, time;listagg|text, separator;floor|number;ceil|number;greatest|value, …;least|value, …;regexp_replace|text, pattern, to;regexp_substr|text, pattern;json_value|json, path"
+priv const PLAIN: str = "length|text;substring|text, from, count;concat|value, …;floor|number;ceil|number"
+
+priv fn read_calls(list: str, mut out: Vec<Call>) {
+    for one in list.split(";") {
+        let .Some((name, args)) = cut_at(one, "|") else { continue }
+        let rows = name.starts_with("*")
+        out.push(Call { name: if rows { name[1..name.len()].clone() } else { name }, args, rows })
+    }
+}
+
+/// The functions people reach for most, for one kind of database.
+pub fn own_calls(e: Engine) -> Vec<Call> {
+    let out: Vec<Call> = []
+    if !e.traits().sql { return out }
+    let own: str = match e.traits().speech { .Pg => PG, .MySql => MY, .Sqlite | .Hrana => LITE, .Tds => TDS, .Duck => DUCK, .Click => CLICK, .Oracle => ORA, _ => PLAIN }
+    read_calls(own, mut out)
+    read_calls(ANY, mut out)
+    out
+}

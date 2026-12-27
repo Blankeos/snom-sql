@@ -2,7 +2,7 @@
 namespace snom
 
 @derive(Copy, Eq, Show)
-pub enum HintKind { Column, Table, Schema, Alias, Word, Call }
+pub enum HintKind { Column, Table, Schema, Alias, Word, Call, Join, Value }
 
 @derive(Eq, Show)
 pub struct Hint { word: str, note: str = "", kind: HintKind }
@@ -10,7 +10,11 @@ pub struct Hint { word: str, note: str = "", kind: HintKind }
 pub struct Hints {
     /// Where the word being written starts. Picking a hint replaces from here to the caret.
     from: u64 = 0
+    /// Where it ends, when that is after the caret: a quote that closed itself.
+    to: u64 = 0
     items: Vec<Hint> = []
+    /// Nothing was typed and nobody asked, so it must not take a key that means something else.
+    quiet: bool = false
     /// Tables named here whose columns are not known yet.
     wanted: Vec<Thing> = []
 }
@@ -19,7 +23,7 @@ pub struct Hints {
 @derive(Eq, Show)
 pub struct Named { schema: str, table: str, alias: str }
 
-priv fn bare(text: str, p: Piece) -> str {
+pub fn bare(text: str, p: Piece) -> str {
     let t: str = text[p.at..p.end].clone()
     if !(p.part is .Name) || t.len() < 2 { return t }
     t[1..t.len() - 1].clone()
@@ -86,8 +90,9 @@ pub fn match_score(word: str, typed: str) -> u64 {
     score * 100 / (20 + word.len())  + (if word.len() == typed.len() { 200 } else { 0 })
 }
 
-priv const HINT_WORDS: str = "select from where join left right inner outer full cross on group by order having limit offset insert into values update set delete create table view index drop alter add column distinct as and or not null is in between like exists case when then else end union all except intersect with recursive asc desc primary key foreign references default unique check begin commit rollback explain analyze returning using over partition true false cast interval truncate"
-priv const CALLS: str = "count sum avg min max coalesce nullif lower upper length trim substring replace concat round abs floor ceil now current_date current_timestamp date_trunc extract row_number rank dense_rank lag lead string_agg array_agg json_agg"
+priv const HINT_WORDS: str = "select from where join left right inner outer full cross on group by order having limit offset insert into values update set delete create table view index drop alter add column distinct as and or not null is in between like exists case when then else end union all except intersect with recursive asc desc primary key foreign references default unique check begin commit rollback explain analyze returning using over partition true false interval truncate current_date current_timestamp"
+/// What can follow a table's name. Anything else there is a name of the person's own.
+priv const AFTER_TABLE: str = "where join left right inner full cross natural on group order limit as using set union having returning offset"
 priv const MONGO: str = "find findOne aggregate countDocuments distinct insertOne insertMany updateOne updateMany deleteOne deleteMany createIndex drop sort limit skip project"
 priv const REDIS: str = "GET SET DEL EXISTS EXPIRE TTL PERSIST TYPE SCAN KEYS HGET HSET HDEL HGETALL LRANGE LPUSH RPUSH LREM SADD SREM SMEMBERS ZADD ZREM ZRANGE XRANGE XADD INCR DECR RENAME INFO DBSIZE MGET MSET"
 
@@ -103,91 +108,408 @@ priv fn offer_as(mut found: Vec<(u64, Hint)>, typed: str, name: str, word: str, 
     found.push((s * 10 + lift, Hint { word: word.clone(), note: note.clone(), kind }))
 }
 
-/// Finds hints for the caret. `eager` also offers when nothing has been typed yet.
-pub fn suggest(text: str, caret: u64, engine: Engine, things: Vec<Thing>, shapes: Map<str, Shape>, eager: bool) -> Hints {
-    let h = Hints { from: caret }
-    let span = Span { at: 0, end: text.len() }
-    for s in statements(text, engine) { if s.at <= caret && s.end >= caret { span = s } }
+/// Finds hints for the caret. Without `asked`, and with nothing typed, only where what comes next is clear.
+pub fn suggest(text: str, caret: u64, engine: Engine, things: Vec<Thing>, shapes: Map<str, Shape>, calls: Vec<Call>, asked: bool) -> Hints {
+    let h = Hints { from: caret, to: caret }
+    let span = span_at(text, caret, engine)
     let part: str = text[span.at..span.end].clone()
     let here = caret - span.at
-    let before: Vec<Piece> = []
-    let typed = ""
+    let (toks, n, word) = toks_of(part, engine, here)
+    // Inside a text, a comment or a number there is nothing to offer.
     for p in lex(part, engine) {
         if p.at >= here { break }
-        // Inside a text or a comment there is nothing to offer.
-        if (p.part is .Text | .Note) && p.end >= here && !(p.part is .Note && p.end < here) { return h }
-        if p.end >= here && p.part is .Word | .Keyword | .Name {
-            h.from = span.at + p.at
-            typed = part[p.at..here].clone()
-            if typed.starts_with("\"") || typed.starts_with("`") || typed.starts_with("[") { typed = typed[1..typed.len()].clone() }
-            break
-        }
-        if p.part is .Number && p.end >= here { return h }
-        if !(p.part is .Space) { before.push(p) }
+        if p.part is .Text && p.end >= here && !(p.end == here && closed(part, p)) || p.part is .Note && (p.end > here || p.end == here && !closed(part, p)) || p.part is .Number && p.end >= here { return h }
     }
-    let n = before.len()
-    let dot = n > 0 && part[before[n - 1].at..before[n - 1].end] == "."
-    if typed.len() == 0 && !dot && !eager { return h }
+    let typed = ""
+    if word is .Some(p) {
+        h.from = span.at + p.at
+        typed = part[p.at..here].clone()
+        if p.part is .Name {
+            typed = typed[1..typed.len()].clone()
+            if p.end == here + 1 { h.to = caret + 1 }
+        }
+    }
+    let dot = n > 0 && toks[n - 1].word == "." && toks[n - 1].part is .Mark
     let found: Vec<(u64, Hint)> = []
     let speech = engine.traits().speech
-    if speech is .Redis { if n == 0 { for w in REDIS.split(" ") { offer(mut found, typed, w, "", .Call, 0) } }; return finish(move h, found) }
-    if speech is .Mongo {
-        if dot && n >= 2 && lower_part(part, before[n - 2]) == "db" { for t in things { offer(mut found, typed, t.name, "collection", .Table, 0) } }
+    if speech is .Redis | .Mongo {
+        if typed.len() == 0 && !dot && !asked { return h }
+        if speech is .Redis { if n == 0 { for w in REDIS.split(" ") { offer(mut found, typed, w, "", .Call, 0) } }; return finish(move h, found) }
+        if dot && n >= 2 && toks[n - 2].word == "db" { for i in best_things(things, typed, "") { offer(mut found, typed, things[i].name, "collection", .Table, 0) } }
         else if dot { for w in MONGO.split(" ") { offer(mut found, typed, w, "", .Call, 0) } }
         else if n == 0 { offer(mut found, typed, "db", "", .Word, 0) }
         else { for t in things { if part.contains(".${t.name}.") { if shapes.get_view(shape_key(t)) is .Some(s) { for f in s.fields { offer(mut found, typed, f.name, f.type_name, .Column, 0) } } else { h.wanted.push(t.clone()) } } } }
         return finish(move h, found)
     }
-    let named = tables_in(part, engine)
-    if dot && n >= 2 {
-        let owner = bare(part, before[n - 2])
-        let low = std.text.ascii_lower_str(owner).clone()
-        for x in named {
-            if std.text.ascii_lower_str(x.alias) == low || std.text.ascii_lower_str(x.table) == low { offer_columns(mut found, mut h, typed, x, things, shapes, engine, 0) }
+    let quiet = typed.len() == 0 && !dot && !asked
+    if quiet && !after_one_sign(text, caret) { return h }
+    let r = read_scopes(toks, n)
+    let w = Writer { text: part, engine, typed: typed.clone(), n, quiet, r }
+    if dot { if n >= 2 { w.after_dot(mut found, mut h, things, shapes) }; return finish(move h, found) }
+    let before: str = if n > 0 && w.r.toks[n - 1].part is .Word | .Keyword { w.r.toks[n - 1].word.clone() } else { "" }
+    let sign: str = if n > 0 && w.r.toks[n - 1].part is .Mark { w.r.toks[n - 1].word.clone() } else { "" }
+    let spot = w.r.spot
+    // After AS comes a name of the person's own.
+    if before == "as" && !(spot.clause is .None | .Other) { return h }
+    w.offer_values(mut found, mut h, things, shapes)
+    if quiet {
+        let spaced = text.byte(caret - 1) == ' '
+        let listed = !spot.inside && spot.clause is .List | .By | .Set
+        let clear = spot.table && spaced || spot.clause is .Columns && (sign == "(" || sign == "," && spaced) || spaced && match before {
+            "where" => true
+            "and" | "or" => spot.clause is .Where | .On && !spot.between
+            "on" => spot.clause is .On
+            "set" => spot.clause is .Set
+            "by" => spot.clause is .By
+            "select" | "distinct" | "returning" => spot.clause is .List
+            _ => sign == "," && listed
         }
-        for t in things { if std.text.ascii_lower_str(t.schema) == low { offer(mut found, typed, engine.plain(t.name), t.sort.word(), .Table, 0) } }
+        if !clear || !found.is_empty() { h.quiet = !found.is_empty(); return finish(move h, found) }
+        h.quiet = true
+    }
+    if spot.table { w.offer_tables(mut found, mut h, things, shapes, calls); return finish(move h, found) }
+    if spot.named {
+        if typed.len() > 1 || asked { for x in AFTER_TABLE.split(" ") { offer(mut found, typed, x, "", .Word, 60) } }
         return finish(move h, found)
     }
-    let last = if n > 0 { lower_part(part, before[n - 1]) } else { "" }
-    let wants_table = last == "from" || last == "join" || last == "into" || last == "update" || last == "table" || last == "describe" || last == "desc" || last == "truncate"
-    if wants_table || typed.len() > 0 {
-        let seen: Vec<str> = []
-        for t in things {
-            let home = t.schema.len() == 0 || t.schema == "public" || t.schema == "dbo" || t.schema == "main"
-            offer_as(mut found, typed, t.name, if home { engine.plain(t.name) } else { "${engine.plain(t.schema)}.${engine.plain(t.name)}" }, t.sort.word(), .Table, if wants_table { 400 } else { 0 })
-            if t.schema.len() > 0 && !seen.contains(t.schema.clone()) { seen.push(t.schema.clone()); offer(mut found, typed, engine.plain(t.schema), "schema", .Schema, if wants_table { 200 } else { 0 }) }
+    // After a value comes a word: `order by total d` is on its way to `desc`.
+    let done = n > 0 && w.value_ends(n - 1)
+    if spot.clause is .On && before == "on" { w.offer_joins(mut found, mut h, things, shapes) }
+    if !(spot.clause is .None | .Values) && !(done && typed.len() == 0) { w.offer_columns(mut found, mut h, things, shapes, if done { 0 } else { 300 }) }
+    if typed.len() > 0 && !(spot.clause is .Columns) {
+        for x in HINT_WORDS.split(" ") { offer(mut found, typed, x, "", .Word, if done { 400 } else if typed.len() > 1 { 60 } else { 0 }) }
+        if !done {
+            for i in best_calls(calls, typed, false) { offer(mut found, typed, calls[i].name, calls[i].args, .Call, 0) }
+            for c in own_calls(engine) { if !c.rows { offer(mut found, typed, c.name, c.args, .Call, 20) } }
         }
-    }
-    if !wants_table {
-        for x in named {
-            offer_columns(mut found, mut h, typed, x, things, shapes, engine, 300)
-            if x.alias.len() > 0 { offer(mut found, typed, x.alias, x.table, .Alias, 100) }
-        }
-        if typed.len() > 0 {
-            for w in HINT_WORDS.split(" ") { offer(mut found, typed, w, "", .Word, if typed.len() > 1 { 60 } else { 0 }) }
-            for w in CALLS.split(" ") { offer(mut found, typed, w, "function", .Call, 0) }
-        }
+        if w.r.queries[spot.query].sources.is_empty() || spot.clause is .None | .Other { w.offer_things(mut found, things, 0) }
     }
     finish(move h, found)
 }
 
-pub fn shape_key(t: Thing) -> str { "${t.schema}.${t.name}" }
+/// Whether a text or a note has its closing sign, so that the caret behind it is outside.
+priv fn closed(text: str, p: Piece) -> bool {
+    let t = text[p.at..p.end]
+    if t.len() < 2 { return false }
+    if p.part is .Note { return t.starts_with("/*") && t.ends_with("*/") && t.len() > 3 }
+    let q = t.byte(0)
+    if q == '$' { return t.byte(t.len() - 1) == '$' }
+    if t.byte(t.len() - 1) != q { return false }
+    // `'it''` is still open.
+    let run: u64 = 0
+    while run + 1 < t.len() && t.byte(t.len() - 1 - run) == q { run += 1 }
+    run % 2 == 1
+}
 
-priv fn offer_columns(mut found: Vec<(u64, Hint)>, mut h: Hints, typed: str, x: Named, things: Vec<Thing>, shapes: Map<str, Shape>, engine: Engine, lift: u64) {
-    let table = std.text.ascii_lower_str(x.table).clone()
-    let schema = std.text.ascii_lower_str(x.schema).clone()
-    for t in things {
-        if std.text.ascii_lower_str(t.name) != table || schema.len() > 0 && std.text.ascii_lower_str(t.schema) != schema { continue }
-        if shapes.get_view(shape_key(t)) is .Some(s) {
-            for f in s.fields { offer(mut found, typed, engine.plain(f.name), f.type_name, .Column, lift) }
-        } else { h.wanted.push(t.clone()) }
-        return
+/// The statement the caret is in, up to the caret when it has only space behind it.
+priv fn span_at(text: str, caret: u64, engine: Engine) -> Span {
+    let last: Option<Span> = .None
+    for s in statements(text, engine) { if s.at <= caret { last = .Some(s) } }
+    let .Some(s) = last else { return Span { at: caret, end: caret } }
+    if s.end >= caret { return s }
+    let ended = engine is .Redis && text[s.end..caret].contains("\n")
+    for p in lex(text[s.end..caret], engine) { if p.part is .Mark || p.part is .Word | .Keyword { ended = true } }
+    if ended { Span { at: caret, end: caret } } else { Span { at: s.at, end: caret } }
+}
+
+/// Whether the caret stands right after one space, bracket, comma or equals sign, and not before a word. Space that
+/// only moves a line to the right is not an invitation.
+priv fn after_one_sign(text: str, caret: u64) -> bool {
+    if caret == 0 { return false }
+    if caret < text.len() { let c = text.byte(caret); if word_kind(c) == 1 || c == '"' || c == '\'' || c == '`' { return false } }
+    let b = text.byte(caret - 1)
+    if b == '(' || b == '=' { return true }
+    b == ' ' && caret > 1 && word_kind(text.byte(caret - 2)) != 0
+}
+
+/// A statement that is being written, and the word at its caret.
+priv struct Writer { text: str, engine: Engine, typed: str, n: u64, quiet: bool, r: Reading }
+
+/// Whether token `i` ends a value, so that no other value can follow it.
+priv fn Writer.value_ends(w: Writer, i: u64) -> bool {
+    let t: view Tok = w.r.toks[i]
+    let after_dot = i > 0 && w.r.toks[i - 1].part is .Mark && w.r.toks[i - 1].word == "."
+    match t.part {
+        .Word | .Name | .Number | .Text | .Slot => true
+        .Keyword => after_dot || t.word == "end" || t.word == "null" || t.word == "true" || t.word == "false" || t.word.starts_with("current_")
+        .Mark => t.word == ")" || t.word == "]" || t.word == "*" && (i == 0 || after_dot || !w.value_ends(i - 1))
+        _ => false
     }
 }
 
+/// Names after `owner.`: the columns of a source, or the tables of a schema.
+priv fn Writer.after_dot(w: Writer, mut found: Vec<(u64, Hint)>, mut h: Hints, things: Vec<Thing>, shapes: Map<str, Shape>) {
+    let owner: str = w.r.toks[w.n - 2].word.clone()
+    let schema: str = if w.n >= 4 && w.r.toks[w.n - 3].word == "." { w.r.toks[w.n - 4].word.clone() } else { "" }
+    let spot = w.r.spot
+    // The name a source begins with, up to its dot.
+    let table = spot.table || spot.clause is .From | .Into && spot.sources > 0 && w.r.queries[spot.query].sources[spot.sources - 1].called() == owner && w.starts_source(w.n - 2)
+    if !table {
+        let at: Option<u64> = .Some(spot.query)
+        while at is .Some(q) {
+            for s in w.r.queries[q].sources {
+                let same = std.text.eq_ignore_ascii_case(s.called(), owner) && (schema.len() == 0 || std.text.eq_ignore_ascii_case(s.schema, schema))
+                if same { w.offer_fields(mut found, w.r.holds(q, s, things, shapes, mut h.wanted), shapes, "", 0); if !found.is_empty() || !h.wanted.is_empty() { return } }
+            }
+            at = w.r.queries[q].sees
+        }
+    }
+    if schema.len() == 0 { for i in best_things(things, w.typed, owner) { offer_as(mut found, w.typed, things[i].name, w.engine.plain(things[i].name), things[i].sort.word(), .Table, 0) } }
+}
+
+/// Whether a table is named at token `i`: after `FROM`, `JOIN` or a comma.
+priv fn Writer.starts_source(w: Writer, i: u64) -> bool {
+    if i == 0 { return false }
+    let t: view Tok = w.r.toks[i - 1]
+    t.part is .Mark && (t.word == "," || t.word == "(") || t.part is .Keyword | .Word && (t.word == "from" || t.word == "join" || t.word == "into" || t.word == "update" || t.word == "table" || t.word == "only" || t.word == "using" || t.word == "lateral" || t.word == "apply")
+}
+
+/// The words a column can hold, behind `status =` or in `status IN (`.
+priv fn Writer.offer_values(w: Writer, mut found: Vec<(u64, Hint)>, mut h: Hints, things: Vec<Thing>, shapes: Map<str, Shape>) {
+    let toks: view Vec<Tok> = w.r.toks
+    let i = w.n
+    let had: Vec<str> = []
+    let mark = fn_mark(toks, i)
+    if mark == "=" || mark == ">" {
+        i -= 1
+        if mark == ">" { if fn_mark(toks, i) != "<" { return }; i -= 1 }
+        else if fn_mark(toks, i) == "!" || fn_mark(toks, i) == "=" { i -= 1 }
+        else if fn_mark(toks, i) == "<" || fn_mark(toks, i) == ">" || fn_mark(toks, i) == ":" { return }
+    } else if mark == "(" || mark == "," {
+        if mark == "," && w.quiet && w.text.len() == 0 { return }
+        // Back over the values before it.
+        while fn_mark(toks, i) == "," && i >= 2 && toks[i - 2].part is .Text | .Number { had.push(w.text[toks[i - 2].at..toks[i - 2].end].clone()); i -= 2 }
+        if fn_mark(toks, i) != "(" { return }
+        i -= 1
+        if i == 0 || !(toks[i - 1].part is .Keyword) || toks[i - 1].word != "in" { return }
+        i -= 1
+        if i > 0 && toks[i - 1].part is .Keyword && toks[i - 1].word == "not" { i -= 1 }
+    } else { return }
+    if i == 0 || !(toks[i - 1].part is .Word | .Name | .Keyword) { return }
+    let owner: str = if i >= 3 && fn_mark(toks, i - 1) == "." { toks[i - 3].word.clone() } else { "" }
+    let .Some(f) = w.r.field(w.r.spot.query, owner, toks[i - 1].word, things, shapes, mut h.wanted) else { return }
+    let words: Vec<str> = []
+    let listed = if f.choices.is_empty() { type_choices(f.type_name) } else { f.choices.clone() }
+    for c in listed { words.push(w.engine.literal(c)) }
+    if words.is_empty() && f.kind == BOOL { words = if w.engine is .SqlServer { ["1", "0"] } else { ["true", "false"] } }
+    for k in 0..words.len() {
+        if had.contains(words[k].clone()) { continue }
+        let bare: str = if k < listed.len() { listed[k].clone() } else { words[k].clone() }
+        // They stay in the order the type has them.
+        offer_as(mut found, w.typed, bare, words[k], "", .Value, 900 - std.num.min<u64>(k, 300))
+    }
+}
+
+/// The sign before token `i`, or nothing.
+priv fn fn_mark(toks: Vec<Tok>, i: u64) -> str { if i > 0 && toks[i - 1].part is .Mark { toks[i - 1].word.clone() } else { "" } }
+
+/// The tables one key away from what the query already reads, by their places in `things`.
+priv fn Writer.near(w: Writer, mut h: Hints, things: Vec<Thing>, shapes: Map<str, Shape>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let q = w.r.spot.query
+    for k in 0..w.r.spot.sources {
+        let .Table { key } = w.r.holds(q, w.r.queries[q].sources[k], things, shapes, mut h.wanted) else { continue }
+        let .Some(s) = shapes.get_view(key) else { continue }
+        for both in [s.bonds.clone(), s.inbound.clone()] {
+            for b in both {
+                let to = Source { schema: if b.schema.len() > 0 { b.schema.clone() } else { s.thing.schema.clone() }, table: b.table.clone() }
+                if to.thing(things) is .Some(i) { if !out.contains(i) { out.push(i) } }
+            }
+        }
+    }
+    out
+}
+
+priv fn Writer.offer_tables(w: Writer, mut found: Vec<(u64, Hint)>, mut h: Hints, things: Vec<Thing>, shapes: Map<str, Shape>, calls: Vec<Call>) {
+    if w.r.spot.joined { for i in w.near(mut h, things, shapes) { offer_as(mut found, w.typed, things[i].name, w.path(things[i]), "linked", .Table, 900) } }
+    for x in w.r.withs(w.r.spot.query) { offer_as(mut found, w.typed, x, w.engine.plain(x), "with", .Table, 500) }
+    w.offer_things(mut found, things, 400)
+    if w.typed.len() > 0 && w.r.spot.clause is .From {
+        for i in best_calls(calls, w.typed, true) { offer(mut found, w.typed, calls[i].name, calls[i].args, .Call, 0) }
+        for c in own_calls(w.engine) { if c.rows { offer(mut found, w.typed, c.name, c.args, .Call, 0) } }
+        for x in ["select", "lateral"] { offer(mut found, w.typed, x, "", .Word, 0) }
+    }
+}
+
+priv fn Writer.path(w: Writer, t: Thing) -> str { if at_home(t.schema) { w.engine.plain(t.name) } else { "${w.engine.plain(t.schema)}.${w.engine.plain(t.name)}" } }
+
+/// Tables and schemas of the database, the best of them.
+priv fn Writer.offer_things(w: Writer, mut found: Vec<(u64, Hint)>, things: Vec<Thing>, lift: u64) {
+    for i in best_things(things, w.typed, "") {
+        let t: view Thing = things[i]
+        let word = w.path(t)
+        // One that is offered already, as linked, is not offered twice.
+        if (found.any { f => f.1.kind is .Table && f.1.word == word }) { continue }
+        offer_as(mut found, w.typed, t.name, word, t.sort.word(), .Table, lift)
+    }
+    let last: u64 = things.len()
+    for i in 0..things.len() {
+        if things[i].schema.len() == 0 || last < things.len() && things[last].schema == things[i].schema { continue }
+        last = i
+        offer(mut found, w.typed, w.engine.plain(things[i].schema), "schema", .Schema, lift / 2)
+    }
+}
+
+/// `orders.customer_id = customers.id`, for every key between the table just joined and those before it.
+priv fn Writer.offer_joins(w: Writer, mut found: Vec<(u64, Hint)>, mut h: Hints, things: Vec<Thing>, shapes: Map<str, Shape>) {
+    let q = w.r.spot.query
+    let all: view Vec<Source> = w.r.queries[q].sources
+    if w.r.spot.sources < 2 { return }
+    let new: view Source = all[w.r.spot.sources - 1]
+    let mine = w.r.holds(q, new, things, shapes, mut h.wanted)
+    for k in 0..w.r.spot.sources - 1 {
+        let old: view Source = all[w.r.spot.sources - 2 - k]
+        if std.text.eq_ignore_ascii_case(new.called(), old.called()) { continue }
+        let theirs = w.r.holds(q, old, things, shapes, mut h.wanted)
+        w.join_on(mut found, new, mine, old, things, shapes, 900 - k)
+        w.join_on(mut found, old, theirs, new, things, shapes, 900 - k)
+    }
+}
+
+/// The keys of `a` that point at `b`.
+priv fn Writer.join_on(w: Writer, mut found: Vec<(u64, Hint)>, a: Source, held: Holds, b: Source, things: Vec<Thing>, shapes: Map<str, Shape>, lift: u64) {
+    let .Table { key } = held else { return }
+    let .Some(s) = shapes.get_view(key) else { return }
+    let .Some(there) = b.thing(things) else { return }
+    if w.r.names_with(w.r.spot.query, b) { return }
+    for x in s.bonds {
+        let to = Source { schema: if x.schema.len() > 0 { x.schema.clone() } else { s.thing.schema.clone() }, table: x.table.clone() }
+        if to.thing(things) != .Some(there) || x.cols.len() != x.to_cols.len() || x.cols.is_empty() { continue }
+        let word = ""
+        for i in 0..x.cols.len() {
+            if i > 0 { word.push(" and ") }
+            word.push("${w.engine.plain(a.called())}.${w.engine.plain(x.cols[i])} = ${w.engine.plain(b.called())}.${w.engine.plain(x.to_cols[i])}")
+        }
+        offer_as(mut found, w.typed, x.cols[0], word, "", .Join, lift)
+    }
+}
+
+/// The columns this place can name: those of its own query first, then of the queries around it.
+priv fn Writer.offer_columns(w: Writer, mut found: Vec<(u64, Hint)>, mut h: Hints, things: Vec<Thing>, shapes: Map<str, Shape>, lift: u64) {
+    let spot = w.r.spot
+    let own: view Query = w.r.queries[spot.query]
+    let start = if w.n > 0 { w.r.toks[w.n - 1].word.clone() } else { "" }
+    if spot.clause is .Columns || spot.clause is .Set && (start == "set" || start == "," && !spot.inside) {
+        if own.sources.is_empty() { return }
+        let held = w.r.holds(spot.query, own.sources[0], things, shapes, mut h.wanted)
+        let some: Vec<(u64, Hint)> = []
+        w.offer_fields(mut some, held, shapes, "", lift)
+        for f in some { if !(spot.clause is .Columns && w.listed(f.1.word)) { found.push(f.clone()) } }
+        return
+    }
+    let at: Option<u64> = .Some(spot.query)
+    let lifted = lift
+    let inner: Vec<(Source, Holds)> = []
+    while at is .Some(q) {
+        let here: Vec<(Source, Holds)> = []
+        for s in w.r.queries[q].sources { here.push((s.clone(), w.r.holds(q, s, things, shapes, mut h.wanted))) }
+        for k in 0..here.len() {
+            let some: Vec<(u64, Hint)> = []
+            w.offer_fields(mut some, here[k].1, shapes, "", lifted)
+            for f in some {
+                // A name that two of them have needs to say whose it is.
+                let twice = false
+                let name = unquoted(f.1.word)
+                for j in 0..here.len() { if j != k && has_field(here[j].1, shapes, name) { twice = true } }
+                for x in inner { if has_field(x.1, shapes, name) { twice = true } }
+                if spot.clause is .Using { if twice { offer(mut found, w.typed, f.1.word, f.1.note, .Column, lifted) }; continue }
+                let hint = f.1.clone()
+                if twice && here[k].0.called().len() > 0 { hint.word = "${w.engine.plain(here[k].0.called())}.${hint.word}" }
+                if !(found.any { y => y.1.word == hint.word }) { found.push((f.0, hint)) }
+            }
+            let name = here[k].0.called()
+            if name.len() > 0 && !(spot.clause is .Using) && (here[k].0.alias.len() > 0 || here.len() > 1 || w.typed.len() > 0) { offer(mut found, w.typed, w.engine.plain(name), if here[k].0.alias.len() > 0 { here[k].0.table.clone() } else { "table" }, .Alias, lifted / 3) }
+        }
+        for x in move here { inner.push(x) }
+        if spot.clause is .Using { break }
+        lifted = lifted / 2
+        at = w.r.queries[q].sees
+    }
+    // Names given in the list can be sorted and grouped by.
+    if spot.clause is .By { for x in w.r.given(spot.query) { offer(mut found, w.typed, w.engine.plain(x), "", .Column, lift) } }
+}
+
+/// Whether the brackets at the caret name this column already.
+priv fn Writer.listed(w: Writer, word: str) -> bool {
+    let i = w.n
+    while i > 0 {
+        i -= 1
+        let t: view Tok = w.r.toks[i]
+        if t.part is .Mark { if t.word == "(" { return false }; continue }
+        if std.text.eq_ignore_ascii_case(t.word, word) || w.engine.plain(t.word) == word { return true }
+    }
+    false
+}
+
+/// Whether a source has a column with the name that was written, quoted or not.
+priv fn has_field(h: Holds, shapes: Map<str, Shape>, name: str) -> bool {
+    match h {
+        .Nothing => false
+        .Table { key } => if shapes.get_view(key) is .Some(s) { s.fields.any { f => f.name.len() == name.len() && std.text.eq_ignore_ascii_case(f.name, name) } } else { false }
+        .Made { fields } => fields.any { f => f.name.len() == name.len() && std.text.eq_ignore_ascii_case(f.name, name) }
+    }
+}
+
+/// A name without the quotes `Engine.plain` gave it.
+priv fn unquoted(word: str) -> str {
+    let c: u8 = if word.len() > 1 { word.byte(0) } else { 0 }
+    if c == '"' || c == '`' || c == '[' { word[1..word.len() - 1].clone() } else { word.clone() }
+}
+
+/// The best columns of one source.
+priv fn Writer.offer_fields(w: Writer, mut found: Vec<(u64, Hint)>, held: Holds, shapes: Map<str, Shape>, owner: str, lift: u64) {
+    match held {
+        .Nothing => {}
+        .Table { key } => if shapes.get_view(key) is .Some(s) { for (m, i) in best_fields(s.fields, w.typed) { found.push((m * 10 + lift, Hint { word: w.engine.plain(s.fields[i].name), note: s.fields[i].type_name.clone(), kind: .Column })) } }
+        .Made { fields } => for (m, i) in best_fields(fields, w.typed) { found.push((m * 10 + lift, Hint { word: w.engine.plain(fields[i].name), note: fields[i].type_name.clone(), kind: .Column })) }
+    }
+}
+
+pub fn shape_key(t: Thing) -> str { "${t.schema}.${t.name}" }
+
+/// No list is longer. Typing brings the rest.
+priv const MOST: u64 = 60
+
+/// The places of the best answers, without making a hint of each one.
+priv fn best(mut marks: Vec<(u64, u64)>) -> Vec<u64> {
+    if marks.len() > MOST && (marks.any { m => m.0 != marks[0].0 }) { marks.sort_by { a, b => if a.0 != b.0 { if a.0 > b.0 { .Less } else { .Greater } } else if a.1 < b.1 { .Less } else { .Greater } } }
+    let out: Vec<u64> = []
+    for i in 0..std.num.min<u64>(marks.len(), MOST) { out.push(marks[i].1) }
+    out
+}
+
+/// The tables that answer what was typed, all of them or those of one schema.
+priv fn best_things(things: Vec<Thing>, typed: str, schema: str) -> Vec<u64> {
+    let marks: Vec<(u64, u64)> = []
+    for i in 0..things.len() {
+        let t: view Thing = things[i]
+        if schema.len() > 0 && !std.text.eq_ignore_ascii_case(t.schema, schema) { continue }
+        let m = match_score(t.name, typed)
+        if m == 0 && t.schema.len() > 0 && !at_home(t.schema) { m = match_score("${t.schema}.${t.name}", typed) }
+        if m > 0 { marks.push((m, i)) }
+    }
+    best(mut marks)
+}
+
+priv fn best_calls(calls: Vec<Call>, typed: str, rows: bool) -> Vec<u64> {
+    let marks: Vec<(u64, u64)> = []
+    for i in 0..calls.len() { if rows && !calls[i].rows { continue }; let m = match_score(calls[i].name, typed); if m > 0 { marks.push((m, i)) } }
+    best(mut marks)
+}
+
+/// The best columns with their marks, by name when they are equal.
+priv fn best_fields(fields: Vec<Field>, typed: str) -> Vec<(u64, u64)> {
+    let marks: Vec<(u64, u64)> = []
+    for i in 0..fields.len() { let m = match_score(fields[i].name, typed); if m > 0 { marks.push((m, i)) } }
+    marks.sort_by { a, b => if a.0 != b.0 { if a.0 > b.0 { .Less } else { .Greater } } else if fields[a.1].name < fields[b.1].name { .Less } else { .Greater } }
+    while marks.len() > MOST { let _ = marks.pop() ?? (0, 0) }
+    marks
+}
+
 priv fn finish(move h: Hints, found: Vec<(u64, Hint)>) -> Hints {
-    let order = found.clone()
-    order.sort_by { a, b => if a.0 != b.0 { if a.0 > b.0 { .Less } else { .Greater } } else { if a.1.word < b.1.word { .Less } else { .Greater } } }
-    for i in 0..std.num.min<u64>(order.len(), 60) { h.items.push(order[i].1.clone()) }
+    let order: Vec<u64> = []
+    for i in 0..found.len() { order.push(i) }
+    order.sort_by { a, b => if found[a].0 != found[b].0 { if found[a].0 > found[b].0 { .Less } else { .Greater } } else if found[a].1.word < found[b].1.word { .Less } else { .Greater } }
+    for i in 0..std.num.min<u64>(order.len(), MOST) { h.items.push(found[order[i]].1.clone()) }
     h
 }

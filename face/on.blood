@@ -207,6 +207,8 @@ pub fn App.hear_msg(mut a: App, msg: Msg) {
             a.sessions[s].things = []
             a.sessions[s].listed = false
             a.sessions[s].shapes = Map.new()
+            a.sessions[s].calls = []
+            a.sessions[s].called = false
             a.sessions[s].asked = Set.new()
             a.sessions[s].tabs.retain { t => t.kind is .Query }
             a.sessions[s].tab = 0
@@ -515,6 +517,7 @@ pub fn App.escape(mut a: App) {
     let s = a.here
     let i = a.sessions[s].tab
     if a.asking_here() { a.ask_drop(); return }
+    a.sessions[s].tabs[i].hoping = 0
     if a.sessions[s].tabs[i].hints is .Some(_) { a.sessions[s].tabs[i].hints = .None; return }
     if a.sessions[s].tabs[i].grid.typing is .Some(_) { a.end_cell(false, 0, 0); return }
     if a.sessions[s].tabs[i].find is .Some(_) { a.sessions[s].tabs[i].find = .None; a.focus = .Some(editor_id()); return }

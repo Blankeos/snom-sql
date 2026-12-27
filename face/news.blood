@@ -36,11 +36,9 @@ pub fn App.hear_note(mut a: App, move n: Note) {
             let k = shape_key(shape.thing)
             a.sessions[at].shapes.insert(k, shape)
             // The hints were waiting for these columns.
-            if at == a.here && a.has_tab() {
-                let t: view Tab = a.sessions[at].tabs[a.sessions[at].tab]
-                if t.hints is .Some(_) || t.hoping == t.script.caret + 1 { a.ask_hints(false) }
-            }
+            if at == a.here { a.renew_hints() }
         }
+        .Calls { calls } => a.sessions[at].calls = calls
         .Page { to, ask, got, shape, count } => a.hear_page(at, to, ask, move got, move shape, count)
         .Ran { to, got } => {
             let .Some(i) = a.tab_of(at, to) else { return }
@@ -60,7 +58,7 @@ pub fn App.hear_note(mut a: App, move n: Note) {
                 let l = a.letter()
                 a.sessions[at].tabs[i].measure(l)
             }
-            if changes && makes_things(a.sessions[at].tabs[i].results[n].sql) { a.job(a.sessions[at].lanes, .Things); a.sessions[at].shapes = Map.new(); a.sessions[at].asked = Set.new() }
+            if changes && makes_things(a.sessions[at].tabs[i].results[n].sql) { a.job(a.sessions[at].lanes, .Things); a.sessions[at].shapes = Map.new(); a.sessions[at].called = false; a.sessions[at].asked = Set.new() }
         }
         .Finished { to, fault, sql, took_ns } => {
             let .Some(i) = a.tab_of(at, to) else { return }
@@ -87,6 +85,7 @@ pub fn App.hear_note(mut a: App, move n: Note) {
             if altered {
                 a.sessions[at].tabs[i].shape = .None
                 a.sessions[at].shapes = Map.new()
+                a.sessions[at].called = false
                 a.sessions[at].asked = Set.new()
                 a.job(a.sessions[at].lanes, .Things)
             }

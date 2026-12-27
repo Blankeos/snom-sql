@@ -302,6 +302,57 @@ def long_list():
     assert "tab=part_" in said[0] and int(said[0].split("tab=part_")[1][:2]) > 15, said
 
 
+def spell(text):
+    """Typed one letter at a time, as a person does. `type` alone is more like a paste."""
+    return ["key space" if c == " " else f"type {c}" for c in text] + ["idle", "wait 40"]
+
+
+def sql_of(line):
+    return line.split("sql=[")[1].split("]")[0]
+
+
+def list_opens():
+    """The list opens by itself after a space, and until somebody moves into it no key means anything else."""
+    d = Desk("hints")
+    said = d.play(*spell("select * from "), "say", "key enter", "say", "key back", "key back", "key space", "wait 40", "say", "key tab", "say",
+                  *spell("orders where "), "say", "key esc", "wait 60", "say", *spell("st"), "say", "key enter", "say")
+    assert "quiet" in said[0] and "orders" in said[0], said[0]
+    assert sql_of(said[1]) == "select * from \\n" and "hints" not in said[1], said[1]
+    assert "quiet" in said[2] and sql_of(said[2]) == "select * from ", said[2]
+    assert "hints" not in said[3] and sql_of(said[3]).startswith("select * from  "), said[3]
+    assert "quiet" in said[4] and "customer_id" in said[4], said[4]
+    assert "hints" not in said[5] and sql_of(said[5]) == sql_of(said[4]), said[5]
+    assert "chosen=status" in said[6], said[6]
+    assert sql_of(said[7]).endswith("where status"), said[7]
+
+
+def list_taken():
+    """Moving into the list takes Return, for a table, a whole join and a value."""
+    d = Desk("taken")
+    with sqlite3.connect(d.path) as db:
+        db.execute("create table parcels(id integer primary key, order_id integer references orders(id), state \"enum('packed','sent')\")")
+    said = d.play(*spell("select * from parcels join "), *keys("down", "enter"), "say", *spell(" on "), "say", *keys("down", "enter"), "say",
+                  *spell(" where state = "), "say", *keys("up", "enter"), "say", "key cmd+enter", "idle", "wait 60", "say")
+    assert sql_of(said[0]) == "select * from parcels join orders", said[0]
+    assert "quiet: parcels.order_id = orders.id" in said[1], said[1]
+    assert sql_of(said[2]).endswith("on parcels.order_id = orders.id"), said[2]
+    assert "hints=2 quiet: 'packed' (); 'sent'" in said[3], said[3]
+    assert sql_of(said[4]).endswith("where state = 'sent'"), said[4]
+    assert "error" not in said[5], said[5]
+
+
+def list_stays_away():
+    """Not in vim's normal mode, not in a text, not for a phrase put in at once, and Escape still leaves insert mode."""
+    d = Desk("away")
+    (d.home / "settings.json").write_text(json.dumps({"vim": True}))
+    said = d.play(*spell("select * from "), "say", "key esc", "type x", "wait 40", "say", "key space", "wait 60", "say")
+    assert "quiet" in said[0], said[0]
+    assert sql_of(said[1]) == "select * from" and "hints" not in said[1], said[1]
+    assert "hints" not in said[2] and sql_of(said[2]) == "select * from", said[2]
+    said = Desk("away2").play("type select * from ", "wait 60", "say", *spell("orders where note = 'come from "), "say")
+    assert "hints" not in said[0] and "hints" not in said[1], said
+
+
 def closed_port():
     said = Desk("closed").play("say", open=["postgres://me@127.0.0.1:9/shop"])
     assert "up=false" in said[0] and "Nothing is listening" in said[0], said
@@ -325,7 +376,7 @@ def try_one(case):
 
 
 cases = [edit_waits, edit_saves, edit_undone, delete_row, failed_batch, drop_asks, drop_agreed, wide_delete_asks, production_asks, read_only,
-         paging, mistakes, several, imports, backs_up, restores, plain_sql_is_no_backup, exports, structure, comes_back, keeps_no_password, asks_an_agent, switches, long_list, closed_port, broken_file, shapes_index, newer_told, newer_quiet, newer_off]
+         paging, mistakes, several, imports, backs_up, restores, plain_sql_is_no_backup, exports, structure, comes_back, keeps_no_password, asks_an_agent, switches, long_list, list_opens, list_taken, list_stays_away, closed_port, broken_file, shapes_index, newer_told, newer_quiet, newer_off]
 if len(sys.argv) > 1:
     cases = [c for c in cases if c.__name__ in sys.argv[1:]]
 with ThreadPoolExecutor(4) as pool:

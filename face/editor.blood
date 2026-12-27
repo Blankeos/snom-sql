@@ -61,6 +61,8 @@ pub fn Tab.edit_event(mut t: Tab, e: ui.InputEvent, vim: bool, engine: Engine, s
 }
 
 priv fn Tab.edit_step(mut t: Tab, e: ui.InputEvent, vim: bool, engine: Engine, size: f32, letter: f32, now: u64) -> EditWish {
+    // Whatever the person does next, hints that were on their way are for a place they have left.
+    if e.kind is .Down { .. } | .Text { .. } | .Key { .. } { t.hoping = 0 }
     let normal = vim && !(t.vim.mode is .Insert)
     match e.kind {
         .Wheel { dx, dy, .. } => { t.ex += dx.to_f64(); t.ey += dy.to_f64(); t.limit_edit(size, letter); t.hints = .None }
@@ -89,7 +91,8 @@ priv fn Tab.edit_step(mut t: Tab, e: ui.InputEvent, vim: bool, engine: Engine, s
             if vim { t.vim.typed = "${t.vim.typed}${text}" }
             t.type_text("${text}", now)
             t.reveal_caret(size, letter)
-            return if text.len() == 1 && word_kind(text.byte(0)) != 1 && text != "." { t.hints = .None; .None } else { .Suggest { eager: false } }
+            // Several letters at once are a phrase, and one that ends with a space is done.
+            return if text.ends_with(" ") { t.hints = .None; .None } else { .Suggest { eager: false } }
         }
         .Key { key, .. } => return t.edit_key(key, e.mods, vim, normal, engine, size, letter, now)
         _ => {}
@@ -136,11 +139,14 @@ priv fn Tab.edit_key(mut t: Tab, key: ui.KeyIn, m: ui.Mods, vim: bool, normal: b
     if hinting {
         let h: HintBox = match t.hints { .Some(x) => x.clone(), .None => HintBox { hints: Hints {} } }
         let n = h.hints.items.len()
+        // A list that opened by itself has nothing chosen until the person moves into it.
+        let quiet = h.hints.quiet
+        let plain = !m.cmd && !m.opt && !m.shift && !m.ctrl
         match key {
-            .Down => { h.at = if h.at + 1 < n { h.at + 1 } else { 0 }; t.hints = .Some(h); return .None }
-            .Up => { h.at = if h.at > 0 { h.at - 1 } else { n - 1 }; t.hints = .Some(h); return .None }
-            .Enter | .Tab => if !m.cmd { t.take_hint(h.at, now); t.reveal_caret(size, letter); return .None }
-            .Escape => { t.hints = .None; return .None }
+            .Down => if plain || !quiet { h.at = if quiet || h.at + 1 >= n { 0 } else { h.at + 1 }; h.hints.quiet = false; t.hints = .Some(h); return .None }
+            .Up => if plain || !quiet { h.at = if h.at > 0 && !quiet { h.at - 1 } else { n - 1 }; h.hints.quiet = false; t.hints = .Some(h); return .None }
+            .Enter | .Tab => if !m.cmd && !quiet { t.take_hint(h.at, now); t.reveal_caret(size, letter); return .None }
+            .Escape => { t.hints = .None; if !(quiet && vim) { return .None } }
             _ => {}
         }
     }
@@ -169,7 +175,7 @@ priv fn Tab.edit_key(mut t: Tab, key: ui.KeyIn, m: ui.Mods, vim: bool, normal: b
         .PageDown => t.script.vertical((t.eh / Tab.step_y(size)).to_i64() - 1, m.shift)
         .Home => t.script.go(t.script.start(line), m.shift)
         .End => t.script.go(t.script.stop(line), m.shift)
-        .Space => if normal { return t.vim_step(" ", now, size, letter) } else if m.ctrl { return .Suggest { eager: true } } else { t.script.type_in(" ", now); if vim { t.vim.typed = "${t.vim.typed} " } }
+        .Space => if normal { return t.vim_step(" ", now, size, letter) } else if m.ctrl { return .Suggest { eager: true } } else { t.script.type_in(" ", now); if vim { t.vim.typed = "${t.vim.typed} " }; wish = .Suggest { eager: false } }
         .Enter => if normal { t.script.vertical(1, false) } else { t.script.new_line(now); if vim { t.vim.typed = "${t.vim.typed}\n" } }
         .Tab => if normal { return .None } else { t.script.indent(m.shift, now) }
         .Backspace => {
@@ -227,11 +233,12 @@ pub fn Tab.take_hint(mut t: Tab, at: u64, now: u64) {
     t.hints = .None
     if at >= h.hints.items.len() || h.hints.from > t.script.caret { return }
     let it = h.hints.items[at].clone()
-    let end = t.script.caret
-    if it.kind is .Call && !it.word.starts_with("current_") {
+    let end = std.num.min<u64>(std.num.max<u64>(h.hints.to, t.script.caret), t.script.text.len())
+    if it.kind is .Call {
         let open = end < t.script.text.len() && t.script.text.byte(end) == '('
         t.script.replace(h.hints.from, end, if open { it.word.clone() } else { "${it.word}()" }, now)
-        if !open { t.script.go(t.script.caret - 1, false) }
+        // Between the brackets, unless nothing goes there.
+        if !open && it.note.len() > 0 { t.script.go(t.script.caret - 1, false) }
         return
     }
     t.script.replace(h.hints.from, end, it.word, now)
@@ -420,27 +427,32 @@ pub fn draw_hints(mut v: ui.View<Msg>, a: App, t: Tab, x: f32, y: f32) {
     let step = Tab.step_y(size)
     let shown = std.num.min<u64>(h.hints.items.len(), 9)
     let tall = shown.to_f32() * 26.0 + 8.0
+    // Joins and functions have more to say.
+    let long = h.hints.items.any { it => it.word.len() + it.note.len() > 40 && it.kind is .Call | .Join }
+    let wide: f32 = if long { std.num.min<f32>(480.0, std.num.max<f32>(a.w - x - 12.0, 340.0)) } else { 340.0 }
     let cx = x + EDIT_GUTTER + t.script.column(h.hints.from).to_f32() * size * a.cell - t.ex.to_f32() - 28.0
     let cy = y + 8.0 + (t.script.line_of(t.script.caret).to_f64() * step.to_f64() - t.ey).to_f32() + step + 2.0
     if cy + tall > a.h - 8.0 { cy = cy - step - tall - 4.0 }
-    cx = std.num.clamp<f32>(cx, x + 4.0, std.num.max<f32>(a.w - 348.0, x + 4.0))
+    cx = std.num.clamp<f32>(cx, x + 4.0, std.num.max<f32>(a.w - wide - 8.0, x + 4.0))
     let from = if h.at >= shown { h.at + 1 - shown } else { 0 }
     v.col("hints", ui.Box { h: .Fill, w: .Fill, pad: ui.Insets { left: cx, top: cy, right: 0.0, bottom: 0.0 } }) { mut v =>
         let st = float_style(l)
         st.pad = ui.Insets.all(4.0)
         st.radius = l.r2 + 4.0
         st.blocks_input = false
-        v.col("panel", ui.Box { w: .Fixed { pt: 340.0 }, h: .Fixed { pt: tall }, style: v.style(st) }) { mut v =>
+        v.col("panel", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: tall }, style: v.style(st) }) { mut v =>
             for i in from..from + shown {
                 let it: view Hint = h.hints.items[i]
-                let on = i == h.at
+                let on = i == h.at && !h.hints.quiet
                 v.row_ix(i, ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 8.0, style: v.style(ui.Style { pad: ui.Insets.xy(7.0, 0.0), radius: l.r2, bg: .Some(if on { l.pick } else { ui.Color.clear() }), hover_bg: .Some(l.hush) }) }) { mut v =>
                     v.on_click(.Hint(i))
-                    let (sym, c) = match it.kind { .Column => ("circle.fill", l.number), .Table => ("tablecells", l.accent), .Schema => ("folder", l.time), .Alias => ("link", l.dim), .Word => ("textformat", l.word), .Call => ("function", l.string) }
+                    let (sym, c) = match it.kind { .Column => ("circle.fill", l.number), .Table => ("tablecells", l.accent), .Schema => ("folder", l.time), .Alias => ("link", l.dim), .Word => ("textformat", l.word), .Call => ("function", l.string), .Join => ("link", l.accent), .Value => ("tag", l.string) }
                     v.system_symbol("what", sym, 14.0, if it.kind is .Column { 6.0 } else { 10.5 }, ui.FACE_MEDIUM, ui.IconTint.Color { color: c })
-                    v.text_box("word", fit(mut v, it.word, mono(12.0), 190.0), .Hug, .Hug, v.style(ui.Style { font: mono(12.0), color: .Some(l.ink) }))
+                    let word = fit(mut v, it.word, mono(12.0), if it.note.len() == 0 { wide - 50.0 } else { wide - 140.0 })
+                    let left = wide - 66.0 - v.measure_text(word, mono(12.0))
+                    v.text_box("word", word, .Hug, .Hug, v.style(ui.Style { font: mono(12.0), color: .Some(l.ink) }))
                     v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
-                    words(mut v, "note", fit(mut v, it.note, face(11.0, ui.FACE_REGULAR), 90.0), 11.0, ui.FACE_REGULAR, l.faint)
+                    words(mut v, "note", fit(mut v, it.note, face(11.0, ui.FACE_REGULAR), left), 11.0, ui.FACE_REGULAR, l.faint)
                 }
             }
         }
