@@ -1,0 +1,67 @@
+/// Asks a database which functions it has besides the usual ones.
+namespace snom
+
+/// Sorted by name. Empty where the usual ones are all that can be known.
+pub fn Db.calls(mut d: Db) -> Vec<Call> needs { Line } fails { Fault } {
+    match d.engine.traits().speech {
+        .Pg => d.pg_calls()?
+        .MySql => d.my_calls()?
+        .Sqlite => d.lite_calls()?
+        .Duck => d.named_calls("SELECT function_name, coalesce(array_to_string(any_value(parameters), ', '), ''), CASE WHEN max(function_type) = 'table' THEN 'true' ELSE '' END FROM duckdb_functions() WHERE function_name SIMILAR TO '[a-z][a-z0-9_]*' GROUP BY 1 ORDER BY 1 LIMIT ${CALLS_MOST}")?
+        .Click => d.named_calls("SELECT name, 'value, …', '' FROM system.functions WHERE match(name, '^[A-Za-z][A-Za-z0-9_]*$$') ORDER BY name LIMIT ${CALLS_MOST}")?
+        _ => []
+    }
+}
+
+priv const CALLS_MOST: u64 = 6000
+
+/// Rows of a name, what it takes, and `true` when it gives rows.
+priv fn Db.named_calls(mut d: Db, sql: str) -> Vec<Call> needs { Line } fails { Fault } {
+    let r = d.run(sql, [], 0)?
+    let out: Vec<Call> = []
+    for i in 0..r.rows.count() { add_call(mut out, Call { name: r.rows.cell(i, 0), args: r.rows.cell(i, 1), rows: r.rows.cell(i, 2) == "true" }) }
+    out
+}
+
+/// One that comes in several forms is offered once, in its shortest form. They arrive by name.
+pub fn add_call(mut out: Vec<Call>, move c: Call) {
+    let n = out.len()
+    if n > 0 && out[n - 1].name == c.name {
+        if c.args.len() > 0 && (out[n - 1].args.len() == 0 || c.args.len() < out[n - 1].args.len()) { out[n - 1].args = c.args }
+        return
+    }
+    out.push(c)
+}
+
+/// Those of extensions and of the people here. PostgreSQL's own are thousands, mostly for itself, and what stands
+/// behind an operator or a type is never called by name.
+priv fn Db.pg_calls(mut d: Db) -> Vec<Call> needs { Line } fails { Fault } {
+    let plain = if d.pg[0].major() >= 11 { "p.prokind <> 'p'" } else { "true" }
+    let e = d.engine
+    let r = d.run("SELECT CASE WHEN pg_catalog.pg_function_is_visible(p.oid) THEN '' ELSE n.nspname END, p.proname, pg_catalog.pg_get_function_identity_arguments(p.oid), p.proretset::text FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace WHERE ${plain} AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'crdb_internal', 'gp_toolkit') AND n.nspname NOT LIKE 'pg\\_%' AND p.proname !~ '^_' AND p.prorettype NOT IN (SELECT oid FROM pg_catalog.pg_type WHERE typname IN ('trigger', 'event_trigger', 'internal', 'cstring', 'language_handler', 'index_am_handler', 'fdw_handler')) AND NOT p.proargtypes::oid[] && ARRAY(SELECT oid FROM pg_catalog.pg_type WHERE typname IN ('internal', 'cstring')) AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_operator o WHERE o.oprcode = p.oid) ORDER BY 1, 2, length(pg_catalog.pg_get_function_identity_arguments(p.oid)) LIMIT ${CALLS_MOST}", [], 0)?
+    let out: Vec<Call> = []
+    for i in 0..r.rows.count() {
+        let schema = r.rows.cell(i, 0)
+        let name = e.plain(r.rows.cell(i, 1))
+        add_call(mut out, Call { name: if schema.len() > 0 { "${e.plain(schema)}.${name}" } else { name }, args: r.rows.cell(i, 2), rows: r.rows.cell(i, 3) == "true" })
+    }
+    out
+}
+
+/// Functions made in this database. MySQL lists none of its own.
+priv fn Db.my_calls(mut d: Db) -> Vec<Call> needs { Line } fails { Fault } {
+    d.named_calls("SELECT r.routine_name, coalesce((SELECT group_concat(concat(p.parameter_name, ' ', p.data_type) ORDER BY p.ordinal_position SEPARATOR ', ') FROM information_schema.parameters p WHERE p.specific_schema = r.routine_schema AND p.specific_name = r.specific_name AND p.ordinal_position > 0), ''), '' FROM information_schema.routines r WHERE r.routine_type = 'FUNCTION' AND r.routine_schema = database() ORDER BY 1 LIMIT ${CALLS_MOST}")?
+}
+
+/// SQLite knows how many values each takes, not what they are.
+priv fn Db.lite_calls(mut d: Db) -> Vec<Call> needs { Line } fails { Fault } {
+    let known = own_calls(d.engine)
+    let r = d.run("SELECT DISTINCT name, narg FROM pragma_function_list WHERE name GLOB '[a-z]*' AND name NOT GLOB '*[^a-z0-9_]*' ORDER BY name, narg", [], 0)?
+    let out: Vec<Call> = []
+    for i in 0..r.rows.count() {
+        let name = r.rows.cell(i, 0)
+        if (known.any { k => k.name == name }) { continue }
+        add_call(mut out, Call { name, args: match r.rows.cell(i, 1) { "0" => "", "1" => "value", "2" => "value, value", "3" => "value, value, value", _ => "value, …" } })
+    }
+    out
+}

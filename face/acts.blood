@@ -22,6 +22,7 @@ pub fn App.act(mut a: App, x: Act) {
                 a.load(true)
             }
             a.sessions[s].shapes = Map.new()
+            a.sessions[s].called = false
             a.sessions[s].asked = Set.new()
             a.job(a.sessions[s].lanes, .Things)
         }

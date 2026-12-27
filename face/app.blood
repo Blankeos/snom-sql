@@ -627,25 +627,45 @@ pub fn Session.side_lines(s: Session) -> Vec<Line2> {
 
 // ---- Hints
 
-pub fn App.ask_hints(mut a: App, eager: bool) {
+pub fn App.ask_hints(mut a: App, asked: bool) {
     if !a.has_tab() { return }
     let s = a.here
     let i = a.sessions[s].tab
     let e = a.engine()
-    let h = suggest(a.sessions[s].tabs[i].script.text, a.sessions[s].tabs[i].script.caret, e, a.sessions[s].things, a.sessions[s].shapes, [], eager)
+    let caret = a.sessions[s].tabs[i].script.caret
+    let h = suggest(a.sessions[s].tabs[i].script.text, caret, e, a.sessions[s].things, a.sessions[s].shapes, a.sessions[s].calls, asked)
     for w in h.wanted {
         let k = shape_key(w)
         if a.sessions[s].asked.contains(k.clone()) { continue }
         let _ = a.sessions[s].asked.insert(k)
         a.job(a.sessions[s].lanes, .Shape { thing: w.clone() })
     }
+    // After the columns, which somebody waits for.
+    if !a.sessions[s].called && a.sessions[s].listed && a.sessions[s].link is .Up { a.sessions[s].called = true; a.job(a.sessions[s].lanes, .Calls) }
     // Columns on their way will bring the hints with them.
-    a.sessions[s].tabs[i].hoping = if h.wanted.is_empty() { 0 } else { a.sessions[s].tabs[i].script.caret + 1 }
+    a.sessions[s].tabs[i].hoping = if h.wanted.is_empty() { 0 } else { caret + 1 }
+    a.sessions[s].tabs[i].hoped = asked
     // A word already written in full needs no hint.
-    let caret = a.sessions[s].tabs[i].script.caret
     let typed = a.sessions[s].tabs[i].script.text[std.num.min<u64>(h.from, caret)..caret].clone()
     let done = !h.items.is_empty() && std.text.ascii_lower_str(h.items[0].word) == std.text.ascii_lower_str(typed)
     a.sessions[s].tabs[i].hints = if h.items.is_empty() || done { .None } else { .Some(HintBox { hints: h }) }
+}
+
+/// The hints again, now that more is known. What was chosen in the list stays chosen.
+pub fn App.renew_hints(mut a: App) {
+    if !a.has_tab() { return }
+    let s = a.here
+    let i = a.sessions[s].tab
+    let was: Option<HintBox> = a.sessions[s].tabs[i].hints.clone()
+    if was is .None && a.sessions[s].tabs[i].hoping != a.sessions[s].tabs[i].script.caret + 1 { return }
+    a.ask_hints(a.sessions[s].tabs[i].hoped)
+    let .Some(old) = was else { return }
+    if old.hints.quiet || old.at >= old.hints.items.len() { return }
+    let .Some(h) = a.sessions[s].tabs[i].hints else { return }
+    let new = h.clone()
+    new.hints.quiet = false
+    for k in 0..new.hints.items.len() { if old.at > 0 && new.hints.items[k].word == old.hints.items[old.at].word { new.at = k; break } }
+    a.sessions[s].tabs[i].hints = .Some(new)
 }
 
 /// Finds the next place of the search text, and goes round at the end.

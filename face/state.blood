@@ -71,6 +71,8 @@ pub struct Tab {
     wrong: Option<Span> = .None
     /// The caret, plus one, where hints wait for columns to arrive.
     hoping: u64 = 0
+    /// Those hints were asked for, with nothing typed.
+    hoped: bool = false
     /// What happens to each line, when this shows a change and not a script.
     marks: Vec<LineHow> = []
     find: Option<str> = .None
@@ -121,6 +123,9 @@ pub struct Session {
     line: u64 = 0
     sy: f64 = 0.0
     shapes: Map<str, Shape> = Map.new()
+    /// The functions this database has besides the usual ones, asked for once.
+    calls: Vec<Call> = []
+    called: bool = false
     asked: Set<str> = Set.new()
     tabs: Vec<Tab> = []
     tab: u64 = 0

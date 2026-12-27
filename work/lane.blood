@@ -11,6 +11,8 @@ pub enum Job {
     Open { profile: Profile, password: str, asks: str, quiet: bool }
     Things
     Shape { thing: Thing }
+    /// The functions the database has.
+    Calls
     Page { to: Ticket, ask: Ask, shape: Option<Shape>, count: bool }
     Run { to: Ticket, parts: Vec<str>, limit: u64 }
     Apply { to: Ticket, orders: Vec<Order> }
@@ -33,6 +35,7 @@ pub enum News {
     Shut { fault: Fault }
     Things { things: Vec<Thing> }
     Shape { shape: Shape }
+    Calls { calls: Vec<Call> }
     Page { to: Ticket, ask: Ask, got: Outcome, shape: Shape, count: Option<u64> }
     /// One statement of several is done.
     Ran { to: Ticket, got: Outcome }
@@ -127,6 +130,7 @@ priv fn Seat.take(mut s: Seat, id: u64, job: Job, out: std.sync.Channel<Note>) n
             .None
         } catch { f => .Some(f) }
         let .Some(f) = fault else { return }
+        if job is .Calls { let hop: Vec<Hop> = std.mem.replace(mut s.hop, []); s.shut(); s.hop = hop; return }
         if f.gone { let hop: Vec<Hop> = std.mem.replace(mut s.hop, []); s.shut(); s.hop = hop }
         if f.gone && f.text != "Stopped" && again && had && round == 0 { continue }
         if job is .Run { to: t, .. } { send_news(out, id, .Finished { to: t, fault: .Some(f), sql: "", took_ns: std.sys.Clock.now() - began }) }
@@ -150,6 +154,8 @@ priv fn Db.work(mut d: Db, id: u64, job: Job, out: std.sync.Channel<Note>) needs
     match job {
         .Things => { let things = d.things()?; send_news(out, id, .Things { things }) }
         .Shape { thing } => { let shape = d.shape(thing)?; send_news(out, id, .Shape { shape }) }
+        // Hints do well enough without them, so nobody hears when they cannot be had.
+        .Calls => { let calls: Vec<Call> = try { d.calls()? } catch { f => { if f.gone { fail f }; [] } }; send_news(out, id, .Calls { calls }) }
         .Page { to: t, ask, shape, count } => {
             let known = if shape is .Some(s) { s.clone() } else { d.shape(ask.thing)? }
             let got = d.page(ask, known)?
