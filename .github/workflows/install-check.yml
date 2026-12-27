@@ -1,0 +1,32 @@
+name: Install check
+
+# Installs the published cask on a clean Mac, the way the README says to,
+# then removes it. Start it by hand after a release.
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - name: Install
+        run: brew install --cask blankeos/tap/snom-sql
+      - name: Check the installed app
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          app=/Applications/snom-sql.app
+          codesign --verify --deep --strict "$app"
+          installed=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$app/Contents/Info.plist")
+          latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          echo "installed $installed, latest release $latest"
+          [ "v$installed" = "$latest" ]
+          brew info --cask blankeos/tap/snom-sql
+      - name: Uninstall
+        run: |
+          brew uninstall --cask --zap snom-sql
+          [ ! -e /Applications/snom-sql.app ]
