@@ -5,7 +5,7 @@ db.people.createIndex({name:'text'});
 db.createCollection('capped one',{capped:true,size:4096,max:10});
 db.getCollection('capped one').insertOne({_id:1});
 db.createCollection('strict',{validator:{$jsonSchema:{required:['a']}}});
-db.getCollection('-odd $x').insertOne({_id:1,'a b':1});
+db.getCollection('-odd *x').insertOne({_id:1,'a b':1});
 db.createCollection('empty_one');
 db.createCollection('times',{timeseries:{timeField:'t',metaField:'m'}});
 db.times.insertMany([{_id:1,t:new Date(1000),m:1,v:2},{_id:2,t:new Date(2000),m:1,v:3}]);

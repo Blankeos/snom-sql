@@ -41,6 +41,8 @@ pub fn Teller.tell(mut t: Teller, out: std.sync.Channel<Note>, now: bool) needs 
     let at = std.sys.Clock.now()
     if !now && at < t.last + 100_000_000 { return }
     t.last = at
+    // Some programs name more things than there are tables.
+    if t.step.total > 0 && t.step.done > t.step.total { t.step.done = t.step.total }
     send_news(out, t.lane, .Copying { step: t.step.clone() })
 }
 
@@ -227,6 +229,13 @@ pub fn Seat.backup(mut s: Seat, ask: CopyAsk, tool: str, room: str, out: std.syn
         }
     }
     if Stop.asked() { fail Fault { text: "Stopped" } }
+    // A program can end well with half a file, for one when the disk was full. So the file itself is asked.
+    t.step.now = "Checking the file"
+    t.tell(out, true)
+    let look = CopyAsk { path: file.clone(), head: peek_file(file), kind: ask.kind }
+    if look.head.kind != ask.kind { has_room(folder)?; fail Fault { text: "The file is not whole", hint: "The program ended well but wrote something else." } }
+    whole_text(look)?
+    if ask.kind is .Archive { try { whole_archive(file, room, out, mut t)? } catch { f => { has_room(folder)?; fail f } } }
     let size = file_size(file)
     if size == 0 { fail Fault { text: "Nothing was written", hint: "The program ended well but left no file." } }
     try { std.sys.Fs.rename(file, ask.path)? } catch { e => fail write_fault(e, folder) }
@@ -256,6 +265,44 @@ priv fn whole_text(ask: CopyAsk) needs { std.sys.Fs } fails { Fault } {
     if ask.head.ends.len() > 0 && !last_words(ask.path).contains(ask.head.ends) { fail Fault { text: "This file stops early", hint: "Its last line is missing, so it is only a part of a backup." } }
 }
 
+/// A file with only rows needs tables to put them in.
+priv fn needs_tables(f: Fault, e: Engine) -> Fault {
+    let low = std.text.ascii_lower_str(f.text).clone()
+    if !(low.contains("no such table") || low.contains("doesn't exist") || low.contains("does not exist")) { return f.clone() }
+    let more = if e.traits().file { "If the file only holds rows, run it with sqlite3 on a file that has the tables." } else { "If the file only holds rows, restore it into a database that has the tables." }
+    Fault { hint: "${f.hint}${if f.hint.len() > 0 { "\n" } else { "" }}${more}", ..f.clone() }
+}
+
+/// Fails when a folder's disk has less than a megabyte left.
+priv fn has_room(folder: str) needs { std.sys.Fs } fails { Fault } {
+    let file = std.path.join(folder, ".snom-room.part")
+    let r: Option<Fault> = try {
+        let s = Sink.open(file)?
+        let some: Vec<u8> = Vec.filled(1_000_000, 0u8)
+        let w: Option<Fault> = try { s.put(some.view_of())?; s.flush()?; .None } catch { f => .Some(f) }
+        s.close()
+        w
+    } catch { f => .Some(f) }
+    std.sys.Fs.remove(file) ?? ()
+    if r is .Some(f) { fail f }
+}
+
+/// A packed file ends with a sum of everything in it.
+priv fn whole_archive(file: str, room: str, out: std.sync.Channel<Note>, mut t: Teller) needs { Tools, Stop } fails { Fault } {
+    run_tool(Run { tool: "/usr/bin/gzip", args: ["-t"], input: file.clone() }, "gzip", room, "", out, mut t) catch { f => fail Fault { text: if f.text == "Stopped" { f.text.clone() } else { "This file stops early" }, hint: if f.text == "Stopped" { "" } else { "It is only a part of a backup." } } }
+}
+
+/// DuckDB opens a file that is cut short, and only fails when it reads what is missing. Its head says how long it is.
+priv fn whole_duck(file: str) needs { std.sys.Fs } fails { Fault } {
+    let b = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Fs.open(file, .Read)?
+        let _ = std.sys.Fs.read_at(fd, 0, 12288, mut b) ?? 0
+        std.sys.Fs.close(move fd)?
+    } catch { std.sys.IoError { .. } => return }
+    if file_size(file) < duck_size(b.view_of()) { fail Fault { text: "This file stops early", hint: "It is only a part of a database." } }
+}
+
 /// A table that points at one that is left out could not be restored, so that is said before it is too late.
 priv fn Db.pg_loose(mut d: Db, ask: CopyAsk) needs { Line } fails { Fault } {
     let r = d.run("SELECT a.nspname, x.relname, b.nspname, y.relname FROM pg_constraint c JOIN pg_class x ON x.oid = c.conrelid JOIN pg_namespace a ON a.oid = x.relnamespace JOIN pg_class y ON y.oid = c.confrelid JOIN pg_namespace b ON b.oid = y.relnamespace WHERE c.contype = 'f' AND x.oid <> y.oid", [], 0)?
@@ -278,6 +325,8 @@ pub fn Seat.holds(mut s: Seat, into: str) -> Option<u64> needs { Tools, Stop } f
     let port: u16 = if s.hop.is_empty() { 0 } else { s.hop[0].port }
     provide { Way.Tunnel(port) } {
         let all = s.db[0].databases()?
+        // Redis always has its databases, and only the keys count.
+        if p.engine is .Redis { return .Some(s.db[0].redis_keys(into)?) }
         // The one that is connected to is there, whether it is listed or not.
         if p.engine.traits().databases && into != p.database && !all.contains(into.clone()) { return .None }
         if into == p.database || !p.engine.traits().databases { return .Some(s.db[0].things()?.len()) }
@@ -298,6 +347,8 @@ pub fn Seat.restore(mut s: Seat, ask: CopyAsk, tool: str, sure: bool, room: str,
     let e = p.engine
     if ask.head.kind is .PgText | .MyText && ask.head.picks { fail Fault { text: "This file picks its own database", hint: "It was made with --create or --databases, so it would write there and not into ${ask.into}. Run it with ${ask.kind.tool(e, true)} yourself, or make a backup without that." } }
     whole_text(ask)?
+    if ask.kind is .Archive && ask.head.packed { t.step.now = "Checking the file"; whole_archive(ask.path, room, out, mut t)?; t.step = CopyStep {} }
+    if ask.kind is .DuckFile { whole_duck(ask.path)? }
     if ask.kind is .PgText { t.step.now = "Checking the file"; pg_text_ok(ask, out, mut t)?; t.step = CopyStep {} }
     if ask.kind is .MyText { t.step.now = "Checking the file"; my_text_ok(ask, out, mut t)?; t.step = CopyStep {} }
     let own = tool.len() == 0
@@ -314,7 +365,7 @@ pub fn Seat.restore(mut s: Seat, ask: CopyAsk, tool: str, sure: bool, room: str,
         let done = false
         defer { if !done { std.sys.Fs.remove(file) ?? () }; for more in ["-wal", "-shm", "-journal", ".wal"] { std.sys.Fs.remove("${file}${more}") ?? () } }
         if own { copy_file(ask.path, file, out, mut t)?; duck_opens(file)? }
-        else { run_tool(plan_run(Door { profile: p.clone() }, ask, tool, folder, part)?, name, room, file, out, mut t)? }
+        else { try { run_tool(plan_run(Door { profile: p.clone() }, ask, tool, folder, part)?, name, room, file, out, mut t)? } catch { f => fail needs_tables(f, e) } }
         if Stop.asked() { fail Fault { text: "Stopped" } }
         try { std.sys.Fs.rename(file, ask.into)? } catch { x => fail write_fault(x, folder) }
         done = true
@@ -343,7 +394,8 @@ pub fn Seat.restore(mut s: Seat, ask: CopyAsk, tool: str, sure: bool, room: str,
         }
         if Stop.asked() { fail Fault { text: "Stopped" } }
     } catch {
-        f => {
+        g => {
+            let f = needs_tables(g, e)
             // What was made for this goes again. It was empty a moment ago and nobody else knows of it.
             let left = there is .None && !(try { provide { Stop.Never, Way.Tunnel(port) } { s.fresh_db()?; s.db[0].drop_database(ask.into, made)? } } catch { Fault { .. } => false })
             if left { f.hint = "${f.hint}${if f.hint.len() > 0 { "\n" } else { "" }}${ask.into} may be left half filled." }

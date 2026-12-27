@@ -14,7 +14,8 @@ pub fn copy_once(url: str, restore: bool, file: str, into: str, extra: Vec<str>)
         if ask.head.kind is .None { ask.head.kind = plain_text_kind(e) }
         ask.kind = ask.head.kind
         ask.foreign = true
-        if !e.takes(ask.kind) { std.sys.Stdio.eprintln(if ask.kind is .None { "This is no backup the app knows" } else { "This is a file from ${ask.kind.home()}" }); return 1 }
+        let (no, more) = e.refuses(ask.kind)
+        if no.len() > 0 { std.sys.Stdio.eprintln("${no}\n${more}"); return 1 }
         if into.len() == 0 { ask.into = if ask.head.base.len() > 0 { ask.head.base.clone() } else { p.database.clone() } }
     }
     let sure = false
@@ -24,6 +25,7 @@ pub fn copy_once(url: str, restore: bool, file: str, into: str, extra: Vec<str>)
         else if x == "structure" { ask.part = .Structure }
         else if x == "rows" { ask.part = .Rows }
         else if x == "text" { ask.kind = e.kinds()[e.kinds().len() - 1] }
+        else if x == "snapshot" { ask.kind = .Rdb }
         else if x == "owners" { ask.owners = true }
         else if x.starts_with("only=") { for n in "${x[5..]}".split(",") { only.push(n.clone()) } }
     }

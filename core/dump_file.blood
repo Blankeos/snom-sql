@@ -167,3 +167,15 @@ pub fn stem_of(path: str) -> str {
     let name = std.path.file_name(path) ?? path.clone()
     if cut_last(name, ".") is .Some((a, _)) && a.len() > 0 { a.clone() } else { name }
 }
+
+/// How long a DuckDB file has to be, from its first 12288 bytes: two heads that take turns, then the blocks.
+pub fn duck_size(b: [u8]) -> u64 {
+    if b.len() < 12288 { return 12288 }
+    let number: Vec<u64> = []
+    for at in [4096u64, 8192u64] { for k in 0..8u64 { let n: u64 = 0; for i in 0..8u64 { n = (n << 8) | b[at + k * 8 + 7 - i].to_u64() }; number.push(n) } }
+    let k: u64 = if number[9] > number[1] { 8 } else { 0 }
+    let (blocks, size) = (number[k + 4], number[k + 5])
+    // Another layout than the one that is known says nothing.
+    if size < 16384 || size > 1_048_576 || blocks > 1_000_000_000_000 { return 0 }
+    12288 + blocks * size
+}

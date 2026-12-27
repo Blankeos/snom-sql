@@ -39,6 +39,14 @@ pub fn Engine.kinds(e: Engine) -> Vec<Kind> {
 }
 
 /// Whether a file of this kind can be restored into such a database.
+/// Why a file of this kind cannot be restored from here. Empty when it can.
+pub fn Engine.refuses(e: Engine, k: Kind) -> (str, str) {
+    if e.takes(k) { return ("", "") }
+    if k is .None { return ("This is not a backup the app knows", "") }
+    if k is .Rdb && e is .Redis { return ("Redis only reads a snapshot when it starts", "Stop the server, put the file in its data folder as dump.rdb, and start it. For a backup that restores from here, choose Redis commands.") }
+    ("This is a backup of ${k.home()}", "Connect to one of those to restore it.")
+}
+
 pub fn Engine.takes(e: Engine, k: Kind) -> bool { !(k is .Rdb | .None) && e.kinds().contains(k) }
 
 /// The engine that made files of this kind, for opening the right connection.
@@ -374,7 +382,11 @@ pub fn plan_run(d: Door, ask: CopyAsk, tool: str, folder: str, to: str) -> Run f
             let say = match ask.part { .Both => ".dump", .Structure => ".schema --nosys", .Rows => ".dump --data-only" }
             // The names are patterns, so what means something in one is taken out of its meaning.
             if some && !(ask.part is .Structure) { for t in ask.tables { say = "${say} ${lite_word(t.name.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_"))}" } }
+            // Only a full dump says by itself what it is and where it ends.
+            let bare = !(ask.part is .Both)
+            if bare { r.args.push(".print 'PRAGMA foreign_keys=OFF;'"); r.args.push(".print 'BEGIN TRANSACTION;'") }
             if some && ask.part is .Structure { for t in ask.tables { r.args.push("SELECT sql || ';' FROM sqlite_schema WHERE sql IS NOT NULL AND tbl_name = '${t.name.replace("'", "''")}' ORDER BY type <> 'table'") } } else { r.args.push(say) }
+            if bare { r.args.push(".print 'COMMIT;'") }
             return r
         }
         .LiteText => return Run { tool: tool.clone(), folder: folder.clone(), input: ask.path.clone(), args: ["-batch", "-bail", "-safe", "-init", "/dev/null", to.clone()] }

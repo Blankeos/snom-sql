@@ -117,7 +117,7 @@ def disk():
     at.mkdir(exist_ok=True)
     if subprocess.run(["hdiutil", "attach", str(img), "-mountpoint", str(at), "-nobrowse"], capture_output=True).returncode: return None
     room = shutil.disk_usage(at).free
-    (at / "filler").write_bytes(b"x" * max(room - 20000, 0))
+    (at / "filler").write_bytes(b"x" * max(room - 5000, 0))
     return at
 
 
@@ -233,7 +233,7 @@ def sqlite():
     evil = top / "evil.sql"; mark = top / "hacked"
     evil.write_text(f"PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\nCREATE TABLE a(x);\n.shell touch '{mark}'\nCOMMIT;\n")
     ok("a file that starts a program: refused", not snom("--restore", url, evil, top / "evil.db") and not mark.exists() and not (top / "evil.db").exists(), snom.said[-300:])
-    shut = top / "shut"; shut.mkdir(); shut.chmod(0o500)
+    shut = top / "shut"; shut.mkdir(exist_ok=True); shut.chmod(0o500)
     ok("a folder without permission: said", not snom("--backup", url, shut / "x.db") and "cannot be written" in snom.said, snom.said[-300:])
     ok("a file that is cut short: refused", not cut(url, t, "sql"), snom.said[-300:])
     b = bytearray(f.read_bytes()); (top / "cut.db").write_bytes(b[:len(b) // 2])
@@ -249,7 +249,7 @@ def duckdb():
     finger = lambda f: run(f, "SELECT table_name, sql FROM duckdb_tables() ORDER BY 1; SELECT view_name, sql FROM duckdb_views() WHERE NOT internal ORDER BY 1; SELECT index_name, sql FROM duckdb_indexes() ORDER BY 1; SELECT sequence_name, last_value FROM duckdb_sequences(); FROM people ORDER BY id; FROM kids ORDER BY id; FROM \"odd.\"\"ta ble\"; FROM more.deep; FROM v ORDER BY ALL;")
     f = there_and_back("file", url, base, finger, "duckdb", into=top / "new one.duckdb")
     ok("over a file that is there: refused", not snom("--restore", url, f, top / "new one.duckdb") and "already" in snom.said, snom.said)
-    shut = top / "shut"; shut.mkdir(); shut.chmod(0o500)
+    shut = top / "shut"; shut.mkdir(exist_ok=True); shut.chmod(0o500)
     ok("a folder without permission: said", not snom("--backup", url, shut / "x.duckdb") and "cannot be written" in snom.said, snom.said[-300:])
     b = f.read_bytes(); (top / "cut.duckdb").write_bytes(b[:len(b) // 2])
     ok("a cut file: refused", not snom("--restore", url, top / "cut.duckdb", top / "cut_new.duckdb") and not (top / "cut_new.duckdb").exists(), snom.said[-300:])
@@ -270,9 +270,9 @@ def mongo():
         js("db.people.deleteMany({_id:{$gt:5}})", "new_one")
         ok("into one that is full: replaces when told to", snom("--restore", url, f, "new_one", "replace") and finger("sh-op") == finger("new_one"), snom.said[-300:])
         g = top / "some.archive"
-        ok("chosen: backup", snom("--backup", url, g, "only=people,-odd $x"), snom.said[-300:])
+        ok("chosen: backup", snom("--backup", url, g, "only=people,-odd *x"), snom.said[-300:])
         ok("chosen: restore", snom("--restore", url, g, "chosen"), snom.said[-400:])
-        ok("chosen: only those", js("print(db.getCollectionNames().sort().join('|'))", "chosen").strip() == "-odd $x|people", js("print(db.getCollectionNames())", "chosen"))
+        ok("chosen: only those", js("print(db.getCollectionNames().sort().join('|'))", "chosen").strip() == "-odd *x|people", js("print(db.getCollectionNames())", "chosen") + js("print(db.getCollectionNames())", "sh-op"))
         refusals(url, url.replace(enc, "wrong"), f, "archive")
         ok("what a failed restore made is gone", "cut_one" not in js("print(db.adminCommand({listDatabases:1}).databases.map(d=>d.name))"))
 
@@ -286,7 +286,7 @@ def redis(image="redis:7-alpine"):
         look = """local o={} local ks=redis.call('KEYS','*') table.sort(ks) for _,k in ipairs(ks) do o[#o+1]=redis.sha1hex(k)..' '..redis.call('TYPE',k).ok..' '..(redis.call('PTTL',k)>0 and tostring(redis.call('PEXPIRETIME',k)) or '-')..' '..redis.sha1hex(redis.call('DUMP',k)) end return table.concat(o,'\\n')"""
         finger = lambda n: cli("-n", str(n), "EVAL", look, "0")
         f = top / "a.redis"
-        ok("commands: backup", snom("--backup", url(2), f, "text"), snom.said[-500:])
+        ok("commands: backup", snom("--backup", url(2), f), snom.said[-500:])
         ok("commands: restore", snom("--restore", url(5), f, "5"), snom.said[-500:])
         a, b = finger(2), finger(5)
         ok("commands: the same", a == b and a.count("\n") > 900, first_difference(a, b))
@@ -295,7 +295,7 @@ def redis(image="redis:7-alpine"):
         evil = top / "evil.redis"; evil.write_bytes(f.read_bytes() + b"*1\r\n$8\r\nFLUSHALL\r\n")
         ok("a file with other commands: refused", not snom("--restore", url(6), evil, "6") and finger(2) == a, snom.said[-300:])
         r = top / "a.rdb"
-        ok("snapshot: backup", snom("--backup", url(2), r), snom.said[-500:])
+        ok("snapshot: backup", snom("--backup", url(2), r, "snapshot"), snom.said[-500:])
         ok("snapshot: whole", "RDB looks OK" in sh("docker", "run", "--rm", "-i", "-v", f"{top}:/d:ro", image, "redis-check-rdb", "/d/a.rdb"), "")
         ok("snapshot: restore is explained", not snom("--restore", url(2), r, "2"), snom.said)
         print("     " + snom.said.strip()[:300])

@@ -556,9 +556,20 @@ priv fn Db.run_in_any_order(mut d: Db, all: Vec<str>) needs { Line } fails { Fau
 
 priv fn resp_bytes(mut s: Sink, b: [u8]) needs { std.sys.Fs } fails { Fault } { s.put("$$${b.len()}\r\n")?; s.put(b)?; s.put("\r\n")? }
 
+/// How many keys one of its databases holds.
+pub fn Db.redis_keys(mut d: Db, base: str) -> u64 needs { Line } fails { Fault } {
+    let _ = d.redis[0].ask(["SELECT", if base.len() > 0 { base.clone() } else { "0" }])?
+    let n = d.redis[0].ask(["DBSIZE"])?
+    let _ = d.redis[0].ask(["SELECT", if d.home.len() > 0 { d.home.clone() } else { "0" }])?
+    if n is .Whole(k) { k.to_u64() } else { 0 }
+}
+
 priv fn Db.redis_out(mut d: Db, mut s: Sink, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
     let size = d.redis[0].ask(["DBSIZE"])?
     t.step.total = if size is .Whole(n) { n.to_u64() } else { 0 }
+    // Since version 7 it says when a key runs out. Before that only how long it has left.
+    let probe = d.redis[0].ask(["PEXPIRETIME", "snom"])?
+    let exact = !(probe is .Wrong(_))
     let cursor = "0"
     while true {
         stop_here()?
@@ -567,7 +578,7 @@ priv fn Db.redis_out(mut d: Db, mut s: Sink, out: std.sync.Channel<Note>, mut t:
         cursor = got[0].text()
         let keys: Vec<Vec<u8>> = []
         for k in got[1].items() { if k is .Text(raw) { keys.push(raw.clone()) } }
-        for k in keys { d.redis[0].send([bytes_of("PTTL"), k.clone()])?; d.redis[0].send([bytes_of("DUMP"), k.clone()])? }
+        for k in keys { d.redis[0].send([bytes_of(if exact { "PEXPIRETIME" } else { "PTTL" }), k.clone()])?; d.redis[0].send([bytes_of("DUMP"), k.clone()])? }
         for k in keys {
             let left = d.redis[0].read(0)?
             let raw = d.redis[0].read(0)?
@@ -575,8 +586,7 @@ priv fn Db.redis_out(mut d: Db, mut s: Sink, out: std.sync.Channel<Note>, mut t:
             if raw is .Wrong(text) { fail Fault { text: text.clone(), hint: "This server does not allow DUMP. Choose the snapshot format instead." } }
             let v = match raw { .Text(x) => x.clone(), _ => { continue } }
             let ms: i64 = if left is .Whole(n) { n } else { -1 }
-            // The moment it runs out is kept, not how long it had left.
-            let until = if ms > 0 { "${std.sys.Clock.wall().ns / 1_000_000 + ms}" } else { "0" }
+            let until = if ms > 0 && exact { "${ms}" } else if ms > 0 { "${std.sys.Clock.wall().ns / 1_000_000 + ms}" } else { "0" }
             s.put(if ms > 0 { "*6\r\n" } else { "*5\r\n" })?
             resp_bytes(mut s, "RESTORE")?
             resp_bytes(mut s, k.view_of())?
