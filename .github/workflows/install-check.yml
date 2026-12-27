@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   install:
-    runs-on: macos-26
+    runs-on: macos-15 # the oldest macOS the cask allows
     timeout-minutes: 15
     steps:
       - name: Install
