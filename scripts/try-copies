@@ -206,11 +206,13 @@ def tidb():
         for _ in range(40):
             if subprocess.run([*me, "-e", "CREATE USER me@'%' IDENTIFIED BY 'p\"w #'; GRANT ALL ON *.* TO me@'%'; CREATE DATABASE shop"], capture_output=True).returncode == 0: break
             time.sleep(1)
+        # A cluster writes this by itself after its first minutes. The small server in this image never does.
+        sh(*me, "-e", "INSERT IGNORE INTO mysql.tidb VALUES ('tikv_gc_safe_point', '20200101-00:00:00 +0000', '')")
         text = data("mysql.sql")
         text = text[:text.index("CREATE TRIGGER")]
         sh(*me, "shop", text=text)
         url = f"tidb://me:p%22w%20%23@127.0.0.1:{PORT}/shop"
-        finger = lambda d, *a: re.sub(r"(?m)^(-- (Host|Dump completed|Current Database).*)$", "", sh(*mysql, "mysqldump", "-h127.0.0.1", "-P4000", "-uroot", "--set-gtid-purged=OFF", "--column-statistics=0", "--hex-blob", "--order-by-primary", "--no-tablespaces", *a, d))
+        finger = lambda d, *a: re.sub(r"(?m)^(-- (Host|Dump completed|Current Database).*)$| AUTO_INCREMENT=\d+(?=;$)", "", sh(*mysql, "mysqldump", "-h127.0.0.1", "-P4000", "-uroot", "--set-gtid-purged=OFF", "--column-statistics=0", "--hex-blob", "--order-by-primary", "--no-tablespaces", *a, d))
         f = there_and_back("text", url, "shop", finger, "sql")
         ok("into one that is full: replaces when told to", snom("--restore", url, f, "new_one", "replace") and finger("shop") == finger("new_one"), snom.said[-300:])
         there_and_back("structure", url, "shop", lambda d: finger(d, "--no-data"), "sql", "structure", into="bare")

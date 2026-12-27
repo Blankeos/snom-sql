@@ -353,7 +353,10 @@ pub fn plan_run(d: Door, ask: CopyAsk, tool: str, folder: str, to: str) -> Run f
             let maria = p.engine is .MariaDb
             if p.database.contains("'") || p.database.contains("\"") || p.database.contains("\\") { fail Fault { text: "${if maria { "mariadb-dump" } else { "mysqldump" }} cannot back up a database with a quote in its name", hint: "It gets the name wrong when it looks for procedures and events. Rename the database, or copy it to one with a plain name." } }
             let r = my_run(d, tool, maria)?
-            for w in ["--single-transaction", "--quick", "--hex-blob", "--default-character-set=utf8mb4", "--no-tablespaces", "--verbose", "--result-file=${file}"] { r.args.push(w.clone()) }
+            // TiDB ends the transaction as soon as `mysqldump` unlocks its tables, and all after it would be from another
+            // moment. Reading everything as it is right now does the same, for as long as the server keeps the past.
+            if p.engine is .TiDb { r.args.push("--skip-lock-tables"); r.args.push("--init-command=SET SESSION tidb_snapshot = NOW(6)") } else { r.args.push("--single-transaction") }
+            for w in ["--quick", "--hex-blob", "--default-character-set=utf8mb4", "--no-tablespaces", "--verbose", "--result-file=${file}"] { r.args.push(w.clone()) }
             if !maria { r.args.push("--set-gtid-purged=OFF"); r.args.push("--column-statistics=0") }
             match ask.part {
                 .Rows => { r.args.push("--no-create-info"); r.args.push("--skip-triggers") }
