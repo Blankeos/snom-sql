@@ -358,7 +358,7 @@ pub fn paint_map(mut s: Picture, land: Land, a: Atlas, c: Canvas) {
             for turn in first..last + 1 { paint_shores(mut s, land.xy, land.rings, ox + turn.to_f64() * k, oy, k) }
             // The coast is only good to about a kilometre, so close up the land fades away instead of being wrong.
             let near = ((c.view.scale.log2() - 18.0) / 3.0).max(0.0).min(1.0)
-            s.fill(c.land, (256.0 * (1.0 - near * 0.55)).to_u32())
+            s.fill(c.land, (256.0 * (1.0 - near * 0.4)).to_u32())
             for turn in first..last + 1 { paint_shores(mut s, land.lakes, land.ponds, ox + turn.to_f64() * k, oy, k) }
             s.fill(c.sea, 256)
         }

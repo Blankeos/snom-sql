@@ -26,7 +26,7 @@ pub fn App.frame(a: App) -> Frame {
     if !a.has_tab() { return f }
     let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
     let rows = t.at < t.results.len() && t.width() > 0
-    if a.details && rows && f.w > 620.0 && !(t.kind is .Table && !(t.side is .Data)) { f.detail = DETAIL }
+    if a.details && rows && f.w > 620.0 && !(t.kind is .Table && !(t.side is .Data | .Map)) { f.detail = DETAIL }
     if t.kind is .Table {
         if t.filtering { f.filters = FILTER * (t.ask.filters.len() + 1).to_f32() + S2 }
         f.grid = f.h - FOOT - f.filters
@@ -67,6 +67,7 @@ pub fn App.settle(mut a: App) {
     a.sessions[s].tabs[i].eh = f.text
     if a.proposing() { a.ask_change { mut x => x.view.ew = f.w; x.view.eh = f.text; x.view.limit_edit(size, letter) } }
     if a.sessions[s].tabs[i].kind is .Query { a.sessions[s].tabs[i].refresh(e); a.sessions[s].tabs[i].limit_edit(size, letter) }
+    a.map_tick()
 }
 
 /// A sheet or a menu is in front, so the rest keeps still.
@@ -107,6 +108,8 @@ pub fn App.hear_msg(mut a: App, msg: Msg) {
         .GridIn(e) => if has { a.grid_in(e) }
         .EditIn(e) => a.edit_in(e)
         .SideIn(e) => if e.kind is .Wheel { dy, .. } && a.working() { a.sessions[s].sy = std.num.clamp<f64>(a.sessions[s].sy + dy.to_f64(), 0.0, a.side_most()) }
+        .MapIn(e) => a.map_in(e)
+        .OnMap(m) => a.map_msg(m)
         .ValueIn(_) => {}
         .Split(y) => if has { let f = a.frame(); a.sessions[s].tabs[i].split = std.num.clamp<f32>((y - f.y) / (f.h - BAR - FOOT), 0.12, 0.88) }
         .Hold(at) => a.look.hand.at = at
@@ -219,11 +222,11 @@ pub fn App.hear_msg(mut a: App, msg: Msg) {
         .KeepName(t) => if a.sheet is .SaveQuery { .. } { a.sheet = .SaveQuery { name: t.clone() } }
         .KeepDone => a.keep_query()
         .DropKept(id) => { a.store.kept.retain { k => k.id != id }; a.need(.SaveKept) }
-        .Show2(x) => if has { a.sessions[s].tabs[i].side = x; if x is .Data { a.focus = .Some(grid_id(.Table)) } }
+        .Show2(x) => if has { if x is .Map { a.map_msg(.Show); return }; a.sessions[s].tabs[i].side = x; if x is .Data { a.focus = .Some(grid_id(.Table)) } }
         .Filters => if has && a.sessions[s].tabs[i].kind is .Table {
             let on = !a.sessions[s].tabs[i].filtering
             a.sessions[s].tabs[i].filtering = on
-            a.sessions[s].tabs[i].side = .Data
+            if !a.sessions[s].tabs[i].on_map() { a.sessions[s].tabs[i].side = .Data }
             if on && a.sessions[s].tabs[i].ask.filters.is_empty() { a.hear_msg(.AddFilter) }
         }
         .AddFilter => if has && a.sessions[s].tabs[i].width() > 0 {
@@ -799,7 +802,7 @@ pub fn App.set_pref(mut a: App, p: Pref) {
 /// A file was chosen or dropped on the window.
 pub fn App.got_file(mut a: App, path: str) {
     let low = std.text.ascii_lower_str(path).clone()
-    if low.ends_with(".sqlite") || low.ends_with(".sqlite3") || low.ends_with(".db") || low.ends_with(".db3") || low.ends_with(".duckdb") || low.ends_with(".ddb") || a.sheet is .Form { .. } {
+    if low.ends_with(".sqlite") || low.ends_with(".sqlite3") || low.ends_with(".db") || low.ends_with(".db3") || low.ends_with(".gpkg") || low.ends_with(".duckdb") || low.ends_with(".ddb") || a.sheet is .Form { .. } {
         if a.sheet is .Form { .. } { a.with_form { mut f => { f.profile.path = path.clone(); f.fault = .None; if read_url(path) is .Some(g) { f.profile.engine = g.profile.engine } } }; return }
         let .Some(g) = read_url(path) else { return }
         for p in a.store.profiles { if p.path == path { a.need(.Connect { id: p.id }); return } }

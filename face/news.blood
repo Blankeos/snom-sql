@@ -3,6 +3,7 @@ namespace snom
 
 pub fn App.hear_note(mut a: App, move n: Note) {
     if n.lane == ASK_LANE { a.hear_ask(move n.news); return }
+    if n.lane == PAINT_LANE { a.hear_drawn(move n.news); return }
     if n.lane == LANES { a.hear_test(move n.news); return }
     let at = a.sessions.len()
     for k in 0..a.sessions.len() { if a.sessions[k].lanes == n.lane || a.sessions[k].lanes + 1 == n.lane { at = k } }
@@ -110,6 +111,8 @@ pub fn App.hear_note(mut a: App, move n: Note) {
             else if at == a.here && a.has_tab() { let i = a.sessions[at].tab; if a.sessions[at].tabs[i].kind is .Table && a.sessions[at].tabs[i].draft.is_empty() { a.reload_tab(at, i) } }
         }
         .Progress { text } => { a.tell(text, false) }
+        .Chart { to, chore } => if a.tab_of(at, to) is .Some(_) { a.job(PAINT_LANE, .Paint { chore }) }
+        .Drawn { .. } => {}
         .Said { .. } | .Answered { .. } | .Agents { .. } => {}
     }
 }
@@ -161,6 +164,7 @@ priv fn App.hear_page(mut a: App, at: u64, to: Ticket, ask: Ask, move got: Outco
     a.sessions[at].shapes.insert(k, shape.clone())
     a.sessions[at].tabs[i].shape = .Some(shape)
     a.sessions[at].tabs[i].took_ns = got.took_ns
+    if got.rows.maps.is_empty() { a.drop_charts(a.sessions[at].tabs[i].id); a.sessions[at].tabs[i].chart = Chart {} }
     let same = !a.sessions[at].tabs[i].results.is_empty() && a.sessions[at].tabs[i].results[0].rows.width() == got.rows.width() && !a.sessions[at].tabs[i].grid.widths.is_empty()
     if !got.rows.more { a.sessions[at].tabs[i].total = .Some(got.rows.count()) }
     a.sessions[at].tabs[i].results = [got]

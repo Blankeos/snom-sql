@@ -21,6 +21,8 @@ pub enum Job {
     /// Only for the lane that asks. It never opens a connection.
     Errand { errand: Errand }
     FindAgents
+    /// Only for the lane that draws.
+    Paint { chore: Chore }
     Close
 }
 
@@ -42,6 +44,9 @@ pub enum News {
     Said { to: Ticket, text: str, doing: str }
     Answered { to: Ticket, text: str, name: str, tools: u64, fault: Option<Fault> }
     Agents { found: Vec<u64> }
+    /// The shapes in rows that are on their way too.
+    Chart { to: Ticket, chore: Chore }
+    Drawn { drawn: Drawn }
 }
 
 pub struct Note { lane: u64, news: News }
@@ -53,6 +58,7 @@ pub bundle Tools = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.
 
 /// Serves jobs until told to close.
 pub fn lane(id: u64, jobs: std.sync.Channel<Job>, out: std.sync.Channel<Note>) needs { Tools } {
+    if id == PAINT_LANE { painter(id, jobs, out); return }
     let seat = Seat {}
     while true {
         let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => break }
@@ -144,6 +150,7 @@ priv fn Db.work(mut d: Db, id: u64, job: Job, out: std.sync.Channel<Note>) needs
         .Page { to: t, ask, shape, count } => {
             let known = if shape is .Some(s) { s.clone() } else { d.shape(ask.thing)? }
             let got = d.page(ask, known)?
+            send_charts(out, id, t, 0, ask.offset, d.engine, mut got.rows)
             send_news(out, id, .Page { to: t, ask: ask.clone(), got, shape: known.clone(), count: .None })
             // Counting can be slow, so the rows go first and a stop only loses the count.
             if count {
@@ -153,10 +160,16 @@ priv fn Db.work(mut d: Db, id: u64, job: Job, out: std.sync.Channel<Note>) needs
         }
         .Run { to: t, parts, limit } => {
             let began = std.sys.Clock.now()
+            let at: u64 = 0
             for sql in parts {
                 let r: Result<Outcome, Fault> = try { .Ok(d.run(sql, [], limit)?) } catch { f => .Err(f) }
                 match move r {
-                    .Ok(got) => send_news(out, id, .Ran { to: t, got })
+                    .Ok(got) => {
+                        send_charts(out, id, t, at, 0, d.engine, mut got.rows)
+                        at += 1
+                        for i in 0..got.rest.len() { send_charts(out, id, t, at, 0, d.engine, mut got.rest[i]); at += 1 }
+                        send_news(out, id, .Ran { to: t, got })
+                    }
                     .Err(f) => {
                         if f.gone { fail f }
                         send_news(out, id, .Finished { to: t, fault: .Some(f.clone()), sql: sql.clone(), took_ns: std.sys.Clock.now() - began })
@@ -194,6 +207,11 @@ priv fn Db.work(mut d: Db, id: u64, job: Job, out: std.sync.Channel<Note>) needs
         }
         _ => {}
     }
+}
+
+/// Sends the shapes in rows ahead of the rows themselves, on their way to the thread that draws.
+priv fn send_charts(out: std.sync.Channel<Note>, id: u64, t: Ticket, at: u64, first: u64, e: Engine, mut rows: Rows) {
+    for a in move rows.survey(e, first) { send_news(out, id, .Chart { to: t, chore: .Chart { key: ChartKey { tab: t.tab, at, col: a.col }, first: first == 0, atlas: a } }) }
 }
 
 priv fn write_rows(r: Rows, f: Format, path: str, e: Engine, table: str) needs { std.sys.Fs } fails { Fault } {

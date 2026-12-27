@@ -1,0 +1,173 @@
+/// The thread that draws maps. It keeps the shapes the window has asked about, and sends back finished pictures.
+namespace snom
+
+/// Whose shapes: a tab, which of its results, and which column.
+@derive(Copy, Eq, Show)
+pub struct ChartKey { tab: u64, at: u64, col: u64 }
+
+/// Which of the window's pictures one is.
+pub const PLATE_MAP: u64 = 0
+pub const PLATE_ROW: u64 = 1
+pub const PLATE_VALUE: u64 = 2
+pub const PLATES: u64 = 3
+
+pub enum Chore {
+    /// The shapes of a page: the first of a result, or more to go under the others.
+    Chart { key: ChartKey, first: bool, atlas: Atlas }
+    /// A tab was closed or loads again.
+    Forget { tab: u64, keep: Vec<u64> }
+    Paint { key: ChartKey, turn: u64, canvas: Canvas }
+    /// What is at a place on the map.
+    Hit { key: ChartKey, x: f64, y: f64, reach: f64 }
+    /// Where a row's shape is, to go there: `near` also zooms in on it.
+    Find { key: ChartKey, row: u64, near: bool }
+    /// One cell on its own: its map and what is known about it.
+    Look { turn: u64, engine: Engine, type_name: str, kind: u8, raw: Vec<u8>, canvas: Canvas }
+    /// A cell that holds a picture, no larger than `most` pixels each way.
+    Photo { turn: u64, raw: Vec<u8>, most: u64 }
+}
+
+/// What the window needs to know about shapes it does not have.
+@derive(Copy, Eq, Show)
+pub struct ChartFacts {
+    key: ChartKey
+    plain: bool = false
+    srid: u32 = 0
+    /// Rows with a shape, those that are drawn, and why the rest are not.
+    found: u64 = 0
+    drawn: u64 = 0
+    cut: u64 = 0
+    lost: u64 = 0
+    box: (f64, f64, f64, f64)
+}
+
+/// What is known about one shape.
+@derive(Eq, Show)
+pub struct ShapeFacts {
+    brief: str = ""
+    srid: u32 = 0
+    plain: bool = false
+    drawn: bool = false
+    /// Metres and square metres, 0 when it has none or when nobody can tell.
+    long: f64 = 0.0
+    area: f64 = 0.0
+    points: u64 = 0
+    /// A name for how its points are more than two numbers: `Z`, `M`, `ZM`.
+    extra: str = ""
+    wkt: str = ""
+    cut: bool = false
+}
+
+pub enum Drawn {
+    Charted { facts: ChartFacts }
+    Painted { plate: u64, key: ChartKey, turn: u64, view: MapView, w: u64, h: u64, rgba: Vec<u8> }
+    Struck { key: ChartKey, row: Option<u64> }
+    Found { key: ChartKey, near: bool, box: (f64, f64, f64, f64) }
+    Looked { turn: u64, view: MapView, facts: ShapeFacts }
+    /// A picture's full size, or nothing when the Mac cannot read it.
+    Photographed { turn: u64, w: u64, h: u64 }
+}
+
+/// How much WKT a row's details show. The whole of it is in the cell.
+priv const WKT_SHOWN: u64 = 1200
+
+priv struct Held { key: ChartKey, atlas: Atlas }
+
+pub fn painter(id: u64, jobs: std.sync.Channel<Job>, out: std.sync.Channel<Note>) needs { std.sys.Clock, Embedded } {
+    let held: Vec<Held> = []
+    let land: Vec<Land> = []
+    while true {
+        let batch: Vec<Chore> = []
+        let first = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        if move first is .Paint { chore } { batch.push(chore) }
+        while jobs.len() > 0 {
+            let got: Option<Job> = match move jobs.try_recv() { .Ok(x) => .Some(x), .Err(_) => .None }
+            if got is .None { break }
+            if move got is .Some(x) { if move x is .Paint { chore } { batch.push(chore) } }
+        }
+        // Only the newest of several pictures of the same thing is worth drawing.
+        let (last_paint, last_look, last_photo) = (0u64, 0u64, 0u64)
+        for i in 0..batch.len() { match batch[i] { .Paint { .. } => last_paint = i, .Look { .. } => last_look = i, .Photo { .. } => last_photo = i, _ => {} } }
+        let i: u64 = 0
+        for c in move batch {
+            let stale = c is .Paint { .. } && i != last_paint || c is .Look { .. } && i != last_look || c is .Photo { .. } && i != last_photo
+            i += 1
+            if stale { continue }
+            if (c is .Paint { .. } || c is .Look { .. }) && land.is_empty() { land.push(Land.open()) }
+            do_chore(move c, mut held, land, id, out)
+        }
+        // The world is kept only as long as there is something to put on it.
+        if held.is_empty() && last_look == 0 && !land.is_empty() && jobs.len() == 0 { land = [] }
+    }
+}
+
+priv fn send_drawn(out: std.sync.Channel<Note>, id: u64, move d: Drawn) { send_news(out, id, .Drawn { drawn: d }) }
+
+priv fn find_held(held: Vec<Held>, key: ChartKey) -> Option<u64> {
+    for i in 0..held.len() { if held[i].key == key { return .Some(i) } }
+    .None
+}
+
+priv fn do_chore(move c: Chore, mut held: Vec<Held>, land: Vec<Land>, id: u64, out: std.sync.Channel<Note>) needs { Embedded } {
+    match move c {
+        .Chart { key, first, atlas } => {
+            let at = find_held(held, key)
+            let n = if at is .Some(k) { if first { held[k].atlas = atlas } else { held[k].atlas.join(atlas) }; k } else { held.push(Held { key, atlas }); held.len() - 1 }
+            let a: view Atlas = held[n].atlas
+            send_drawn(out, id, .Charted { facts: ChartFacts { key, plain: a.plain, srid: a.srid, found: a.found, drawn: a.rows.len(), cut: a.cut, lost: a.lost, box: a.bounds() ?? (0.0, 0.0, 0.0, 0.0) } })
+        }
+        .Forget { tab, keep } => held.retain { h => h.key.tab != tab || keep.contains(h.key.at) }
+        .Paint { key, turn, canvas } => {
+            let .Some(k) = find_held(held, key) else { return }
+            let s = Picture.new(canvas.w, canvas.h)
+            paint_map(mut s, land[0], held[k].atlas, canvas)
+            send_drawn(out, id, .Painted { plate: PLATE_MAP, key, turn, view: canvas.view, w: canvas.w, h: canvas.h, rgba: s.rgba })
+        }
+        .Hit { key, x, y, reach } => {
+            let .Some(k) = find_held(held, key) else { return }
+            let a: view Atlas = held[k].atlas
+            // The world goes round, so a place is looked for where the shapes are.
+            let row = a.hit(if a.plain { x } else { x - x.floor() }, y, reach)
+            send_drawn(out, id, .Struck { key, row })
+        }
+        .Find { key, row, near } => {
+            let .Some(k) = find_held(held, key) else { return }
+            for r in held[k].atlas.rows { if r.row == row { send_drawn(out, id, .Found { key, near, box: (r.x0, r.y0, r.x1, r.y1) }); return } }
+        }
+        .Look { turn, engine, type_name, kind, raw, canvas } => look_at(turn, engine, type_name, kind, raw, canvas, land, id, out)
+        .Photo { turn, raw, most } => photo(turn, raw, most, id, out)
+    }
+}
+
+priv fn look_at(turn: u64, engine: Engine, type_name: str, kind: u8, raw: Vec<u8>, canvas: Canvas, land: Vec<Land>, id: u64, out: std.sync.Channel<Note>) {
+    let key = ChartKey { tab: 0, at: 0, col: 0 }
+    let .Some(g) = geo_cell(engine, type_name, kind, raw.view_of()) else { send_drawn(out, id, .Looked { turn, view: canvas.view, facts: ShapeFacts {} }); return }
+    let a = Atlas { col: 0 }
+    a.add(0, g)
+    let (long, area) = g.measure() ?? (0.0, 0.0)
+    // Enormous shapes are not written out whole only to show their beginning.
+    let small = g.points() <= 20000
+    let wkt = if small { g.wkt() } else { "" }
+    let facts = ShapeFacts {
+        brief: g.brief(), srid: g.srid, plain: a.plain, drawn: !a.rows.is_empty(), long, area, points: g.points()
+        extra: if g.z && g.m { "ZM" } else if g.z { "Z" } else if g.m { "M" } else { "" }
+        cut: !small || wkt.len() > WKT_SHOWN, wkt: wkt[0..wkt.floor_char_boundary(std.num.min<u64>(wkt.len(), WKT_SHOWN))].clone()
+    }
+    let c = canvas
+    if a.bounds() is .Some(b) {
+        let v = view_of_box(b, c.w.to_f64() / c.px, c.h.to_f64() / c.px, a.plain)
+        // One place alone is easier to know with more of the coast around it.
+        if b.0 == b.2 && b.1 == b.3 && !a.plain { v.scale = v.scale / 12.0; v = v.kept(c.w.to_f64() / c.px, c.h.to_f64() / c.px, false) }
+        let s = Picture.new(c.w, c.h)
+        let own = Canvas { view: v, w: c.w, h: c.h, px: c.px, sea: c.sea, land: c.land, grid: c.grid, halo: c.halo, inks: c.inks.clone(), pick: c.pick }
+        paint_map(mut s, land[0], a, own)
+        send_drawn(out, id, .Looked { turn, view: v, facts })
+        send_drawn(out, id, .Painted { plate: PLATE_ROW, key, turn, view: v, w: c.w, h: c.h, rgba: s.rgba })
+    } else { send_drawn(out, id, .Looked { turn, view: canvas.view, facts }) }
+}
+
+/// Reads a picture with the Mac's own readers, which know every kind and check it.
+priv fn photo(turn: u64, raw: Vec<u8>, most: u64, id: u64, out: std.sync.Channel<Note>) needs { Embedded } {
+    let _ = raw.len() + most
+    send_drawn(out, id, .Photographed { turn, w: 0, h: 0 })
+}

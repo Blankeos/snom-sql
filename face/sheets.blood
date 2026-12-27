@@ -382,6 +382,7 @@ pub fn draw_menus(mut v: ui.View<Msg>, a: App) {
                 }
             }
         }
+        .Tint { x, y } => draw_tint_menu(mut v, a, x, y, move close)
         .MapTo { col, x, y } => if a.sheet is .Import { rows, map, .. } {
             popup(mut v, l, "menu", x, y, 230.0, std.num.max<f32>(a.h - y - 20.0, 120.0), move close) { mut v =>
                 menu_item(mut v, l, 0, "Nothing", "", map[col] is .None, .MapTo(col, .None))

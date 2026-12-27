@@ -74,7 +74,9 @@ pub fn App.free_lanes(a: App) -> Option<u64> {
 pub const LANES: u64 = 12
 /// One more tries out connections, and one more asks for statements.
 pub const ASK_LANE: u64 = 13
-pub const ALL_LANES: u64 = 14
+/// This one draws maps, and never opens a connection.
+pub const PAINT_LANE: u64 = 14
+pub const ALL_LANES: u64 = 15
 
 /// Opens a connection. The password is already at hand.
 pub fn App.connect(mut a: App, p: Profile, password: str) {
@@ -127,6 +129,7 @@ pub fn App.leave(mut a: App, i: u64) {
     let lane = a.sessions[i].lanes
     a.need(.Stop { lane }); a.need(.Stop { lane: lane + 1 })
     a.job(lane, .Close); a.job(lane + 1, .Close)
+    for t in a.sessions[i].tabs.clone() { a.drop_charts(t.id) }
     let kept: Vec<Session> = []
     for k in 0..a.sessions.len() { if k != i { kept.push(a.sessions[k].clone()) } }
     a.sessions = kept
@@ -203,6 +206,7 @@ pub fn App.close_tab(mut a: App, i: u64, sure: bool) {
         return
     }
     if a.sessions[a.here].tabs[i].running { a.stop_tab(i) }
+    a.drop_charts(a.sessions[a.here].tabs[i].id)
     let kept: Vec<Tab> = []
     for k in 0..a.sessions[a.here].tabs.len() { if k != i { kept.push(a.sessions[a.here].tabs[k].clone()) } }
     a.sessions[a.here].tabs = kept
@@ -307,6 +311,9 @@ pub fn App.run_parts(mut a: App, parts: Vec<str>, at: u64, sure: bool) {
     a.sessions[s].tabs[i].hoping = 0
     a.sessions[s].tabs[i].results = []
     a.sessions[s].tabs[i].at = 0
+    // Whoever looked at a map wants to see the next one too.
+    a.drop_charts(a.sessions[s].tabs[i].id)
+    a.sessions[s].tabs[i].chart = Chart { open: a.sessions[s].tabs[i].chart.open }
     a.sessions[s].tabs[i].grid = Grid { w: a.sessions[s].tabs[i].grid.w, h: a.sessions[s].tabs[i].grid.h }
     let to = Ticket { tab: a.sessions[s].tabs[i].id, turn: a.sessions[s].tabs[i].turn }
     a.job(lane, .Run { to, parts: parts.clone(), limit: a.store.settings.limit })
