@@ -573,23 +573,25 @@ pub fn Db.tds_things(mut d: Db) -> Vec<Thing> needs { Line } fails { Fault } {
     out
 }
 
+/// A type with its size, as it is written. Types that somebody made have none to say.
+pub fn tds_type(name: str, size: str, precision: str, scale: str, made: bool) -> str {
+    if made { return name.clone() }
+    match name {
+        "varchar" | "char" | "varbinary" | "binary" => "${name}(${if size == "-1" { "max" } else { size }})"
+        "nvarchar" | "nchar" => "${name}(${if size == "-1" { "max" } else { "${(whole(size) ?? 0) / 2}" }})"
+        "decimal" | "numeric" => "${name}(${precision},${scale})"
+        "time" | "datetime2" | "datetimeoffset" => if scale != "7" { "${name}(${scale})" } else { name.clone() }
+        _ => name.clone()
+    }
+}
+
 pub fn Db.tds_shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault } {
     let s = Shape { thing: t.clone() }
     let e = d.engine
     let me = "object_id(${e.literal(e.path(t.schema, t.name))})"
     let r = d.run("SELECT c.name, ty.name, c.max_length, c.precision, c.scale, c.is_nullable, c.is_identity, c.is_computed, dc.definition, cc.definition, CAST(x.value AS nvarchar(max)), ic.key_ordinal, ty.is_user_defined FROM sys.columns c JOIN sys.types ty ON ty.user_type_id = c.user_type_id LEFT JOIN sys.default_constraints dc ON dc.object_id = c.default_object_id LEFT JOIN sys.computed_columns cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id LEFT JOIN sys.extended_properties x ON x.major_id = c.object_id AND x.minor_id = c.column_id AND x.class = 1 AND x.name = 'MS_Description' LEFT JOIN sys.indexes i ON i.object_id = c.object_id AND i.is_primary_key = 1 LEFT JOIN sys.index_columns ic ON ic.object_id = c.object_id AND ic.index_id = i.index_id AND ic.column_id = c.column_id WHERE c.object_id = ${me} ORDER BY c.column_id", [], 0)?
     for i in 0..r.rows.count() {
-        let ty = r.rows.cell(i, 1)
-        let size = r.rows.cell(i, 2)
-        if r.rows.cell(i, 12) != "true" {
-            match ty {
-                "varchar" | "char" | "varbinary" | "binary" => ty = "${ty}(${if size == "-1" { "max" } else { size }})"
-                "nvarchar" | "nchar" => ty = "${ty}(${if size == "-1" { "max" } else { "${(whole(size) ?? 0) / 2}" }})"
-                "decimal" | "numeric" => ty = "${ty}(${r.rows.cell(i, 3)},${r.rows.cell(i, 4)})"
-                "time" | "datetime2" | "datetimeoffset" => if r.rows.cell(i, 4) != "7" { ty = "${ty}(${r.rows.cell(i, 4)})" }
-                _ => {}
-            }
-        }
+        let ty = tds_type(r.rows.cell(i, 1), r.rows.cell(i, 2), r.rows.cell(i, 3), r.rows.cell(i, 4), r.rows.cell(i, 12) == "true")
         let made = r.rows.cell(i, 9)
         s.fields.push(Field {
             name: r.rows.cell(i, 0), kind: kind_of_type(ty), type_name: ty, nullable: r.rows.cell(i, 5) == "true",
