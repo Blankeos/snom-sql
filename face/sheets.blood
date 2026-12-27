@@ -50,7 +50,7 @@ pub fn draw_sheets(mut v: ui.View<Msg>, a: App) {
                 let at: u64 = 0
                 let names: Vec<str> = []
                 for i in 0..all.len() { names.push(all[i].word()); if all[i] == format { at = i } }
-                v.col("list", ui.Box { gap: 1.0 }) { mut v => for i in 0..all.len() { menu_item(mut v, l, i, names[i], ".${all[i].ext()}", i == at, .ExportAs(all[i])) } }
+                v.col("list", ui.Box {}) { mut v => for i in 0..all.len() { menu_item(mut v, l, i, names[i], ".${all[i].ext()}", i == at, .ExportAs(all[i])) } }
             }
             sheet_foot(mut v) { mut v =>
                 press(mut v, l, "no", "Cancel", .Bare, .Escape)
@@ -223,30 +223,48 @@ priv fn draw_settings(mut v: ui.View<Msg>, a: App) {
     }
 }
 
+priv const CARD_W: f32 = 75.0
+priv const CARD_H: f32 = 71.0
+
 /// Every theme as a small window, half in its light side and half in its dark one.
 priv fn theme_cards(mut v: ui.View<Msg>, a: App) {
     let l: view Look = a.look
     let all = a.all_themes()
     let across: u64 = 6
-    v.col("cards", ui.Box { gap: S3 }) { mut v =>
-        let i: u64 = 0
-        while i < all.len() {
-            v.row_ix(i, ui.Box { gap: S3 }) { mut v =>
-                for k in i..std.num.min<u64>(i + across, all.len()) {
-                    let t: view Theme2 = all[k]
-                    let on = t.id == a.store.settings.theme
-                    v.col(t.id, ui.Box { w: .Fixed { pt: 75.0 }, gap: 6.0, align: .Center }) { mut v =>
-                        v.stack("swatch", ui.Box { h: .Fixed { pt: 50.0 }, style: v.style(ui.Style { radius: 9.0, squircle: true, border_w: if on { 2.0 } else { 1.0 }, border: .Some(if on { l.accent } else { l.line }), pad: ui.Insets.all(if on { 4.0 } else { 0.0 }), animate: true }) }) { mut v =>
-                            v.row("halves", ui.Box { h: .Fill, style: v.style(ui.Style { radius: if on { 6.0 } else { 9.0 }, squircle: true, clip_children: true }) }) { mut v => half(mut v, "day", t.wear(false)); half(mut v, "night", t.wear(true)) }
-                            let id = v.scope_id().child("press")
-                            v.button_box("press", "${t.name} theme", .Fill, .Fill, v.style(ui.Style { font: face(0.0, 0), bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hush), radius: 9.0, pad: ui.Insets.zero(), focus_for: id }), .Pref(.Theme(t.id.clone())))
-                            v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+    let at: Option<u64> = .None
+    for i in 0..all.len() { if all[i].id == a.store.settings.theme { at = .Some(i) } }
+    v.stack("cards", ui.Box {}) { mut v =>
+        v.col("all", ui.Box { gap: S3 }) { mut v =>
+            let i: u64 = 0
+            while i < all.len() {
+                v.row_ix(i, ui.Box { gap: S3 }) { mut v =>
+                    for k in i..std.num.min<u64>(i + across, all.len()) {
+                        let t: view Theme2 = all[k]
+                        let on = t.id == a.store.settings.theme
+                        v.col(t.id, ui.Box { w: .Fixed { pt: CARD_W }, h: .Fixed { pt: CARD_H }, gap: 6.0, align: .Center }) { mut v =>
+                            v.stack("swatch", ui.Box { h: .Fixed { pt: 50.0 }, style: v.style(ui.Style { radius: 9.0, squircle: true, border_w: 1.0, border: .Some(if on { ui.Color.clear() } else { l.line }) }) }) { mut v =>
+                                // The picture of the theme that is on makes room for the ring.
+                                let room = v.spring("room", if on { 4.0 } else { 0.0 }, EASY)
+                                v.row("inset", ui.Box { h: .Fill, pad: ui.Insets.all(room) }) { mut v => v.row("halves", ui.Box { h: .Fill, style: v.style(ui.Style { radius: 9.0 - room * 0.75, squircle: true, clip_children: true }) }) { mut v => half(mut v, "day", t.wear(false)); half(mut v, "night", t.wear(true)) } }
+                                let id = v.scope_id().child("press")
+                                v.button_box("press", "${t.name} theme", .Fill, .Fill, v.style(ui.Style { font: face(0.0, 0), bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hush), radius: 9.0, pad: ui.Insets.zero(), focus_for: id }), .Pref(.Theme(t.id.clone())))
+                                v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                            }
+                            words(mut v, "name", fit(mut v, t.name, face(12.0, ui.FACE_REGULAR), 75.0), 12.0, ui.FACE_REGULAR, if on { l.ink } else { l.dim })
                         }
-                        words(mut v, "name", fit(mut v, t.name, face(12.0, ui.FACE_REGULAR), 75.0), 12.0, ui.FACE_REGULAR, if on { l.ink } else { l.dim })
                     }
                 }
+                i += across
             }
-            i += across
+        }
+        // One ring over them all, which travels to the theme that is chosen.
+        if at is .Some(i) {
+            let x = v.spring("x", (i % across).to_f32() * (CARD_W + S3), EASY)
+            let y = v.spring("y", (i / across).to_f32() * (CARD_H + S3), EASY)
+            v.row("ring", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.decorative()
+                v.rect("line", ui.Box { w: .Fixed { pt: CARD_W }, h: .Fixed { pt: 50.0 }, style: v.style(ui.Style { radius: 9.0, squircle: true, border_w: 2.0, border: .Some(l.accent) }) })
+            }
         }
     }
 }
@@ -407,13 +425,15 @@ pub fn draw_palette(mut v: ui.View<Msg>, a: App, p: Palette) {
                 let shown = std.num.min<u64>(all.len(), 11)
                 let from = std.num.min<u64>((p.sy / 32.0).round().to_u64(), all.len() - shown)
                 v.col("list", ui.Box { pad: ui.Insets { left: 6.0, top: 0.0, right: 6.0, bottom: 6.0 } }) { mut v =>
+                    let list = "${v.scope_id()}"
                     if all.is_empty() { v.col("none", ui.Box { pad: ui.Insets.xy(10.0, 8.0) }) { mut v => words(mut v, "text", if p.hunt is .History { "Nothing was run here yet" } else { "Nothing found" }, BODY, ui.FACE_REGULAR, l.faint) } }
                     for i in from..from + shown {
                         let o: view Offer = all[i]
                         let on = i == p.at
                         v.stack_ix(i, ui.Box { h: .Fixed { pt: 32.0 } }) { mut v =>
                             let id = v.scope_id().child("item")
-                            v.button_box("item", o.name, .Fill, .Fill, v.style(ui.Style { font: face(0.0, 0), radius: l.r3 - 6.0, bg: .Some(if on { l.pick } else { ui.Color.clear() }), hover_bg: .Some(if on { l.pick } else { l.hush }), pad: ui.Insets.zero(), focus_for: id }), .PalPick(i))
+                            under(mut v, l, list, on, p.hunt is .Themes && v.is_hovered(id), std.num.max<f32>(l.r3 - 6.0, 0.0), ui.Insets.zero())
+                            v.button_box("item", o.name, .Fill, .Fill, v.style(ui.Style { radius: std.num.max<f32>(l.r3 - 6.0, 0.0), focus_for: id, ..unworn() }), .PalPick(i))
                             v.row("over", ui.Box { h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
                                 v.decorative()
                                 let right = if o.keys.len() > 0 { o.keys.clone() } else { o.note.clone() }
@@ -425,6 +445,8 @@ pub fn draw_palette(mut v: ui.View<Msg>, a: App, p: Palette) {
                                 words(mut v, "note", fit(mut v, right, face(12.0, ui.FACE_REGULAR), 120.0), 12.0, ui.FACE_REGULAR, l.faint)
                             }
                         }
+                        // A hand that moves takes the mark along, so there is one for it and the keys. A theme is put on by it, so there the keys keep it.
+                        v.on_input { move e => if e.kind is .Move && !on && !(p.hunt is .Themes) { .Send(.PalAt(i)) } else { .Pass } }
                     }
                 }
             }
