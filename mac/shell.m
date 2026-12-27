@@ -30,27 +30,39 @@ static NSWindow *window(void);
 static double hot[4];
 static const double hot_tall = 40;
 
+static BOOL is_hot(NSWindow *w, NSPoint p) {
+    double y = NSHeight(w.contentView.frame) - p.y;
+    return y >= 0 && y <= hot_tall && ((p.x >= hot[0] && p.x < hot[1]) || (p.x >= hot[2] && p.x < hot[3]));
+}
+
+// The Mac starts moving a window before the app hears of the press, so the window is held still while the pointer is over a tab or a button.
+static void hold_still(NSWindow *w) {
+    BOOL free = !is_hot(w, w.mouseLocationOutsideOfEventStream);
+    if (w && w.movable != free) w.movable = free;
+}
+
 void snom_hot(double a, double b, double c, double d) {
     hot[0] = a; hot[1] = b; hot[2] = c; hot[3] = d;
+    hold_still(window());
 }
 
 // The Mac keeps clicks at the top of a window for moving it. The ones on a tab or a button go to the app instead.
 static NSEvent *title_click(NSEvent *e) {
     static NSView *held;
     NSWindow *w = window();
+    if (e.type == NSEventTypeMouseMoved) { if (w) hold_still(w); return e; }
     if (e.type == NSEventTypeLeftMouseDown) {
         held = nil;
         if (!w || e.window != w || !w.isKeyWindow) return e;
         NSPoint p = e.locationInWindow;
-        if (NSHeight(w.contentView.frame) - p.y > hot_tall) return e;
-        if (!((p.x >= hot[0] && p.x < hot[1]) || (p.x >= hot[2] && p.x < hot[3]))) return e;
+        if (!is_hot(w, p)) return e;
         held = [w.contentView hitTest:[w.contentView.superview convertPoint:p fromView:nil]] ?: w.contentView;
         [held mouseDown:e];
         return nil;
     }
     if (!held) return e;
     NSView *v = held;
-    if (e.type == NSEventTypeLeftMouseUp) { held = nil; [v mouseUp:e]; } else [v mouseDragged:e];
+    if (e.type == NSEventTypeLeftMouseUp) { held = nil; [v mouseUp:e]; hold_still(w); } else [v mouseDragged:e];
     return nil;
 }
 
@@ -64,7 +76,7 @@ static void tall_title(NSWindow *w) {
     NSNotificationCenter *c = NSNotificationCenter.defaultCenter;
     [c addObserverForName:NSWindowWillEnterFullScreenNotification object:w queue:nil usingBlock:^(NSNotification *n) { (void)n; bar.visible = NO; }];
     [c addObserverForName:NSWindowWillExitFullScreenNotification object:w queue:nil usingBlock:^(NSNotification *n) { (void)n; bar.visible = YES; }];
-    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskLeftMouseDragged handler:^NSEvent *(NSEvent *e) { return title_click(e); }];
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMouseMoved | NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskLeftMouseDragged handler:^NSEvent *(NSEvent *e) { return title_click(e); }];
 }
 
 static NSWindow *window(void) {
