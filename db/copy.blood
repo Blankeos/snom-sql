@@ -33,26 +33,26 @@ pub fn Sink.flush(mut s: Sink) needs { std.sys.Fs } fails { Fault } {
 pub fn Sink.close(move s: Sink) needs { std.sys.Fs } { std.sys.Fs.close(move s.fd) ?? () }
 
 /// A file that is read in pieces.
-pub struct Source { priv fd: std.os.Fd, at: u64 = 0, size: u64 = 0 }
+pub struct CopySource { priv fd: std.os.Fd, at: u64 = 0, size: u64 = 0 }
 
-pub fn Source.open(path: str) -> Source needs { std.sys.Fs } fails { Fault } {
+pub fn CopySource.open(path: str) -> CopySource needs { std.sys.Fs } fails { Fault } {
     let fd = try { std.sys.Fs.open(path, .Read)? } catch { e => fail Fault { text: Fault.from_io(e).text } }
-    let s = Source { fd }
+    let s = CopySource { fd }
     s.size = std.sys.Fs.size(s.fd) ?? 0
     s
 }
 
 /// Adds the next piece, of at most `most` bytes. 0 at the end.
-pub fn Source.more(mut s: Source, most: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Fault } {
+pub fn CopySource.more(mut s: CopySource, most: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Fault } {
     let n = try { std.sys.Fs.read_at(s.fd, s.at, most, mut into)? } catch { _ => fail Fault.of("The file could not be read") }
     s.at += n
     n
 }
 
-pub fn Source.close(move s: Source) needs { std.sys.Fs } { std.sys.Fs.close(move s.fd) ?? () }
+pub fn CopySource.close(move s: CopySource) needs { std.sys.Fs } { std.sys.Fs.close(move s.fd) ?? () }
 
 /// The next statements of a text, as many as a piece of it holds. `hold` keeps what is not whole yet.
-pub fn Source.statements(mut s: Source, mut hold: std.bytes.Bytes, e: Engine) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+pub fn CopySource.statements(mut s: CopySource, mut hold: std.bytes.Bytes, e: Engine) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
     while true {
         let n = s.more(1_000_000, mut hold)?
         // A cut at the end of a line never goes through a letter.
@@ -122,7 +122,7 @@ pub fn Db.copy_out(mut d: Db, ask: CopyAsk, file: str, out: std.sync.Channel<Not
 }
 
 pub fn Db.copy_in(mut d: Db, ask: CopyAsk, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
-    let s = Source.open(ask.path)?
+    let s = CopySource.open(ask.path)?
     t.step.size = s.size
     let wrong: Option<Fault> = try {
         match ask.kind {
@@ -146,7 +146,7 @@ priv fn stop_here() needs { Stop } fails { Fault } { if Stop.asked() { fail Faul
 priv fn Teller.wrote(mut t: Teller, s: Sink, out: std.sync.Channel<Note>) needs { std.sys.Clock } { t.step.bytes = s.bytes + s.buf.len(); t.tell(out, false) }
 
 /// Runs a text statement by statement.
-priv fn Db.text_in(mut d: Db, base: str, mut s: Source, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+priv fn Db.text_in(mut d: Db, base: str, mut s: CopySource, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
     let hold = std.bytes.Bytes.new()
     while true {
         let all = s.statements(mut hold, d.engine)?
@@ -426,7 +426,7 @@ priv fn Db.cql_out(mut d: Db, ask: CopyAsk, mut s: Sink, out: std.sync.Channel<N
     s.put("-- complete\n")?
 }
 
-priv fn Db.cql_in(mut d: Db, ask: CopyAsk, mut s: Source, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+priv fn Db.cql_in(mut d: Db, ask: CopyAsk, mut s: CopySource, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
     let e = d.engine
     let hold = std.bytes.Bytes.new()
     while true {
@@ -542,7 +542,7 @@ priv fn Db.click_out(mut d: Db, ask: CopyAsk, mut s: Sink, out: std.sync.Channel
     s.put(z.view_of())?
 }
 
-priv fn Db.click_in(mut d: Db, ask: CopyAsk, mut s: Source, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+priv fn Db.click_in(mut d: Db, ask: CopyAsk, mut s: CopySource, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
     let e = d.engine
     let into = d.home
     let part = std.bytes.Bytes.new()
@@ -694,7 +694,7 @@ pub fn resp_whole(b: [u8]) -> (u64, u64) fails { Fault } {
     (done, n)
 }
 
-priv fn Db.redis_in(mut d: Db, mut s: Source, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+priv fn Db.redis_in(mut d: Db, mut s: CopySource, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
     let hold = std.bytes.Bytes.new()
     while true {
         let n = s.more(1_000_000, mut hold)?
@@ -732,7 +732,7 @@ priv fn Db.surreal_out(mut d: Db, ask: CopyAsk, mut s: Sink, out: std.sync.Chann
     }
 }
 
-priv fn Db.surreal_in(mut d: Db, mut s: Source, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+priv fn Db.surreal_in(mut d: Db, mut s: CopySource, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
     d.surreal[0].import_begin(s.size)?
     let part = std.bytes.Bytes.new()
     while true {
@@ -840,7 +840,7 @@ priv fn DynamoDb.give(mut d: DynamoDb, table: str, items: Vec<str>) needs { Line
     }
 }
 
-priv fn Db.dynamo_in(mut d: Db, mut s: Source, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+priv fn Db.dynamo_in(mut d: Db, mut s: CopySource, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
     let there: Vec<str> = []
     for x in d.things()? { there.push(x.name.clone()) }
     let made: Vec<str> = []
@@ -852,7 +852,7 @@ priv fn Db.dynamo_in(mut d: Db, mut s: Source, out: std.sync.Channel<Note>, mut 
     }
 }
 
-priv fn Db.dynamo_lines(mut d: Db, mut s: Source, there: Vec<str>, mut made: Vec<str>, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+priv fn Db.dynamo_lines(mut d: Db, mut s: CopySource, there: Vec<str>, mut made: Vec<str>, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
     let hold = std.bytes.Bytes.new()
     let table = ""
     let items: Vec<str> = []
@@ -1023,7 +1023,7 @@ priv fn Db.ora_out(mut d: Db, ask: CopyAsk, mut s: Sink, out: std.sync.Channel<N
     if wrong is .Some(f) { fail f }
 }
 
-priv fn Db.ora_in(mut d: Db, ask: CopyAsk, mut s: Source, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+priv fn Db.ora_in(mut d: Db, ask: CopyAsk, mut s: CopySource, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
     let e = d.engine
     let me = d.ora_me()?
     if ask.head.base.len() == 0 { fail Fault { text: "The file does not say which schema it holds", hint: "Put it on the server and use impdp." } }
