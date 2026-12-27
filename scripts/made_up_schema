@@ -1,0 +1,36 @@
+#!/usr/bin/env python3
+"""Writes SQL for a made-up schema of N tables, to try the diagram on: `scripts/made_up_schema 640 | sqlite3 big.db`.
+
+A few tables that everything points at, subjects of six to twenty tables around one or two of their own, now and then
+a link to another subject, and some tables that stand alone. The same number always gives the same tables.
+"""
+import random, sys
+
+n = int(sys.argv[1]) if len(sys.argv) > 1 else 640
+r = random.Random(n)
+SUBJECTS = "billing catalog shipping support payroll fleet clinic library travel kitchen garden studio market survey archive parking events lending safety training news music weather mining forest harbor museum rental repair school".split()
+THINGS = "account item note entry line batch label rate plan visit member event file image price address task step reason review contact limit region unit parcel ticket slot quota draft report".split()
+COLS = [("name", "text"), ("title", "text"), ("status", "text"), ("amount", "numeric(12,2)"), ("created_at", "timestamp"), ("updated_at", "timestamp"), ("description", "text"), ("position", "integer"), ("is_active", "boolean"), ("email", "text"), ("quantity", "integer"), ("starts_on", "date"), ("ends_on", "date"), ("currency", "char(3)"), ("weight", "real"), ("color", "text"), ("external_reference", "text"), ("score", "integer"), ("settings", "json"), ("locale", "text")]
+hubs = ["users", "organizations", "countries", "files"][: max(1, min(4, n // 5))]
+tables = [(h, []) for h in hubs]
+k = 0
+while len(tables) < n:
+    subject = SUBJECTS[k % len(SUBJECTS)] + ("" if k < len(SUBJECTS) else f"_{k // len(SUBJECTS) + 1}")
+    size = min(r.randint(6, 20), n - len(tables))
+    names = r.sample(THINGS, size)
+    first = len(tables)
+    for i, t in enumerate(names):
+        links = []
+        if i > 0 and r.random() < 0.88:
+            links.append(tables[first + (0 if r.random() < 0.45 else r.randrange(i))][0])
+            if r.random() < 0.22: links.append(tables[first + r.randrange(i)][0])
+        if r.random() < 0.10: links.append(r.choice(hubs))
+        if r.random() < 0.04 and first > 8: links.append(tables[r.randrange(4, first)][0])
+        if r.random() < 0.05: links.append(f"{subject}_{t}s")
+        tables.append((f"{subject}_{t}s", list(dict.fromkeys(links))))
+    k += 1
+for name, links in tables[:n]:
+    cols = ["id integer PRIMARY KEY"]
+    for to in links: cols.append(f"{'parent' if to == name else to.rstrip('s')}_id integer{' NOT NULL' if r.random() < 0.6 else ''} REFERENCES {to}(id)")
+    for c, ty in r.sample(COLS, r.randint(2, 14)): cols.append(f"{c} {ty}")
+    print(f"CREATE TABLE {name} (\n    " + ",\n    ".join(cols) + "\n);")
