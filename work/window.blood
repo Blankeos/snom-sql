@@ -223,6 +223,7 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
     let d = Dirty {}
     let began = std.sys.Clock.now()
     a.today = (std.time.wall_ns() / 1_000_000_000).to_u64()
+    a.zone = Shell.zone().to_i64() - 86400
     for path in start.open {
         if read_url(path) is .Some(p) && !p.profile.engine.traits().file {
             let q = p.profile.clone()

@@ -289,6 +289,8 @@ pub struct App {
     wish: u64 = 0
     /// When it quits even if a copy has not stopped yet. 0 when nobody asked to quit.
     leaving: u64 = 0
+    /// Seconds the clock on the wall is ahead of UTC.
+    zone: i64 = 0
     ask_turn: u64 = 0
     /// The agents found on this computer, once somebody looked.
     agents: Option<Vec<u64>> = .None

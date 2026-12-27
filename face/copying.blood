@@ -169,7 +169,7 @@ pub fn App.copy_ask(a: App, c: Copying) -> CopyAsk {
 }
 
 /// Where a backup would go before a place is chosen.
-priv fn App.copy_name(a: App, c: Copying) -> str { backup_name(c.profile, c.kind, a.today) }
+priv fn App.copy_name(a: App, c: Copying) -> str { backup_name(c.profile, c.kind, (a.today.to_i64() + a.zone).to_u64()) }
 
 /// The command, to read or to run by hand. Empty when the app copies by itself.
 pub fn App.copy_command(a: App, c: Copying) -> str {
@@ -373,12 +373,14 @@ priv fn copy_backup(mut v: ui.View<Msg>, a: App, c: Copying) {
     let parts: Vec<Portion> = []
     for k in kinds { for p in k.parts(e) { if !parts.contains(p) { parts.push(p) } } }
     if !picks && parts.len() < 2 { words_fill(mut v, "text", "Everything in it, in one file.", BODY, ui.FACE_REGULAR, l.dim) }
-    if picks { labelled(mut v, l, "what", "What") { mut v => choices(mut v, l, "pick", ["Everything", "Some tables"], if c.some { 1 } else { 0 }) { n => .Back(.Some2(n == 1)) } } }
+    if picks { labelled(mut v, l, "what", "What") { mut v => choices(mut v, l, "pick", ["Everything", "Some tables"], if c.some { 1 } else { 0 }) { n => .Back(.Some2(n == 1)) }
+        if c.some { v.spacer("gap", .Fill, .Fixed { pt: 1.0 }); let shown = a.copy_shown(c); press(mut v, l, "every", if shown.all({ t => c.picked.contains(shape_key(t)) }) { "None" } else { "All" }, .Bare, .Back(.Every)) }
+    } }
     if c.some { copy_tables(mut v, a, c) }
     if parts.len() > 1 {
         let names: Vec<str> = []
         let at: u64 = 0
-        for i in 0..parts.len() { names.push(match parts[i] { .Both => "All of it", .Structure => "Structure", .Rows => "Rows" }); if parts[i] == c.part { at = i } }
+        for i in 0..parts.len() { names.push(match parts[i] { .Both => "Structure and rows", .Structure => "Structure", .Rows => "Rows" }); if parts[i] == c.part { at = i } }
         labelled(mut v, l, "part", "Contents") { mut v => choices(mut v, l, "pick", names.view_of(), at) { n => .Back(.Part(parts[n])) } }
     }
     fold(mut v, l, "more", "Options", c.more, .More)
@@ -409,7 +411,7 @@ priv fn copy_code(mut v: ui.View<Msg>, a: App, key: str, text: str, most: f32) {
     let l: view Look = a.look
     v.stack(key, ui.Box {}) { mut v =>
         code_box(mut v, a, "code", "${text}", 420.0, most)
-        v.row("do", ui.Box { justify: .End, pad: ui.Insets.all(5.0) }) { mut v => knob(mut v, l, "copy", "Copy", "doc.on.doc", 24.0, false, .CopyText(text.clone())) }
+        v.row("do", ui.Box { justify: .End, pad: ui.Insets { left: 0.0, top: 10.0, right: 10.0, bottom: 0.0 } }) { mut v => knob(mut v, l, "copy", "Copy", "doc.on.doc", 24.0, false, .CopyText(text.clone())) }
     }
 }
 
@@ -418,10 +420,9 @@ priv fn copy_tables(mut v: ui.View<Msg>, a: App, c: Copying) {
     let all = a.copy_things().len()
     let shown = a.copy_shown(c)
     v.col("tables", ui.Box { gap: S1 }) { mut v =>
-        v.row("head", ui.Box { align: .Center, gap: S2 }) { mut v =>
-            if all > 8 { v.field("find", "Find", c.find, ui.FieldSpec { w: .Fill, h: .Fixed { pt: CONTROL }, style: v.style(field_style(l, c.find)) }) { move t => .Back(.Find(t)) } } else { v.spacer("gap", .Fill, .Fixed { pt: 1.0 }) }
-            press(mut v, l, "every", if shown.all({ t => c.picked.contains(shape_key(t)) }) { "None" } else { "All" }, .Bare, .Back(.Every))
-        }
+        if all > 8 { v.row("head", ui.Box {}) { mut v =>
+            v.field("find", "Find", c.find, ui.FieldSpec { w: .Fill, h: .Fixed { pt: CONTROL }, style: v.style(field_style(l, c.find)) }) { move t => .Back(.Find(t)) }
+        } }
         v.scroll("list", ui.Box { max_h: 7.0 * LINE }) { mut v =>
             for i in 0..std.num.min<u64>(shown.len(), 1000) {
                 let t: view Thing = shown[i]
@@ -599,7 +600,7 @@ priv fn copy_foot(mut v: ui.View<Msg>, a: App, c: Copying) {
         }
         .Works => {
             press(mut v, l, "stop", "Stop", .Soft, .Back(.Stop))
-            press_key(mut v, l, "yes", "Keep working", "esc", .Soft, .Escape)
+            press_key(mut v, l, "yes", "Hide", "esc", .Soft, .Escape)
         }
         .Ended => {
             if c.end is .Some(e) {

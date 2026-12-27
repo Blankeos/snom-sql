@@ -18,6 +18,8 @@ pub extern service Shell {
     fn save_file(name: [u8], mut out: [u8]) -> u64 = "snom_save_file"
     fn drop_setup() = "snom_drop_setup"
     fn drop_take(mut out: [u8]) -> u64 = "snom_drop_take"
+    /// Seconds from UTC to the time here, and a whole day more so that it is never below zero.
+    fn zone() -> u64 = "snom_zone"
     fn early() = "snom_early"
     fn menu_setup() = "snom_menu_setup"
     fn menu_take() -> u64 = "snom_menu_take"
