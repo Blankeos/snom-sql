@@ -314,11 +314,39 @@ priv fn draw_keys(mut v: ui.View<Msg>, a: App) {
 
 // ---- Lists that float
 
+/// What the menu bar of a Mac has, in the parts it is in.
+pub fn app_menu(work: bool, exports: bool) -> Vec<Vec<(str, str, Msg)>> {
+    let first: Vec<(str, str, Msg)> = [("New connection…", "⌘N", .Do(.NewConnection))]
+    let see: Vec<(str, str, Msg)> = [("Command palette", "⌘K", .Pal(.Some(.Commands)))]
+    let files: Vec<(str, str, Msg)> = []
+    if work {
+        first.insert(0, ("New query", "⌘T", .Do(.NewQuery))) ?? ()
+        first.push(("Disconnect", "", .Do(.Disconnect)))
+        see.push(("Go to table", "⌘P", .Pal(.Some(.Tables))))
+        see.push(("History", "⌘Y", .Do(.History)))
+        see.push(("Sidebar", "⌘B", .Do(.SideBar)))
+        files.push(("Import…", "", .Do(.Import)))
+        if exports { files.push(("Export…", "⇧⌘E", .Do(.Export))) }
+        files.push(("Back up…", "", .Do(.Backup)))
+    }
+    see.push(("Light or dark", "⇧⌘L", .Do(.Shade)))
+    files.push(("Restore…", "", .Do(.Restore)))
+    [first, files, see, [("Settings…", "⌘,", .Do(.Settings)), ("Keyboard shortcuts", "⌘/", .Do(.Keys)), ("Check for updates…", "", .Do(.Newest)), ("Quit", "⌘Q", .Do(.Quit))]]
+}
+
 pub fn draw_menus(mut v: ui.View<Msg>, a: App) {
     let l: view Look = a.look
     let close: Msg = .ShowMenu(.None)
     match a.menu {
         .None | .Engine => {}
+        .App => popup(mut v, l, "menu", S2, TOP - 2.0, 230.0, a.h - TOP - S2, move close) { mut v =>
+            let work = a.working()
+            let i: u64 = 0
+            for part in app_menu(work, a.can_export()) {
+                if i > 0 { menu_rule(mut v, l, "rule-${i}") }
+                for x in part { menu_item(mut v, l, i, x.0, x.1, false, x.2.clone()); i += 1 }
+            }
+        }
         .More => if a.has_tab() {
             let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
             let f = a.frame()

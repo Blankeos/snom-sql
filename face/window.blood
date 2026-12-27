@@ -9,6 +9,8 @@ pub fn draw_window(mut v: ui.View<Msg>, a: App) {
     window_keys(mut v, a)
     v.stack("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(l.paper), clip_children: true }) }) { mut v =>
         if a.home || !a.working() { draw_home(mut v, a) } else { draw_work(mut v, a) }
+        // The Mac has a menu bar for this.
+        if !on_mac() { v.row("own", ui.Box { h: .Fixed { pt: TOP }, align: .Center, pad: ui.Insets { left: S2, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => knob(mut v, l, "menu", "Menu", "line.3.horizontal", CONTROL, a.menu is .App, .ShowMenu(.App)) } }
         draw_copy_corner(mut v, a)
         draw_newer(mut v, a)
         draw_sheets(mut v, a)
@@ -39,6 +41,7 @@ priv fn window_keys(mut v: ui.View<Msg>, a: App) {
     key_do(mut v, 'e', mod_both(), .Export)
     key_do(mut v, 'f', mod_both(), .Format)
     key_do(mut v, 'j', mod_cmd(), .Ask)
+    if !on_mac() { key_do(mut v, 'q', mod_cmd(), .Quit) }
     key_do(mut v, ',', mod_cmd(), .Settings)
     key_do(mut v, '/', mod_cmd(), .Keys)
     v.key(.Char { ch: 107 }, mod_cmd(), .Pal(.Some(.Commands)))
@@ -60,8 +63,8 @@ pub fn mark(mut v: ui.View<Msg>, l: Look, key: str, text: str, color: ui.Color) 
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center, style: v.style(ui.Style { bg: .Some(ui.Color.over_srgb(l.card, color, 0.10)), radius: l.r1, pad: ui.Insets.xy(7.0, 0.0) }) }) { mut v => words(mut v, "word", text, SMALL, ui.FACE_MEDIUM, color) }
 }
 
-/// Room for the window's own three buttons when nothing else is to their right.
-priv const OWN_BUTTONS: f32 = 86.0
+/// Room for the Mac's own three buttons when nothing else is to their right, and elsewhere for the one with the menu.
+priv const OWN_BUTTONS: f32 = if std.os.macos() { 86.0 } else { S2 + CONTROL + 2.0 }
 
 priv fn draw_work(mut v: ui.View<Msg>, a: App) {
     let l: view Look = a.look

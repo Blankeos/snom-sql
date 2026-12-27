@@ -904,7 +904,7 @@ pub fn App.got_file(mut a: App, path: str) {
         a.connect(p, "")
         return
     }
-    a.tell("Drop a database file, or a CSV, JSON or SQL file on an open connection", false)
+    a.tell("${if on_mac() { "Drop" } else { "Choose" }} a database file, or a CSV, JSON or SQL file on an open connection", false)
 }
 
 /// Text from a file, to run or to import.

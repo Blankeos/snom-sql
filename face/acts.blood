@@ -64,6 +64,7 @@ pub fn App.act(mut a: App, x: Act) {
         .Themes => a.hear_msg(.Pal(.Some(.Themes)))
         .NewTheme => a.need(.NewTheme)
         .Newest => a.newer_msg(.Look)
+        .Quit => a.ask_quit()
         .Look { id } => a.set_pref(.Theme(id.clone()))
         .Open { ix } => a.hear_msg(.OpenThing(ix))
         .Structure { ix } => if a.working() && ix < a.sessions[s].things.len() { a.open_thing(a.sessions[s].things[ix].clone(), [], .Structure) }
