@@ -214,3 +214,42 @@ size_t snom_tool_peek(const uint8_t *path, size_t n, uint8_t *out, size_t cap) {
     gzclose(z);
     return got > 0 ? (size_t)got + 1 : 0;
 }
+
+// ---- A private folder for the files that hold passwords
+
+static bool ours(const char *path) { const char *name = strrchr(path, '/'); return name && strncmp(name, "/snom-copy-", 11) == 0; }
+
+static size_t temp_dir(char *out, size_t cap) {
+    size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, out, cap);
+    if (n == 0 || n > cap) { snprintf(out, cap, "/tmp/"); n = 6; }
+    return n - 1;
+}
+
+/// Removes a private folder. Links in it are removed, not followed.
+void snom_tool_clear(const uint8_t *path, size_t n) {
+    char p[PATH_MAX];
+    if (n == 0 || n >= sizeof p) return;
+    memcpy(p, path, n);
+    p[n] = 0;
+    if (ours(p)) nftw(p, drop, 16, FTW_DEPTH | FTW_PHYS);
+}
+
+/// Makes a folder that only this person can look into, and clears away those that a crash left behind.
+size_t snom_tool_room(uint8_t *out, size_t cap) {
+    char p[PATH_MAX], all[PATH_MAX];
+    size_t n = temp_dir(p, sizeof p - 64);
+    snprintf(all, sizeof all, "%ssnom-copy-*", p);
+    glob_t g;
+    if (glob(all, 0, NULL, &g) == 0) for (size_t i = 0; i < g.gl_pathc; i++) {
+        int pid = atoi(strrchr(g.gl_pathv[i], '/') + 11);
+        struct stat s;
+        if (pid > 1 && kill(pid, 0) != 0 && errno == ESRCH && lstat(g.gl_pathv[i], &s) == 0 && S_ISDIR(s.st_mode) && s.st_uid == getuid()) nftw(g.gl_pathv[i], drop, 16, FTW_DEPTH | FTW_PHYS);
+    }
+    globfree(&g);
+    snprintf(p + n, sizeof p - n, "snom-copy-%d-XXXXXX", getpid());
+    if (!mkdtemp(p)) return 0;
+    n = strlen(p);
+    if (n > cap) return 0;
+    memcpy(out, p, n);
+    return n;
+}

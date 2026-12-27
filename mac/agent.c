@@ -40,8 +40,6 @@ size_t snom_agent_find(const uint8_t *name, size_t n, uint8_t *out, size_t cap) 
     return l;
 }
 
-static int drop(const char *path, const struct stat *s, int kind, struct FTW *f) { (void)s; (void)kind; (void)f; remove(path); return 0; }
-
 static bool make_room(Agent *a) {
     char want[PATH_MAX];
     const char *tmp = getenv("TMPDIR");

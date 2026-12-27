@@ -81,3 +81,6 @@ static int family(pid_t pid, Kin *out, int n, int cap) {
 #endif
     return n;
 }
+
+// For `nftw`, from the bottom up. A link is removed, not followed.
+static int drop(const char *path, const struct stat *s, int kind, struct FTW *f) { (void)s; (void)kind; (void)f; remove(path); return 0; }
