@@ -221,10 +221,11 @@ priv fn draw_settings(mut v: ui.View<Msg>, a: App) {
                 words_fill(mut v, "who", if s.helper.ready() { s.helper.label() } else { "Nobody yet" }, BODY, ui.FACE_REGULAR, if s.helper.ready() { l.ink } else { l.faint })
                 press(mut v, l, "go", "Choose…", .Bare, .Ask(.Setup))
             }
-            v.col("switches", ui.Box { gap: S2 }) { mut v =>
+            v.col("switches", ui.Box { gap: S3 }) { mut v =>
                 switch_row(mut v, l, "vim", "Vim keys", "", s.vim, .Pref(.Vim))
                 switch_row(mut v, l, "guard", "Ask before every write in production", "", s.guard, .Pref(.Guard))
                 switch_row(mut v, l, "past", "Remember what was run", "On this Mac only, never with a password in it", s.history, .Pref(.History))
+                switch_row(mut v, l, "newer", "Tell me about new versions", "Asks GitHub once a day which one is the latest", s.newer, .Pref(.Newer))
             }
             if !a.store.past.is_empty() { v.row("clear", ui.Box { justify: .End }) { mut v => press(mut v, l, "go", "Clear history", .Bare, .Pref(.ClearHistory)) } }
         }
