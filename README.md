@@ -4,7 +4,9 @@
 
 A small, quick database app for the Mac. One window for 23 databases, usable without a mouse, free and offline: no account, no telemetry, no paid tier. Written in [Blood](https://github.com/anomalyco/blood), window and wire protocols included.
 
-![Rows of a table](docs/pictures/grid.png)
+![Logos of 23 databases, a JSON value laid out, a query rewritten by Claude Code for you to accept, six themes, a 4.4 MB download, free](docs/pictures/features.webp)
+
+**Works with 23 databases:** PostgreSQL, MySQL, SQLite, MongoDB, SQL Server, MariaDB, Redis, ClickHouse, DuckDB, Oracle, Snowflake, BigQuery, DynamoDB, Amazon Redshift, Cassandra, Turso (libSQL), CockroachDB, ScyllaDB, Trino, TiDB, SurrealDB, Firebird, Greengage. [How well each was tried](docs/databases.md).
 
 ## Install
 
@@ -30,10 +32,6 @@ Or [download the app](https://github.com/Blankeos/snom-sql/releases/latest/downl
 - **Files.** Import and export CSV, JSON and SQL.
 - **Careful.** Read-only connections, production marked and confirmed, a question before anything is dropped or emptied.
 - **Yours.** Six themes, each light and dark, following the Mac if you like, or [your own from a few colours](docs/themes.md). Vim keys, a command palette (`⌘K`), and every shortcut under `⌘/`.
-
-![Four of the themes](docs/pictures/themes.png)
-
-[Which databases, and how well each was tried](docs/databases.md)
 
 ## Build it yourself
 
