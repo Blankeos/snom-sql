@@ -74,7 +74,8 @@ pub fn Draft.toggle_gone(mut d: Draft, row: u64) {
 pub fn give(e: Engine, ty: str, kind: u8, text: str, mut args: Vec<Option<str>>) -> str {
     let slot = e.slot(args.len() + 1)
     let speech = e.traits().speech
-    if kind == BYTES && text.starts_with("0x") {
+    // A file says a column of type POINT holds numbers, because of the INT in it. Its shapes are bytes.
+    if (kind == BYTES || geo_type(e, ty)) && text.starts_with("0x") {
         let hex = "${text[2..]}"
         match speech {
             .Pg => args.push(.Some("\\x${hex}"))

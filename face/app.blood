@@ -273,6 +273,8 @@ pub fn App.load_more(mut a: App) {
     if !(t.kind is .Table) || t.adding || t.running || t.at >= t.results.len() { return }
     let ask = t.ask.clone()
     ask.offset = t.results[t.at].rows.count()
+    // A map wants all the shapes it can get, in helpings that stay small when each shape is heavy.
+    if t.on_map() && ask.offset > 0 { ask.limit = std.num.clamp<u64>(64_000_000 / (t.results[t.at].rows.weight() / ask.offset + 1), PAGE, 20000) }
     let j: Job = .Page { to: Ticket { tab: t.id, turn: t.turn }, ask, shape: t.shape.clone(), count: false }
     a.sessions[s].tabs[i].adding = true
     a.job(a.sessions[s].lanes, move j)

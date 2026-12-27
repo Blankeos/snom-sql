@@ -465,7 +465,7 @@ pub fn App.map_in(mut a: App, e: ui.InputEvent) {
             a.sessions[s].tabs[i].chart.hold = .None
         }
         .Cancel => a.sessions[s].tabs[i].chart.hold = .None
-        .Text { text } => match text { "+" | "=" => a.map_msg(.In), "-" | "_" => a.map_msg(.Out), "0" => a.map_msg(.Fit), "n" | "j" => a.map_msg(.Step(1)), "p" | "k" => a.map_msg(.Step(-1)), "z" => a.map_msg(.Near), _ => {} }
+        .Text { text } => match text { "+" | "=" => a.map_msg(.In), "-" | "_" => a.map_msg(.Out), "0" => a.map_msg(.Fit), "n" | "j" => a.map_msg(.Step(1)), "p" | "k" => a.map_msg(.Step(-1)), "z" => a.map_msg(.Near), "l" => a.map_msg(.More), _ => {} }
         .Key { key, .. } => match key {
             .Left => a.map_slide(-90.0, 0.0), .Right => a.map_slide(90.0, 0.0), .Up => a.map_slide(0.0, -90.0), .Down => a.map_slide(0.0, 90.0)
             .PageDown => a.map_msg(.Step(1)), .PageUp => a.map_msg(.Step(-1)), .Home => a.map_msg(.Fit), .Enter => a.map_msg(.Near)
@@ -497,7 +497,10 @@ priv fn draw_plate(mut v: ui.View<Msg>, p: Plate, now: MapView, w: f64, h: f64, 
     placed(mut v, "plate", x.to_f32(), y.to_f32(), iw.to_f32(), ih.to_f32()) { mut v => v.image("map", ui.Size { w: iw.to_f32(), h: ih.to_f32() }, id) }
 }
 
-priv fn small_note(mut v: ui.View<Msg>, l: Look, key: str, text: str) { words(mut v, key, text, 10.5, ui.FACE_REGULAR, l.faint) }
+/// Small words on the map, on a little of its ground so that shapes do not run through them.
+priv fn small_note(mut v: ui.View<Msg>, l: Look, key: str, text: str) {
+    v.row(key, ui.Box { w: .Hug, style: v.style(ui.Style { bg: .Some(ui.Color.with_alpha(l.card, 0.82)), radius: 3.0, pad: ui.Insets.xy(3.0, 0.0) }) }) { mut v => words(mut v, "t", text, 10.5, ui.FACE_REGULAR, l.dim) }
+}
 
 pub fn draw_map(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, h: f32) {
     let l: view Look = a.look

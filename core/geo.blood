@@ -526,7 +526,7 @@ priv fn Wkt.take(mut w: Wkt, b: [u8], c: u8) -> bool {
 
 priv fn Wkt.open(mut w: Wkt, b: [u8]) fails { NotGeo } { if !w.take(b, '(') { fail NotGeo { why: "A ( is missing${w.spot()}" } } }
 
-priv fn Wkt.spot(w: Wkt) -> str { " at letter ${w.at + 1}" }
+priv fn Wkt.spot(w: Wkt) -> str { ", at letter ${w.at + 1}" }
 
 /// Goes on after a comma, or stops at the closing bracket.
 priv fn Wkt.more(mut w: Wkt, b: [u8]) -> bool fails { NotGeo } {

@@ -291,7 +291,7 @@ pub fn half(mut v: ui.View<Msg>, key: str, x: Look) {
 priv fn draw_keys(mut v: ui.View<Msg>, a: App) {
     let l: view Look = a.look
     let left: Vec<(str, str)> = [("Command palette", "⌘K"), ("Go to table", "⌘P"), ("New query", "⌘T"), ("New connection", "⌘N"), ("Ask for a query", "⌘J"), ("Close tab", "⌘W"), ("Next tab", "⌃⇥"), ("Tab 1 to 9", "⌘1…9"), ("Sidebar", "⌘B"), ("Row details", "⌘I"), ("History", "⌘Y"), ("Reload", "⌘R"), ("Light or dark", "⇧⌘L"), ("Settings", "⌘,")]
-    let right: Vec<(str, str)> = [("Run statement or selection", "⌘↩"), ("Run everything", "⇧⌘↩"), ("Stop", "⌘."), ("Suggest", "⌃Space"), ("Comment out", "⌘/"), ("Tidy up the SQL", "⇧⌘F"), ("Find, or filter", "⌘F"), ("Save query, or review rows", "⌘S"), ("Edit a cell", "↩"), ("Whole value", "Space"), ("Follow a key", "⌘ click"), ("Set to NULL", "⌫"), ("Delete rows", "⌘⌫")]
+    let right: Vec<(str, str)> = [("Run statement or selection", "⌘↩"), ("Run everything", "⇧⌘↩"), ("Stop", "⌘."), ("Suggest", "⌃Space"), ("Comment out", "⌘/"), ("Tidy up the SQL", "⇧⌘F"), ("Find, or filter", "⌘F"), ("Save query, or review rows", "⌘S"), ("Edit a cell", "↩"), ("Whole value", "Space"), ("Follow a key", "⌘ click"), ("Set to NULL", "⌫"), ("Delete rows", "⌘⌫"), ("Next shape on a map", "N"), ("Zoom to it, fit all", "Z, 0"), ("Load more on a map", "L")]
     sheet(mut v, l, "keys", 620.0, a.h - 48.0, .Escape) { mut v =>
         v.col("body", ui.Box { gap: S4, pad: ui.Insets.all(S5) }) { mut v =>
             v.row("top", ui.Box { align: .Center }) { mut v => sheet_title(mut v, l, "Keyboard shortcuts"); knob(mut v, l, "close", "Close", "xmark", CONTROL, false, .Escape) }
