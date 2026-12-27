@@ -25,3 +25,15 @@ e2e:
     scripts/dev
     scripts/e2e
     scripts/try-ask
+
+[doc('Build dist/snom-sql.app')]
+bundle:
+    scripts/bundle.sh
+
+[doc('Bump the version, tag it and release (patch, minor or major)')]
+tag bump="":
+    scripts/tag_and_release.sh {{ bump }}
+
+[doc('Publish the current tag from this Mac, when GitHub has no Mac runner free')]
+publish:
+    scripts/publish.sh
