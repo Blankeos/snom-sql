@@ -1,0 +1,534 @@
+/// Which tables and columns each place in a statement can name.
+///
+/// Statements are read while they are being written, so nothing here expects a whole one. The word at the caret is
+/// left out, and what comes after it still counts: `select | from people` already knows `people`.
+namespace snom
+
+/// A piece with its text: a word in small letters, a quoted name without its quotes, or a sign.
+pub struct Tok { part: Part, at: u64, end: u64, word: str }
+
+/// The part of a query a place is in.
+@derive(Copy, Eq, Show)
+pub enum Clause { None, List, From, On, Where, By, Having, Set, Into, Columns, Values, Using, Other }
+
+/// Something a query reads from.
+@derive(Eq, Show)
+pub struct Source {
+    schema: str = ""
+    table: str = ""
+    alias: str = ""
+    /// The query in brackets that it is.
+    query: Option<u64> = .None
+    /// It is a function.
+    call: bool = false
+    /// Names given to its columns, as in `x(a, b)`.
+    names: Vec<str> = []
+}
+
+/// What a statement calls this source.
+pub fn Source.called(s: Source) -> str { if s.alias.len() > 0 { s.alias.clone() } else { s.table.clone() } }
+
+/// `name (names) AS (query)`, after `WITH`.
+pub struct With { name: str, names: Vec<str>, query: u64 }
+
+pub struct Query {
+    /// The query around this one, or the one before it in a `UNION`. Names after `WITH` are looked for there.
+    up: Option<u64> = .None
+    /// The query around this one whose columns can be named here too.
+    sees: Option<u64> = .None
+    verb: str = ""
+    /// Where the list of what it gives starts.
+    list: Option<u64> = .None
+    sources: Vec<Source> = []
+    withs: Vec<With> = []
+    recursive: bool = false
+}
+
+/// What is known of the place where the caret is.
+@derive(Copy, Eq, Show)
+pub struct Spot {
+    query: u64 = 0
+    clause: Clause = .None
+    /// A table comes next.
+    table: bool = false
+    /// That table is joined to the ones before it.
+    joined: bool = false
+    /// A source was just named, so its other name could come next.
+    named: bool = false
+    /// Inside brackets of an expression.
+    inside: bool = false
+    /// The `AND` before it belongs to a `BETWEEN`.
+    between: bool = false
+    /// How many of the query's sources come before it.
+    sources: u64 = 0
+}
+
+pub struct Reading { toks: Vec<Tok>, queries: Vec<Query>, spot: Spot, n: u64 }
+
+@derive(Copy)
+priv struct Nest {
+    query: u64 = 0
+    /// The first query of these brackets, which a `RETURNING` or `ON CONFLICT` goes back to.
+    base: u64 = 0
+    clause: Clause = .None
+    table: bool = false
+    joined: bool = false
+    lateral: bool = false
+    inside: bool = false
+    between: bool = false
+    /// The token after the last `AND` of a `BETWEEN`.
+    past: u64 = 0
+    /// More names may follow `WITH`.
+    withs: bool = false
+    /// The token after a source.
+    named: u64 = 0
+    /// What the brackets are when they close: a source of the query outside.
+    gives: bool = false
+    call: bool = false
+}
+
+/// The pieces of a statement that mean something, without the word that ends at `caret`.
+pub fn toks_of(text: str, e: Engine, caret: u64) -> (Vec<Tok>, u64, Option<Piece>) {
+    let out: Vec<Tok> = []
+    let n: Option<u64> = .None
+    let typed: Option<Piece> = .None
+    for p in lex(text, e) {
+        if p.part is .Space | .Note { continue }
+        if n is .None && p.end >= caret && p.at < caret && p.part is .Word | .Keyword | .Name { typed = .Some(p); n = .Some(out.len()); continue }
+        if n is .None && p.at >= caret { n = .Some(out.len()) }
+        let word = match p.part { .Word | .Keyword => lower_part(text, p), .Name => bare(text, p), .Mark => text[p.at..p.end].clone(), _ => "" }
+        out.push(Tok { part: p.part, at: p.at, end: p.end, word })
+    }
+    let at = n ?? out.len()
+    (out, at, typed)
+}
+
+priv fn sign(toks: Vec<Tok>, i: u64, mark: str) -> bool { i < toks.len() && toks[i].part is .Mark && toks[i].word == mark }
+priv fn says(toks: Vec<Tok>, i: u64, word: str) -> bool { i < toks.len() && toks[i].part is .Word | .Keyword && toks[i].word == word }
+priv fn names(toks: Vec<Tok>, i: u64) -> bool { i < toks.len() && toks[i].part is .Word | .Name }
+
+/// Whether a table could be called this without quotes, though it is a word of SQL.
+priv fn could_be_table(w: str) -> bool {
+    !(match w {
+        "select" | "where" | "group" | "order" | "on" | "join" | "left" | "right" | "inner" | "outer" | "full" | "cross" | "natural" | "union" | "except" | "intersect" | "limit" | "having" | "values" | "set"
+        | "and" | "or" | "not" | "by" | "as" | "using" | "returning" | "with" | "from" | "into" | "when" | "then" | "default" | "if" | "exists" | "is" | "null" | "in" | "for" | "end" | "offset" | "fetch" | "distinct" => true
+        _ => false
+    })
+}
+
+/// The other name of a source at `i`, with names for its columns, and where it ends.
+priv fn read_alias(toks: Vec<Tok>, from: u64, mut s: Source) -> u64 {
+    let i = from
+    if says(toks, i, "as") {
+        i += 1
+        if i < toks.len() && toks[i].part is .Word | .Name | .Keyword && could_be_table(toks[i].word) { s.alias = toks[i].word.clone(); i += 1 }
+    } else if names(toks, i) && !(toks[i].part is .Word && (toks[i].word == "minus" || toks[i].word == "apply" || toks[i].word == "asof")) { s.alias = toks[i].word.clone(); i += 1 }
+    if s.alias.len() > 0 && sign(toks, i, "(") { i = read_names(toks, i, mut s.names) }
+    i
+}
+
+/// `(a, b int)` from its bracket on: the first word of each part.
+priv fn read_names(toks: Vec<Tok>, from: u64, mut out: Vec<str>) -> u64 {
+    let i = from + 1
+    let deep: u64 = 0
+    let first = true
+    while i < toks.len() {
+        if sign(toks, i, "(") { deep += 1 } else if sign(toks, i, ")") { if deep == 0 { return i + 1 }; deep -= 1 }
+        else if sign(toks, i, ",") && deep == 0 { first = true; i += 1; continue }
+        else if first && toks[i].part is .Word | .Name | .Keyword { out.push(toks[i].word.clone()) }
+        first = false
+        i += 1
+    }
+    i
+}
+
+/// Reads a statement cut into tokens. The caret stands before token `n`.
+pub fn read_scopes(move toks: Vec<Tok>, n: u64) -> Reading {
+    let qs: Vec<Query> = [Query {}]
+    let stack: Vec<Nest> = [Nest {}]
+    let spot: Option<Spot> = .None
+    let i: u64 = 0
+    // Functions among the sources, until their brackets close.
+    let calls: Vec<Source> = []
+    while true {
+        let top = stack.len() - 1
+        if spot is .None && i >= n {
+            let f = stack[top]
+            spot = .Some(Spot { query: f.query, clause: f.clause, table: f.table, joined: f.joined, named: f.named == n && n > 0, inside: f.inside, between: f.past == n && n > 0, sources: qs[f.query].sources.len() })
+        }
+        if i >= toks.len() { break }
+        let part = toks[i].part
+        let w: str = toks[i].word.clone()
+        let q = stack[top].query
+        if part is .Mark {
+            if w == "(" {
+                let sub = says(toks, i + 1, "select") || says(toks, i + 1, "with") || says(toks, i + 1, "values") && stack[top].table
+                let f = stack[top]
+                if sub {
+                    let sees: Option<u64> = if f.table && !f.lateral { qs[q].sees } else { .Some(q) }
+                    qs.push(Query { up: .Some(q), sees })
+                    let id = qs.len() - 1
+                    stack.push(Nest { query: id, base: id, gives: f.table })
+                } else if f.table { stack.push(Nest { query: q, base: f.base, clause: .From, table: true }) }
+                else {
+                    f.inside = true
+                    f.gives = false
+                    f.call = false
+                    f.between = false
+                    f.withs = false
+                    if f.clause is .Into && f.named == i || i > 0 && says(toks, i - 1, "conflict") { f.clause = .Columns; f.inside = false }
+                    if f.clause is .Using { f.inside = false }
+                    f.named = 0
+                    stack.push(f)
+                }
+            } else if w == ")" {
+                if stack.len() > 1 {
+                    let f = stack.pop() ?? Nest {}
+                    let up = stack.len() - 1
+                    if f.gives {
+                        let s = if f.call { calls.pop() ?? Source {} } else { Source { query: .Some(f.base) } }
+                        i = read_alias(toks, i + 1, mut s)
+                        stack[up].named = if s.alias.len() == 0 { i } else { 0 }
+                        qs[stack[up].query].sources.push(s)
+                        stack[up].table = false
+                        stack[up].lateral = false
+                        continue
+                    }
+                }
+            } else if w == "," {
+                let f = stack[top]
+                if f.withs { if read_with(toks, i + 1, q, mut qs) is .Some((at, id)) { stack.push(Nest { query: id, base: id }); i = at; continue } }
+                else if !f.inside && f.clause is .From | .On { stack[top].clause = .From; stack[top].table = true; stack[top].joined = false }
+            }
+            i += 1
+            continue
+        }
+        // A name after a dot is only a name, unless the caret is between them.
+        if part is .Word | .Keyword && !(i > 0 && i != n && sign(toks, i - 1, ".")) {
+            let was: str = if i > 0 && toks[i - 1].part is .Word | .Keyword { toks[i - 1].word.clone() } else { "" }
+            let inside = stack[top].inside
+            let known = true
+            match w {
+                "with" => {
+                    let second = i + 2 < toks.len() && (says(toks, i + 2, "as") || sign(toks, i + 2, "("))
+                    if (names(toks, i + 1) && second || says(toks, i + 1, "recursive")) && !inside {
+                        let id = fresh(mut qs, mut stack, false)
+                        let at = i + 1
+                        if says(toks, at, "recursive") { qs[id].recursive = true; at += 1 }
+                        stack[top].withs = true
+                        if read_with(toks, at, id, mut qs) is .Some((next, body)) { stack.push(Nest { query: body, base: body }); i = next; continue }
+                    }
+                }
+                "select" => {
+                    let id = fresh(mut qs, mut stack, false)
+                    qs[id].verb = "select"
+                    qs[id].list = .Some(i + 1)
+                    stack[top].clause = .List
+                }
+                "union" | "except" | "intersect" | "minus" => if !inside && (w != "minus" || part is .Word && says(toks, i + 1, "select")) { let _ = fresh(mut qs, mut stack, true) } else { known = false }
+                "insert" | "merge" | "create" | "alter" | "drop" => {
+                    if was != "then" && !inside { let id = fresh(mut qs, mut stack, false); qs[id].verb = w.clone(); stack[top].clause = .Other }
+                }
+                "update" => if was == "do" || was == "then" || was == "for" || was == "on" || was == "key" {} else if !inside {
+                    let id = fresh(mut qs, mut stack, false)
+                    qs[id].verb = w.clone()
+                    stack[top].clause = .From
+                    stack[top].table = true
+                }
+                "delete" => if was != "on" && was != "then" && !inside { let id = fresh(mut qs, mut stack, false); qs[id].verb = w.clone(); stack[top].clause = .Other }
+                "truncate" => { stack[top].table = i == 0; stack[top].clause = .Other }
+                "describe" | "desc" => if i == 0 { stack[top].table = true; stack[top].clause = .Other }
+                "references" => { stack[top].table = true; stack[top].clause = .Other }
+                "table" | "view" | "index" => { let v = qs[q].verb; stack[top].table = v == "drop" || v == "alter" || i == 1 && toks[0].word == "truncate" }
+                "from" => {
+                    let compared = was == "distinct" && i > 1 && (says(toks, i - 2, "is") || says(toks, i - 2, "not"))
+                    if !inside && !compared { stack[top].clause = .From; stack[top].table = true; stack[top].joined = false }
+                }
+                "join" | "apply" => if !inside { stack[top].clause = .From; stack[top].table = true; stack[top].joined = true }
+                "lateral" => stack[top].lateral = true
+                "only" | "if" | "exists" | "not" => {}
+                "into" => { stack[top].clause = .Into; stack[top].table = true; stack[top].joined = false }
+                "on" => if !inside {
+                    let v: str = qs[q].verb.clone()
+                    stack[top].table = v == "create" || v == "drop"
+                    if stack[top].table { stack[top].clause = .From }
+                    else if says(toks, i + 1, "conflict") || says(toks, i + 1, "duplicate") { stack[top].clause = .Other; stack[top].query = stack[top].base }
+                    else { stack[top].clause = .On }
+                }
+                "where" => { stack[top].clause = .Where; stack[top].table = false; stack[top].between = false }
+                "having" => { stack[top].clause = .Having; stack[top].between = false }
+                "by" => { stack[top].clause = .By; stack[top].table = false }
+                "group" | "order" | "partition" | "limit" | "offset" | "fetch" | "for" | "window" | "qualify" => {
+                    if (w == "group" || w == "order" || w == "partition") || !inside { stack[top].clause = if w == "qualify" { .Where } else { .Other }; stack[top].table = false }
+                }
+                "set" => { stack[top].clause = if qs[q].verb == "update" || qs[q].verb == "merge" || was == "update" { .Set } else { .Other }; stack[top].table = false }
+                "values" => { stack[top].clause = .Values; stack[top].table = false }
+                "using" => {
+                    let v: str = qs[q].verb.clone()
+                    if (v == "delete" || v == "merge") && !sign(toks, i + 1, "(") { stack[top].clause = .From; stack[top].table = true } else { stack[top].clause = .Using }
+                }
+                "returning" => { let b = stack[top].base; stack[top].query = b; stack[top].clause = .List; stack[top].table = false; if qs[b].list is .None { qs[b].list = .Some(i + 1) } }
+                "between" => stack[top].between = true
+                "and" => if stack[top].between { stack[top].between = false; stack[top].past = i + 1 }
+                _ => known = false
+            }
+            if known { i += 1; continue }
+        }
+        if stack[top].table && (part is .Word | .Name || part is .Keyword && could_be_table(w)) {
+            let s = Source { table: w }
+            let j = i + 1
+            while sign(toks, j, ".") && j + 1 < toks.len() && toks[j + 1].part is .Word | .Name | .Keyword && j + 1 != n { s.schema = s.table.clone(); s.table = toks[j + 1].word.clone(); j += 2 }
+            if sign(toks, j, "(") && !(stack[top].clause is .Into) && qs[q].verb != "create" {
+                s.call = true
+                calls.push(s)
+                stack.push(Nest { query: q, base: stack[top].base, clause: .Other, inside: true, gives: true, call: true })
+                i = j + 1
+                continue
+            }
+            // A dot with nothing behind it yet still belongs to the name.
+            i = if sign(toks, j, ".") { j } else { read_alias(toks, j, mut s) }
+            stack[top].named = if s.alias.len() == 0 { i } else { 0 }
+            stack[top].table = false
+            stack[top].lateral = false
+            qs[q].sources.push(s)
+            continue
+        }
+        i += 1
+    }
+    Reading { toks, queries: qs, spot: spot ?? Spot {}, n }
+}
+
+/// The query that starts here: the one of these brackets while it is still empty, or else a new one. After a
+/// `UNION` it sees what its neighbour sees.
+priv fn fresh(mut qs: Vec<Query>, mut stack: Vec<Nest>, beside: bool) -> u64 {
+    let top = stack.len() - 1
+    let q = stack[top].query
+    stack[top].table = false
+    stack[top].joined = false
+    stack[top].withs = false
+    stack[top].between = false
+    stack[top].clause = .None
+    if !beside && qs[q].verb.len() == 0 && qs[q].sources.is_empty() { return q }
+    let sees: Option<u64> = if beside { qs[q].sees } else { .None }
+    qs.push(Query { up: .Some(q), sees })
+    let id = qs.len() - 1
+    stack[top].query = id
+    id
+}
+
+/// `name (names) AS (`, up to its bracket. The query behind that is made here, empty.
+priv fn read_with(toks: Vec<Tok>, from: u64, q: u64, mut qs: Vec<Query>) -> Option<(u64, u64)> {
+    let i = from
+    if i >= toks.len() || !(toks[i].part is .Word | .Name | .Keyword) { return .None }
+    let name: str = toks[i].word.clone()
+    let list: Vec<str> = []
+    i += 1
+    if sign(toks, i, "(") { i = read_names(toks, i, mut list) }
+    if !says(toks, i, "as") { return .None }
+    i += 1
+    if says(toks, i, "not") { i += 1 }
+    if says(toks, i, "materialized") { i += 1 }
+    if !sign(toks, i, "(") { return .None }
+    qs.push(Query { up: .Some(q) })
+    let id = qs.len() - 1
+    qs[q].withs.push(With { name, names: list, query: id })
+    .Some((i + 1, id))
+}
+
+// ---- What the sources hold
+
+/// The query a name after `WITH` stands for, seen from query `q`. One can name those before it, and itself when
+/// it is recursive.
+priv fn Reading.with_of(r: Reading, from: u64, name: str) -> Option<(u64, u64)> {
+    let came: Option<u64> = .None
+    let at: Option<u64> = .Some(from)
+    let steps: u64 = 0
+    while at is .Some(q) && steps < 200 {
+        let own: view Query = r.queries[q]
+        let most = own.withs.len()
+        if came is .Some(c) { for k in 0..own.withs.len() { if own.withs[k].query == c { most = if own.recursive { k + 1 } else { k } } } }
+        let k = most
+        while k > 0 { k -= 1; if std.text.eq_ignore_ascii_case(own.withs[k].name, name) { return .Some((q, k)) } }
+        came = .Some(q)
+        at = own.up
+        steps += 1
+    }
+    .None
+}
+
+/// The names after `WITH` that a source of query `from` can use.
+pub fn Reading.withs(r: Reading, from: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let came: Option<u64> = .None
+    let at: Option<u64> = .Some(from)
+    let steps: u64 = 0
+    while at is .Some(q) && steps < 200 {
+        let own: view Query = r.queries[q]
+        for k in 0..own.withs.len() {
+            if came is .Some(c) { if own.withs[k].query == c { if own.recursive { out.push(own.withs[k].name.clone()) }; break } }
+            out.push(own.withs[k].name.clone())
+        }
+        came = .Some(q)
+        at = own.up
+        steps += 1
+    }
+    out
+}
+
+/// Whether a source is a name after `WITH`, whatever the database holds by that name.
+pub fn Reading.names_with(r: Reading, q: u64, s: Source) -> bool { s.query is .Some(_) || s.call || s.schema.len() == 0 && r.with_of(q, s.table) is .Some(_) }
+
+/// Names that `AS` gives in the list of a query.
+pub fn Reading.given(r: Reading, q: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(i) = r.queries[q].list else { return out }
+    let deep: u64 = 0
+    while i < r.toks.len() {
+        if sign(r.toks, i, "(") { deep += 1 }
+        if sign(r.toks, i, ")") { if deep == 0 { break }; deep -= 1 }
+        if deep == 0 && says(r.toks, i, "from") { break }
+        if deep == 0 && says(r.toks, i, "as") && i + 1 < r.toks.len() && r.toks[i + 1].part is .Word | .Name { out.push(r.toks[i + 1].word.clone()) }
+        i += 1
+    }
+    out
+}
+
+/// Schemas whose tables need no schema in front.
+pub fn at_home(schema: str) -> bool { schema.len() == 0 || schema == "public" || schema == "dbo" || schema == "main" }
+
+/// Which table of the database a source is.
+pub fn Source.thing(s: Source, things: Vec<Thing>) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..things.len() {
+        let t: view Thing = things[i]
+        if t.name.len() != s.table.len() || !std.text.eq_ignore_ascii_case(t.name, s.table) { continue }
+        if s.schema.len() > 0 { if std.text.eq_ignore_ascii_case(t.schema, s.schema) { return .Some(i) }; continue }
+        if at_home(t.schema) { return .Some(i) }
+        if found is .None { found = .Some(i) }
+    }
+    found
+}
+
+/// What the columns of a source are: those of a table, by its key, or a list made from a query.
+pub enum Holds { Nothing, Table { key: str }, Made { fields: Vec<Field> } }
+
+priv const DEEP: u64 = 8
+
+/// The columns of a source of query `q`. Tables not known yet are added to `wanted`.
+pub fn Reading.holds(r: Reading, q: u64, s: Source, things: Vec<Thing>, shapes: Map<str, Shape>, mut wanted: Vec<Thing>) -> Holds { r.holds_at(q, s, things, shapes, mut wanted, 0) }
+
+priv fn Reading.holds_at(r: Reading, q: u64, s: Source, things: Vec<Thing>, shapes: Map<str, Shape>, mut wanted: Vec<Thing>, deep: u64) -> Holds {
+    if deep > DEEP { return .Nothing }
+    let from: Option<u64> = s.query
+    let given: Vec<str> = []
+    if from is .None && s.schema.len() == 0 && !s.call { if r.with_of(q, s.table) is .Some((at, k)) { from = .Some(r.queries[at].withs[k].query); given = r.queries[at].withs[k].names.clone() } }
+    if from is .Some(sub) {
+        let fields = r.gives(sub, things, shapes, mut wanted, deep + 1)
+        rename(mut fields, given)
+        rename(mut fields, s.names)
+        return .Made { fields }
+    }
+    if s.call { let fields: Vec<Field> = []; rename(mut fields, s.names); return .Made { fields } }
+    let .Some(i) = s.thing(things) else { return .Nothing }
+    let key = shape_key(things[i])
+    if shapes.contains(key) { return .Table { key } }
+    if !(wanted.any { t => t.name == things[i].name && t.schema == things[i].schema }) { wanted.push(things[i].clone()) }
+    .Nothing
+}
+
+priv fn rename(mut fields: Vec<Field>, given: Vec<str>) {
+    for i in 0..given.len() { if i < fields.len() { fields[i].name = given[i].clone() } else { fields.push(Field { name: given[i].clone() }) } }
+}
+
+/// The columns a query gives, by the names others see.
+priv fn Reading.gives(r: Reading, q: u64, things: Vec<Thing>, shapes: Map<str, Shape>, mut wanted: Vec<Thing>, deep: u64) -> Vec<Field> {
+    let out: Vec<Field> = []
+    let .Some(from) = r.queries[q].list else { return out }
+    let i = from
+    let start = from
+    let brackets: u64 = 0
+    while true {
+        let end = i >= r.toks.len()
+        let comma = false
+        if !end {
+            let t: view Tok = r.toks[i]
+            if t.part is .Mark {
+                if t.word == "(" { brackets += 1 }
+                if t.word == ")" { if brackets == 0 { end = true } else { brackets -= 1 } }
+                comma = t.word == "," && brackets == 0
+            } else if brackets == 0 && t.part is .Keyword && !(i > from && i != r.n && sign(r.toks, i - 1, ".")) {
+                let compared = t.word == "from" && i > from + 1 && says(r.toks, i - 1, "distinct") && (says(r.toks, i - 2, "is") || says(r.toks, i - 2, "not"))
+                if t.word == "distinct" || t.word == "all" { if i == start { start = i + 1 } }
+                else if !compared && (t.word == "from" || t.word == "into" || t.word == "where" || t.word == "union" || t.word == "except" || t.word == "intersect" || t.word == "order" || t.word == "group" || t.word == "limit" || t.word == "having") { end = true }
+            }
+        }
+        if (end || comma) && i > start { r.item(q, start, i, things, shapes, mut wanted, deep, mut out) }
+        if end { break }
+        i += 1
+        if comma { start = i }
+    }
+    out
+}
+
+/// One part of a list: `*`, `p.*`, `name`, `p.name`, or anything with a name behind it.
+priv fn Reading.item(r: Reading, q: u64, from: u64, end: u64, things: Vec<Thing>, shapes: Map<str, Shape>, mut wanted: Vec<Thing>, deep: u64, mut out: Vec<Field>) {
+    let last: view Tok = r.toks[end - 1]
+    if last.part is .Mark && last.word == "*" {
+        let owner: str = if end - from == 3 && sign(r.toks, from + 1, ".") { r.toks[from].word.clone() } else { "" }
+        if end - from != 1 && owner.len() == 0 { return }
+        for s in r.queries[q].sources {
+            if owner.len() > 0 && !std.text.eq_ignore_ascii_case(s.called(), owner) { continue }
+            match r.holds_at(q, s, things, shapes, mut wanted, deep) {
+                .Nothing => {}
+                .Table { key } => if shapes.get_view(key) is .Some(x) { for f in x.fields { out.push(f.clone()) } }
+                .Made { fields } => for f in fields { out.push(f.clone()) }
+            }
+        }
+        return
+    }
+    let dotted = end - from >= 3 && sign(r.toks, end - 2, ".")
+    let plain = end - from == 1 || dotted && end - from <= 5
+    if !(last.part is .Word | .Name | .Keyword) {
+        // `count(*)` has no name of its own that every database agrees on.
+        return
+    }
+    if plain {
+        if last.part is .Keyword && !dotted && end - from == 1 && (last.word == "null" || last.word == "true" || last.word == "false") { return }
+        let owner: str = if dotted { r.toks[end - 3].word.clone() } else { "" }
+        let f = r.field_at(q, owner, last.word, things, shapes, mut wanted, deep) ?? Field { name: last.word.clone() }
+        out.push(f)
+        return
+    }
+    let named = says(r.toks, end - 2, "as")
+    if last.part is .Keyword && !named || dotted { return }
+    // The last word of `a + b` is no name.
+    if !named && r.toks[end - 2].part is .Mark && r.toks[end - 2].word != ")" && r.toks[end - 2].word != "]" { return }
+    let body = if named { end - 2 } else { end - 1 }
+    let f = Field { name: last.word.clone() }
+    if body - from == 1 || body - from == 3 && sign(r.toks, from + 1, ".") {
+        let owner: str = if body - from == 3 { r.toks[from].word.clone() } else { "" }
+        if r.toks[body - 1].part is .Word | .Name | .Keyword { if r.field_at(q, owner, r.toks[body - 1].word, things, shapes, mut wanted, deep) is .Some(x) { let name = f.name.clone(); f = x; f.name = name } }
+    }
+    out.push(f)
+}
+
+/// The column that `owner.name`, or only `name`, means in query `q`.
+pub fn Reading.field(r: Reading, q: u64, owner: str, name: str, things: Vec<Thing>, shapes: Map<str, Shape>, mut wanted: Vec<Thing>) -> Option<Field> { r.field_at(q, owner, name, things, shapes, mut wanted, 0) }
+
+priv fn Reading.field_at(r: Reading, from: u64, owner: str, name: str, things: Vec<Thing>, shapes: Map<str, Shape>, mut wanted: Vec<Thing>, deep: u64) -> Option<Field> {
+    let at: Option<u64> = .Some(from)
+    let steps: u64 = 0
+    while at is .Some(q) && steps < 60 {
+        for s in r.queries[q].sources {
+            if owner.len() > 0 && !std.text.eq_ignore_ascii_case(s.called(), owner) { continue }
+            match r.holds_at(q, s, things, shapes, mut wanted, deep) {
+                .Nothing => {}
+                .Table { key } => if shapes.get_view(key) is .Some(x) { for f in x.fields { if std.text.eq_ignore_ascii_case(f.name, name) { return .Some(f.clone()) } } }
+                .Made { fields } => for f in fields { if std.text.eq_ignore_ascii_case(f.name, name) { return .Some(f.clone()) } }
+            }
+        }
+        at = r.queries[q].sees
+        steps += 1
+    }
+    .None
+}

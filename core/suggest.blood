@@ -19,7 +19,7 @@ pub struct Hints {
 @derive(Eq, Show)
 pub struct Named { schema: str, table: str, alias: str }
 
-priv fn bare(text: str, p: Piece) -> str {
+pub fn bare(text: str, p: Piece) -> str {
     let t: str = text[p.at..p.end].clone()
     if !(p.part is .Name) || t.len() < 2 { return t }
     t[1..t.len() - 1].clone()
