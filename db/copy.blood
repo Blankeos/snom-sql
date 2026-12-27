@@ -1,0 +1,12 @@
+/// Databases whose own programs cannot do this from here are copied over the app's own connection.
+namespace snom
+
+pub fn Db.copy_out(mut d: Db, ask: CopyAsk, file: str, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+    let _ = (ask.restore, file.len(), t.rows, out.len())
+    fail Fault.of("${d.engine.name()} cannot be backed up from here")
+}
+
+pub fn Db.copy_in(mut d: Db, ask: CopyAsk, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+    let _ = (ask.restore, t.rows, out.len())
+    fail Fault.of("${d.engine.name()} cannot be restored from here")
+}

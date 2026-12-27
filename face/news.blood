@@ -110,7 +110,7 @@ pub fn App.hear_note(mut a: App, move n: Note) {
             else if at == a.here && a.has_tab() { let i = a.sessions[at].tab; if a.sessions[at].tabs[i].kind is .Table && a.sessions[at].tabs[i].draft.is_empty() { a.reload_tab(at, i) } }
         }
         .Progress { text } => { a.tell(text, false) }
-        .Said { .. } | .Answered { .. } | .Agents { .. } => {}
+        .Said { .. } | .Answered { .. } | .Agents { .. } | .Tools { .. } | .Copying { .. } | .CopyHeld { .. } | .Copied { .. } => {}
     }
 }
 

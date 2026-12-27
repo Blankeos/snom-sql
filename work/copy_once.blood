@@ -1,0 +1,70 @@
+/// Backs up or restores without a window: `--backup URL FILE` and `--restore URL FILE [INTO]`.
+namespace snom
+
+/// `extra` holds words like `structure`, `rows`, `text`, `replace` and `only=a,b`.
+pub fn copy_once(url: str, restore: bool, file: str, into: str, extra: Vec<str>) -> u8 needs { Tools, std.sys.Stdio } {
+    let .Some(pasted) = read_url(url) else { std.sys.Stdio.eprintln("That is not a URL this app knows"); return 1 }
+    let p = pasted.profile.clone()
+    let e = p.engine
+    let (why, instead) = e.no_copy()
+    if why.len() > 0 { std.sys.Stdio.eprintln("${why}\n${instead}"); return 1 }
+    let ask = CopyAsk { restore, kind: e.kinds()[0], path: full_path(file), into: into.clone() }
+    if restore {
+        ask.head = peek_file(ask.path)
+        if ask.head.kind is .None { ask.head.kind = plain_text_kind(e) }
+        ask.kind = ask.head.kind
+        ask.foreign = true
+        if !e.takes(ask.kind) { std.sys.Stdio.eprintln(if ask.kind is .None { "This is no backup the app knows" } else { "This is a file from ${ask.kind.home()}" }); return 1 }
+        if into.len() == 0 { ask.into = if ask.head.base.len() > 0 { ask.head.base.clone() } else { p.database.clone() } }
+    }
+    let sure = false
+    let only: Vec<str> = []
+    for x in extra {
+        if x == "replace" { sure = true }
+        else if x == "structure" { ask.part = .Structure }
+        else if x == "rows" { ask.part = .Rows }
+        else if x == "text" { ask.kind = e.kinds()[e.kinds().len() - 1] }
+        else if x == "owners" { ask.owners = true }
+        else if x.starts_with("only=") { for n in "${x[5..]}".split(",") { only.push(n.clone()) } }
+    }
+    let seat = Seat { profile: .Some(p.clone()), password: pasted.password.clone() }
+    let out = std.sync.Channel.unbounded<Note>()
+    let code: u8 = 1
+    provide { Stop.Never } {
+        try {
+            if !only.is_empty() {
+                seat.ready()?
+                for t in provide { Way.Direct } { seat.db[0].things()? } { if only.contains(t.name.clone()) { ask.tables.push(t.clone()) } else { ask.rest.push(t.clone()) } }
+                ask.kind = kind_for(e, ask.kind, ask.part, true)
+            }
+            let name = ask.kind.tool(e, restore)
+            let tool = ""
+            if name.len() > 0 {
+                let server = if e.traits().file { "" } else { seat.ready()?; seat.db[0].greeting.clone() }
+                let t = pick_tool(name, find_tools(name), server)?
+                std.sys.Stdio.write_out("${t.path} ${t.version}\n") ?? ()
+                tool = t.path.clone()
+            }
+            seat.carry(1, ask, tool, sure, out)
+        } catch { f => std.sys.Stdio.eprintln("${f.text}\n${f.hint}") }
+        while out.len() > 0 {
+            let got: Option<Note> = match move out.try_recv() { .Ok(x) => .Some(x), .Err(_) => .None }
+            if move got is .Some(x) {
+                match x.news {
+                    .Copying { step } => std.sys.Stdio.write_out("${step.now} ${step.done}/${step.total} ${step.bytes}/${step.size}\n") ?? ()
+                    .CopyHeld { holds } => std.sys.Stdio.eprintln("${ask.into} already holds ${holds} things. Add `replace` to go on.")
+                    .Copied { end } => if end.fault is .Some(f) { std.sys.Stdio.eprintln("${f.text}\n${f.hint}\n${end.log}") } else { code = 0; std.sys.Stdio.write_out("done ${end.bytes} bytes in ${time_word(end.took_ns)} ${end.note}\n") ?? () }
+                    _ => {}
+                }
+            }
+        }
+    }
+    seat.leave()
+    out.release()
+    code
+}
+
+priv fn Seat.leave(move s: Seat) needs { Tools } {
+    provide { Stop.Never, Way.Direct } { for d in move s.db { d.close() } }
+    for h in move s.hop { Ssh.stop(h.h) }
+}
