@@ -460,6 +460,7 @@ priv fn copy_restore(mut v: ui.View<Msg>, a: App, c: Copying) {
             labelled(mut v, l, "into", if e is .Redis { "Database" } else if e is .Firebird { "Path there" } else { "New name" }) { mut v => input(mut v, l, "text", "", c.into) { move t => .Back(.Into(t)) } }
         } else { words_fill(mut v, "empty", "It needs an empty one, so nothing there is replaced.", 12.0, ui.FACE_REGULAR, l.faint) }
     }
+    if e is .D1 { words_fill(mut v, "held", "The database answers nothing else until it is done. If it fails, nothing there changes.", 12.0, ui.FACE_REGULAR, l.dim) }
     if c.foreign { copy_warning(mut v, a, c) }
     fold(mut v, l, "more", "Options", c.more, .More)
     if c.more {
