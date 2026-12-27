@@ -1,0 +1,162 @@
+namespace snom
+
+priv fn wkb_of(hex: str) -> Geo fails { NotGeo } { read_wkb(from_hex(hex) ?? [])? }
+
+/// Why a text is no shape, or nothing when it is one.
+priv fn refused(text: str) -> str { try { let _ = typed_geo(text)?; "" } catch { NotGeo { why } => why } }
+
+/// What PostGIS 3.7 says for each: ST_AsBinary (or the EWKB it sends), ST_AsText, ST_AsGeoJSON.
+priv fn postgis_says() -> Vec<(str, str, str)> {
+    [
+        ("0101000000a4703d0ad7a35e40713d0ad7a3702540", "POINT(122.56 10.72)", "{\"type\":\"Point\",\"coordinates\":[122.56,10.72]}"),
+        ("0101000000000000000000F87F000000000000F87F", "POINT EMPTY", "{\"type\":\"Point\",\"coordinates\":[]}"),
+        ("0101000080000000000000F03F00000000000000400000000000000840", "POINT Z (1 2 3)", "{\"type\":\"Point\",\"coordinates\":[1,2,3]}"),
+        ("01e9030000000000000000f03f00000000000000400000000000000840", "POINT Z (1 2 3)", "{\"type\":\"Point\",\"coordinates\":[1,2,3]}"),
+        ("0101000040000000000000F03F00000000000000400000000000000840", "POINT M (1 2 3)", "{\"type\":\"Point\",\"coordinates\":[1,2]}"),
+        ("01b90b0000000000000000f03f000000000000004000000000000008400000000000001040", "POINT ZM (1 2 3 4)", "{\"type\":\"Point\",\"coordinates\":[1,2,3]}"),
+        ("01020000000300000000000000000000000000000000000000000000000000F03F000000000000F03F00000000000000400000000000000000", "LINESTRING(0 0,1 1,2 0)", "{\"type\":\"LineString\",\"coordinates\":[[0,0],[1,1],[2,0]]}"),
+        ("01030000000200000005000000000000000000000000000000000000000000000000001040000000000000000000000000000010400000000000001040000000000000000000000000000010400000000000000000000000000000000005000000000000000000F03F000000000000F03F0000000000000040000000000000F03F00000000000000400000000000000040000000000000F03F0000000000000040000000000000F03F000000000000F03F", "POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))", "{\"type\":\"Polygon\",\"coordinates\":[[[0,0],[4,0],[4,4],[0,4],[0,0]],[[1,1],[2,1],[2,2],[1,2],[1,1]]]}"),
+        ("0104000000020000000101000000000000000000F03F0000000000000040010100000000000000000008400000000000001040", "MULTIPOINT((1 2),(3 4))", "{\"type\":\"MultiPoint\",\"coordinates\":[[1,2],[3,4]]}"),
+        ("0107000000020000000101000000000000000000F03F000000000000004001020000000200000000000000000000000000000000000000000000000000F03F000000000000F03F", "GEOMETRYCOLLECTION(POINT(1 2),LINESTRING(0 0,1 1))", "{\"type\":\"GeometryCollection\",\"geometries\":[{\"type\":\"Point\",\"coordinates\":[1,2]},{\"type\":\"LineString\",\"coordinates\":[[0,0],[1,1]]}]}"),
+        ("0106000000010000000103000000010000000400000000000000000000000000000000000000000000000000F03F0000000000000000000000000000F03F000000000000F03F00000000000000000000000000000000", "MULTIPOLYGON(((0 0,1 0,1 1,0 0)))", "{\"type\":\"MultiPolygon\",\"coordinates\":[[[[0,0],[1,0],[1,1],[0,0]]]]}"),
+        ("010300000000000000", "POLYGON EMPTY", "{\"type\":\"Polygon\",\"coordinates\":[]}"),
+    ]
+}
+
+test "WKB, WKT and GeoJSON agree with PostGIS" {
+    for k in postgis_says() {
+        let g = wkb_of(k.0)?
+        assert g.wkt() == k.1
+        assert read_wkt(k.1)?.wkt() == k.1
+        assert g.geojson() == k.2
+        assert read_wkb(g.wkb(true))? == g
+        assert read_wkb(g.wkb(false))? == g
+    }
+}
+
+test "PostGIS keeps the system in the bytes" {
+    let g = wkb_of("0101000020E6100000A4703D0AD7A35E40713D0AD7A3702540")?
+    assert g.srid == 4326 && g.ewkt() == "SRID=4326;POINT(122.56 10.72)"
+    let hex = std.bytes.Bytes.new()
+    push_hex(mut hex, g.wkb(true))
+    assert hex.to_str()? == "0101000020e6100000a4703d0ad7a35e40713d0ad7a3702540"
+    assert read_wkt("srid=4326; point ( 122.56   10.72 ) ")? == g
+}
+
+test "curves read, write back and straighten" {
+    let given: Vec<(str, str)> = [
+        ("01080000000300000000000000000000000000000000000000000000000000f03f000000000000f03f00000000000000400000000000000000", "CIRCULARSTRING(0 0,1 1,2 0)"),
+        ("01090000000200000001080000000300000000000000000000000000000000000000000000000000f03f000000000000f03f000000000000004000000000000000000102000000020000000000000000000040000000000000000000000000000008400000000000000000", "COMPOUNDCURVE(CIRCULARSTRING(0 0,1 1,2 0),(2 0,3 0))"),
+        ("010a00000001000000010800000005000000000000000000000000000000000000000000000000000040000000000000004000000000000010400000000000000000000000000000004000000000000000c000000000000000000000000000000000", "CURVEPOLYGON(CIRCULARSTRING(0 0,2 2,4 0,2 -2,0 0))"),
+        ("010b000000020000000102000000020000000000000000000000000000000000000000000000000014400000000000001440010800000003000000000000000000104000000000000000000000000000001040000000000000104000000000000020400000000000001040", "MULTICURVE((0 0,5 5),CIRCULARSTRING(4 0,4 4,8 4))"),
+        ("010c00000002000000010a00000001000000010800000005000000000000000000000000000000000000000000000000000040000000000000004000000000000010400000000000000000000000000000004000000000000000c0000000000000000000000000000000000103000000010000000400000000000000000024400000000000002440000000000000264000000000000024400000000000002640000000000000264000000000000024400000000000002440", "MULTISURFACE(CURVEPOLYGON(CIRCULARSTRING(0 0,2 2,4 0,2 -2,0 0)),((10 10,11 10,11 11,10 10)))"),
+        ("0110000000010000000111000000010000000400000000000000000000000000000000000000000000000000f03f0000000000000000000000000000f03f000000000000f03f00000000000000000000000000000000", "TIN(((0 0,1 0,1 1,0 0)))"),
+        ("010f000000010000000103000000010000000400000000000000000000000000000000000000000000000000f03f0000000000000000000000000000f03f000000000000f03f00000000000000000000000000000000", "POLYHEDRALSURFACE(((0 0,1 0,1 1,0 0)))"),
+    ]
+    for k in given {
+        let g = wkb_of(k.0)?
+        assert g.wkt() == k.1
+        assert read_wkt(k.1)? == g
+        assert read_wkb(g.wkb(false))? == g
+        assert g.straight().nodes.all({ n => n.kind <= G_MANY || n.kind == G_RING })
+    }
+    let half = read_wkt("CIRCULARSTRING(0 0,1 1,2 0)")?.straight()
+    assert half.kind() == G_LINE && half.points() > 16
+    let i: u64 = 0
+    while i < half.nums.len() { assert ((half.nums[i] - 1.0).hypot(half.nums[i + 1]) - 1.0).abs() < 1e-9 && half.nums[i + 1] >= -1e-9; i += 2 }
+    let disc = read_wkt("CURVEPOLYGON(COMPOUNDCURVE(CIRCULARSTRING(0 0,1 1,2 0),(2 0,0 0)))")?.straight()
+    assert disc.kind() == G_POLYGON && disc.nodes.len() == 2 && disc.nodes[1].kind == G_RING
+    let _ = disc.check()?
+}
+
+test "every way of writing a point in WKT" {
+    assert read_wkt("POINTZ(1 2 3)")?.wkt() == "POINT Z (1 2 3)"
+    assert read_wkt("POINT(1 2 3)")?.z
+    assert read_wkt("POINT ZM (1 2 3 4)")?.m
+    assert read_wkt("MULTIPOINT(1 2,3 4)")? == read_wkt("MULTIPOINT((1 2),(3 4))")?
+    assert read_wkt("MULTIPOINT(EMPTY,(3 4))")?.points() == 1
+    assert read_wkt("GEOMETRYCOLLECTION(POINT EMPTY,GEOMETRYCOLLECTION(LINESTRING(0 0,1e3 -1.5E-3)))")?.wkt() == "GEOMETRYCOLLECTION(POINT EMPTY,GEOMETRYCOLLECTION(LINESTRING(0 0,1000 -0.0015)))"
+}
+
+test "words that only look like shapes" {
+    for t in ["", "Point of sale", "POINT", "POINT(", "POINT(1)", "POINT(1 2", "POINT(1 2) x", "POINT(1 2 3 4 5)", "POINT(1,2)", "LINESTRING(1 2,)", "LINE(1 2)", "POINT(NaN 1)", "POINT(1e999 1)", "POLYGON((0 0,1 1)", "MULTIPOINT(1 2,3 4 5)", "SRID=x;POINT(1 2)", "SRID=4326;", "{}", "{\"type\":\"Point\"}", "{\"type\":\"Point\",\"coordinates\":[1]}", "{\"type\":\"Point\",\"coordinates\":[\"1\",\"2\"]}", "{\"type\":\"Polygon\",\"coordinates\":[1,2]}", "{\"type\":\"Order\",\"coordinates\":[1,2]}"] {
+        assert refused(t) != ""
+    }
+    assert refused("LINESTRING(1 2)") == "A line needs two points"
+    assert refused("POLYGON((0 0,1 0,1 1,2 2))") == "A ring must end where it starts"
+    assert refused("POLYGON((0 0,1 0,0 0))") == "A ring needs four points, the last the same as the first"
+    assert refused("CIRCLE(1 2)") == "“CIRCLE” is no kind of shape"
+    assert refused("POINT(1 2)") == ""
+}
+
+test "broken bytes are refused, wherever they break" {
+    for k in postgis_says() {
+        let b = from_hex(k.0) ?? []
+        for n in 0..b.len() { assert try { let _ = read_wkb(b[0..n])?; false } catch { NotGeo { .. } => true } }
+        // Any one byte changed must never do worse than be refused.
+        for i in 0..b.len() { for v in [0u8, 1u8, 127u8, 255u8] { let c = b.clone(); c[i] = v; let _ = try { read_wkb(c)?.wkt().len() } catch { NotGeo { .. } => 0 } } }
+    }
+    // Four thousand million points in twenty bytes.
+    assert try { let _ = wkb_of("0102000000ffffffff0000000000000000")?; false } catch { NotGeo { .. } => true }
+    let deep = ""
+    for _ in 0..5000 { deep.push("GEOMETRYCOLLECTION(") }
+    assert refused(deep) == "Its shapes are nested too deep"
+    let raw: Vec<u8> = []
+    for _ in 0..5000 { for x in [1u8, 7u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8] { raw.push(x) } }
+    assert try { let _ = read_wkb(raw)?; false } catch { NotGeo { .. } => true }
+}
+
+test "GeoJSON as people keep it" {
+    let g = read_geojson("{\"type\":\"Feature\",\"properties\":{\"name\":\"a\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":[122.56,10.72]}}")?
+    assert g.srid == 4326 && g.wkt() == "POINT(122.56 10.72)"
+    let many = read_geojson("{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"geometry\":{\"type\":\"Point\",\"coordinates\":[1,2]}},{\"type\":\"Feature\",\"geometry\":null}]}")?
+    assert many.wkt() == "GEOMETRYCOLLECTION(POINT(1 2),GEOMETRYCOLLECTION EMPTY)"
+    assert read_geojson("{\"type\":\"Point\",\"crs\":{\"type\":\"name\",\"properties\":{\"name\":\"urn:ogc:def:crs:EPSG::3857\"}},\"coordinates\":[1,2]}")?.srid == 3857
+}
+
+test "the other forms round trip" {
+    let shapes = ["POINT(122.56 10.72)", "LINESTRING(0 0,1 1,2 0)", "POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))", "MULTIPOINT((1 2),(3 4))", "MULTILINESTRING((0 0,1 1),(2 2,3 3))", "MULTIPOLYGON(((0 0,1 0,1 1,0 0)))", "GEOMETRYCOLLECTION(POINT(1 2),LINESTRING(0 0,1 1))", "LINESTRING Z (0 0 5,1 1 6)"]
+    for t in shapes {
+        let g = read_wkt("SRID=4326;$t")?
+        assert read_spatialite(g.spatialite() ?? [])? == g
+        assert read_gpkg(g.gpkg())? == g
+        let my: Vec<u8> = [0xE6u8, 0x10u8, 0u8, 0u8]
+        for x in g.wkb(false) { my.push(x) }
+        assert read_mysql_geo(my)? == g
+    }
+    assert read_gpkg(read_wkt("POINT EMPTY")?.gpkg())?.is_empty()
+    assert read_wkt("CIRCULARSTRING(0 0,1 1,2 0)")?.spatialite() is .None
+}
+
+test "SQL Server's bytes, from its own documentation and its text for them" {
+    let one = from_hex("E6100000010C0000000000405A400000000000002540") ?? []
+    // geography::Point(105, 10.5) is latitude first, and its text is the other way round.
+    assert read_mssql(one, true)?.wkt() == "POINT(10.5 105)"
+    assert read_mssql(one, false)?.wkt() == "POINT(105 10.5)"
+    let line = from_hex("0000000001140000000000000000000000000000000000000000000000400000000000000040") ?? []
+    assert read_mssql(line, false)?.wkt() == "LINESTRING(0 0,2 2)"
+    let area = from_hex("00000000010404000000000000000000000000000000000000000000000000000000000000000000F03F000000000000F03F000000000000F03F0000000000000000000000000000000001000000020000000001000000FFFFFFFF0000000003") ?? []
+    assert read_mssql(area, false)?.wkt() == "POLYGON((0 0,0 1,1 1,0 0))"
+    for n in 0..area.len() { assert try { let _ = read_mssql(area[0..n], false)?; false } catch { NotGeo { .. } => true } }
+    for i in 0..area.len() { for v in [0u8, 1u8, 9u8, 255u8] { let c = area.clone(); c[i] = v; let _ = try { read_mssql(c, false)?.wkt().len() } catch { NotGeo { .. } => 0 } } }
+}
+
+test "cells are shapes by their form, not their column" {
+    assert (geo_cell(.Postgres, "geometry(Point,4326)", TEXT, "0101000020E6100000A4703D0AD7A35E40713D0AD7A3702540") ?? Geo {}).brief() == "Point 122.56, 10.72"
+    assert geo_cell(.Postgres, "text", TEXT, "Point Loma") is .None
+    assert geo_cell(.Postgres, "text", TEXT, "0101000020") is .None
+    assert geo_cell(.Postgres, "jsonb", JSON, "{\"type\": \"invoice\", \"total\": 4}") is .None
+    assert (geo_cell(.Mongo, "", JSON, "{\"type\":\"Point\",\"coordinates\":[122.56,10.72]}") ?? Geo {}).srid == 4326
+    assert (geo_cell(.BigQuery, "GEOGRAPHY", TEXT, "POINT(1 2)") ?? Geo {}).srid == 4326
+    assert (geo_cell(.ClickHouse, "Polygon", TEXT, "[[(0,0),(1,0),(1,1),(0,0)]]") ?? Geo {}).wkt() == "POLYGON((0 0,1 0,1 1,0 0))"
+    assert (geo_cell(.ClickHouse, "Ring", TEXT, "[(0,0),(1,0),(1,1),(0,0)]") ?? Geo {}).wkt() == "POLYGON((0 0,1 0,1 1,0 0))"
+    assert geo_cell(.ClickHouse, "Array(UInt8)", TEXT, "[1,2,3]") is .None
+}
+
+test "what the grid says about a shape" {
+    assert read_wkt("POLYGON((0 0,1 0,1 1,0 0))")?.brief() == "Polygon, 4 points"
+    assert read_wkt("MULTIPOLYGON(((0 0,1 0,1 1,0 0)),((0 0,1 0,1 1,0 0)))")?.brief() == "2 polygons, 8 points"
+    assert read_wkt("POINT EMPTY")?.brief() == "Point, empty"
+    assert read_wkt("POINT(-0.000001 500123.456)")?.brief() == "Point 0, 500123.5"
+    assert short_number(-122.5, 5) == "-122.5" && short_number(10.000004, 5) == "10" && short_number(10.04, 5) == "10.04"
+}

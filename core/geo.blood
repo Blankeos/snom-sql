@@ -1,0 +1,1109 @@
+/// Shapes on a map: one form for them all, and readers and writers for every way a database keeps them.
+///
+/// Everything read here came from somebody else's database, so every count is checked against the bytes that
+/// are really there, and shapes inside shapes stop at a fixed depth.
+namespace snom
+
+pub const G_POINT: u8 = 1
+pub const G_LINE: u8 = 2
+pub const G_POLYGON: u8 = 3
+pub const G_POINTS: u8 = 4
+pub const G_LINES: u8 = 5
+pub const G_POLYGONS: u8 = 6
+pub const G_MANY: u8 = 7
+/// Curves. Their arcs are drawn as short lines and written back untouched.
+pub const G_ARC: u8 = 8
+pub const G_COMPOUND: u8 = 9
+pub const G_CURVED: u8 = 10
+pub const G_CURVES: u8 = 11
+pub const G_SURFACES: u8 = 12
+pub const G_HEDRON: u8 = 15
+pub const G_TIN: u8 = 16
+pub const G_TRIANGLE: u8 = 17
+/// One ring of a polygon. No database counts it as a shape.
+pub const G_RING: u8 = 30
+
+/// Shapes nested deeper than this are refused.
+pub const GEO_DEEP: u64 = 24
+
+/// One shape, or the start of a group of them.
+@derive(Copy, Eq, Show)
+pub struct GeoNode {
+    kind: u8
+    /// Points in a point, line or ring; rings in a polygon; shapes in a group.
+    count: u64
+}
+
+/// A geometry: what it is made of, in order, and its numbers in one long row.
+@derive(Eq, Show)
+pub struct Geo {
+    /// Which system the numbers are in. 0 when nobody said.
+    srid: u32 = 0
+    z: bool = false
+    m: bool = false
+    nodes: Vec<GeoNode> = []
+    nums: Vec<f64> = []
+}
+
+/// These bytes or this text are no geometry.
+@derive(Show)
+pub struct NotGeo { why: str }
+
+pub fn Geo.wide(g: Geo) -> u64 { 2 + (if g.z { 1 } else { 0 }) + (if g.m { 1 } else { 0 }) }
+
+pub fn Geo.points(g: Geo) -> u64 { g.nums.len() / g.wide() }
+
+pub fn Geo.kind(g: Geo) -> u8 { if g.nodes.is_empty() { 0 } else { g.nodes[0].kind } }
+
+/// No points, or only points that are nowhere.
+pub fn Geo.is_empty(g: Geo) -> bool {
+    let w = g.wide()
+    let i: u64 = 0
+    while i + 1 < g.nums.len() {
+        if g.nums[i].is_finite() && g.nums[i + 1].is_finite() { return false }
+        i += w
+    }
+    true
+}
+
+/// What a kind is called in WKT.
+pub fn wkt_word(kind: u8) -> str {
+    match kind {
+        1 => "POINT", 2 => "LINESTRING", 3 => "POLYGON", 4 => "MULTIPOINT", 5 => "MULTILINESTRING", 6 => "MULTIPOLYGON"
+        7 => "GEOMETRYCOLLECTION", 8 => "CIRCULARSTRING", 9 => "COMPOUNDCURVE", 10 => "CURVEPOLYGON", 11 => "MULTICURVE"
+        12 => "MULTISURFACE", 15 => "POLYHEDRALSURFACE", 16 => "TIN", 17 => "TRIANGLE"
+        _ => ""
+    }
+}
+
+/// What a kind is called in the window.
+pub fn geo_word(kind: u8) -> str {
+    match kind {
+        1 => "Point", 2 => "Line", 3 => "Polygon", 4 => "Points", 5 => "Lines", 6 => "Polygons", 7 => "Collection", 8 => "Arc"
+        9 => "Curve", 10 => "Curved polygon", 11 => "Curves", 12 => "Surfaces", 15 => "Surface", 16 => "Triangles", 17 => "Triangle"
+        _ => "Shape"
+    }
+}
+
+/// Coordinates to five places, which is about a metre, or to two when they are metres already.
+pub fn short_place(x: f64, y: f64) -> str {
+    let places: u32 = if x.abs() > 1000.0 || y.abs() > 1000.0 { 1 } else { 5 }
+    "${short_number(x, places)}, ${short_number(y, places)}"
+}
+
+/// A number with at most so many decimals, and no zeros at its end.
+pub fn short_number(x: f64, places: u32) -> str {
+    if !x.is_finite() { return "?" }
+    if x.abs() >= 1.0e15 { return geo_number(x) }
+    let scale: f64 = 1.0
+    for _ in 0..places { scale = scale * 10.0 }
+    let whole = (x.abs() * scale + 0.5).floor()
+    if whole >= 9.0e18 { return geo_number(x) }
+    let n = whole.to_u64()
+    let s = scale.to_u64()
+    let out = if x < 0.0 && n > 0 { "-${n / s}" } else { "${n / s}" }
+    let rest = n % s
+    if rest == 0 { return out }
+    let digits = "$rest"
+    let left = places.to_u64() - digits.len()
+    out.push(".")
+    for _ in 0..left { out.push("0") }
+    let keep = digits.len()
+    while keep > 0 && digits.byte(keep - 1) == '0' { keep -= 1 }
+    out.push(digits[0..keep])
+    out
+}
+
+/// What a grid cell says: `Point 122.56, 10.72`, `Polygon, 48 points`.
+pub fn Geo.brief(g: Geo) -> str {
+    let k = g.kind()
+    let word = geo_word(k)
+    if g.is_empty() { return "$word, empty" }
+    if k == G_POINT { return "$word ${short_place(g.nums[0], g.nums[1])}" }
+    let parts = g.nodes[0].count
+    let n = g.points()
+    if k == G_POINTS { return "${grouped(n)} points" }
+    if (k == G_LINES || k == G_POLYGONS || k == G_MANY || k == G_CURVES || k == G_SURFACES || k == G_HEDRON || k == G_TIN) && parts > 1 {
+        let many = match k { 5 => "lines", 6 => "polygons", 7 => "shapes", 11 => "curves", 12 => "surfaces", 16 => "triangles", _ => "faces" }
+        return "${grouped(parts)} $many, ${grouped(n)} points"
+    }
+    let one = match k { 5 => "Line", 6 => "Polygon", _ => word }
+    "$one, ${grouped(n)} points"
+}
+
+// ---- Bytes ----
+
+/// Bytes being read, with the end always in sight.
+priv struct Wkb { at: u64 = 0, big: bool = false }
+
+priv fn geo_need(b: [u8], w: Wkb, n: u64) fails { NotGeo } { if b.len() - w.at < n { fail NotGeo { why: "It stops too early" } } }
+
+priv fn Wkb.byte(mut w: Wkb, b: [u8]) -> u8 fails { NotGeo } {
+    geo_need(b, w, 1)?
+    w.at += 1
+    b[w.at - 1]
+}
+
+priv fn Wkb.u32(mut w: Wkb, b: [u8]) -> u32 fails { NotGeo } {
+    geo_need(b, w, 4)?
+    let i = w.at
+    w.at += 4
+    if w.big { (b[i].to_u32() << 24) | (b[i + 1].to_u32() << 16) | (b[i + 2].to_u32() << 8) | b[i + 3].to_u32() } else {
+        (b[i + 3].to_u32() << 24) | (b[i + 2].to_u32() << 16) | (b[i + 1].to_u32() << 8) | b[i].to_u32()
+    }
+}
+
+priv fn Wkb.f64(mut w: Wkb, b: [u8]) -> f64 fails { NotGeo } {
+    let one = w.u32(b)?.to_u64()
+    let two = w.u32(b)?.to_u64()
+    std.f64.from_bits(if w.big { (one << 32) | two } else { (two << 32) | one })
+}
+
+/// Reads WKB, PostGIS's EWKB and ISO's numbering for Z and M. All the bytes must be used.
+pub fn read_wkb(b: [u8]) -> Geo fails { NotGeo } {
+    let g = Geo {}
+    let w = Wkb {}
+    wkb_shape(b, mut w, mut g, 0)?
+    if w.at != b.len() { fail NotGeo { why: "There is more after its end" } }
+    g
+}
+
+/// The shapes a group may hold.
+priv fn may_hold(group: u8, kind: u8) -> bool {
+    match group {
+        4 => kind == G_POINT
+        5 => kind == G_LINE
+        6 => kind == G_POLYGON
+        7 => true
+        9 => kind == G_LINE || kind == G_ARC
+        10 => kind == G_LINE || kind == G_ARC || kind == G_COMPOUND
+        11 => kind == G_LINE || kind == G_ARC || kind == G_COMPOUND
+        12 => kind == G_POLYGON || kind == G_CURVED
+        15 => kind == G_POLYGON
+        16 => kind == G_TRIANGLE
+        _ => false
+    }
+}
+
+priv fn wkb_shape(b: [u8], mut w: Wkb, mut g: Geo, depth: u64) -> u8 fails { NotGeo } {
+    if depth > GEO_DEEP { fail NotGeo { why: "Its shapes are nested too deep" } }
+    let order = w.byte(b)?
+    if order > 1 { fail NotGeo { why: "It does not start like a shape" } }
+    w.big = order == 0
+    let raw = w.u32(b)?
+    let code = raw & 0x0FFF_FFFF
+    if code >= 4000 { fail NotGeo { why: "That kind of shape is unknown" } }
+    let step = code / 1000
+    let kind = (code % 1000).to_u8()
+    if code % 1000 > 17 || wkt_word(kind) == "" { fail NotGeo { why: "That kind of shape is unknown" } }
+    let z = raw & 0x8000_0000 != 0 || step == 1 || step == 3
+    let m = raw & 0x4000_0000 != 0 || step == 2 || step == 3
+    if raw & 0x2000_0000 != 0 {
+        let s = w.u32(b)?
+        if depth == 0 { g.srid = s }
+    }
+    if depth == 0 { g.z = z; g.m = m } else if g.z != z || g.m != m { fail NotGeo { why: "Its parts do not have the same number of coordinates" } }
+    let wide = g.wide()
+    if kind == G_POINT {
+        let from = g.nums.len()
+        for _ in 0..wide { g.nums.push(w.f64(b)?) }
+        // PostGIS writes an empty point as one that is nowhere.
+        let gone = g.nums[from].is_nan() && g.nums[from + 1].is_nan()
+        if gone { g.nums.truncate(from) }
+        g.nodes.push(GeoNode { kind, count: if gone { 0 } else { 1 } })
+        return kind
+    }
+    let n = w.u32(b)?.to_u64()
+    if kind == G_LINE || kind == G_ARC { wkb_run(b, mut w, mut g, kind, n)?; return kind }
+    if kind == G_POLYGON || kind == G_TRIANGLE {
+        geo_need(b, w, n * 4)?
+        g.nodes.push(GeoNode { kind, count: n })
+        for _ in 0..n {
+            let k = w.u32(b)?.to_u64()
+            wkb_run(b, mut w, mut g, G_RING, k)?
+        }
+        return kind
+    }
+    geo_need(b, w, n * 5)?
+    g.nodes.push(GeoNode { kind, count: n })
+    for _ in 0..n {
+        let inner = wkb_shape(b, mut w, mut g, depth + 1)?
+        if !may_hold(kind, inner) { fail NotGeo { why: "It holds a shape that does not belong in it" } }
+    }
+    kind
+}
+
+priv fn wkb_run(b: [u8], mut w: Wkb, mut g: Geo, kind: u8, n: u64) fails { NotGeo } {
+    let wide = g.wide()
+    geo_need(b, w, n * wide * 8)?
+    g.nodes.push(GeoNode { kind, count: n })
+    g.nums.reserve(n * wide)
+    for _ in 0..n * wide { g.nums.push(w.f64(b)?) }
+}
+
+/// MySQL's and MariaDB's own form: which system in four bytes, then WKB.
+pub fn read_mysql_geo(b: [u8]) -> Geo fails { NotGeo } {
+    if b.len() < 13 { fail NotGeo { why: "It stops too early" } }
+    let g = read_wkb(b[4..b.len()])?
+    let w = Wkb {}
+    g.srid = w.u32(b)?
+    g
+}
+
+/// GeoPackage: a small head with the system and a box, then WKB.
+pub fn read_gpkg(b: [u8]) -> Geo fails { NotGeo } {
+    if b.len() < 8 || b[0] != 'G' || b[1] != 'P' { fail NotGeo { why: "It does not start like a GeoPackage shape" } }
+    let flags = b[3]
+    let head: u64 = match (flags >> 1) & 7 { 0 => 8, 1 => 40, 2 | 3 => 56, 4 => 72, _ => fail NotGeo { why: "Its box is of an unknown kind" } }
+    if flags & 32 != 0 || b.len() < head { fail NotGeo { why: "It is a kind of shape only its own app can read" } }
+    let w = Wkb { at: 4, big: flags & 1 == 0 }
+    let srid = w.u32(b)?
+    let g = read_wkb(b[head..b.len()])?
+    // -1 and 0 both mean that nobody said.
+    g.srid = if srid == 0xFFFF_FFFF { 0 } else { srid }
+    g
+}
+
+/// SpatiaLite's own form: a mark, the system, a box, and WKB with marks of its own.
+pub fn read_spatialite(b: [u8]) -> Geo fails { NotGeo } {
+    if b.len() < 45 || b[0] != 0 || b[1] > 1 || b[38] != 0x7C || b[b.len() - 1] != 0xFE { fail NotGeo { why: "It does not start like a SpatiaLite shape" } }
+    let w = Wkb { at: 2, big: b[1] == 0 }
+    let g = Geo {}
+    g.srid = w.u32(b)?
+    if g.srid == 0xFFFF_FFFF { g.srid = 0 }
+    w.at = 39
+    lite_shape(b, mut w, mut g, 0)?
+    if w.at != b.len() - 1 { fail NotGeo { why: "There is more after its end" } }
+    g
+}
+
+priv fn lite_shape(b: [u8], mut w: Wkb, mut g: Geo, depth: u64) -> u8 fails { NotGeo } {
+    if depth > 1 { fail NotGeo { why: "Its shapes are nested too deep" } }
+    let code = w.u32(b)?
+    // A million more says that all but the first and last points of a line are small steps.
+    let packed = code >= 1_000_000
+    let c = if packed { code - 1_000_000 } else { code }
+    if c >= 4000 || c % 1000 == 0 || c % 1000 > 7 { fail NotGeo { why: "That kind of shape is unknown" } }
+    let z = c / 1000 == 1 || c / 1000 == 3
+    let m = c / 1000 >= 2
+    if depth == 0 { g.z = z; g.m = m } else if g.z != z || g.m != m { fail NotGeo { why: "Its parts do not have the same number of coordinates" } }
+    let kind = (c % 1000).to_u8()
+    if kind == G_POINT { wkb_run(b, mut w, mut g, kind, 1)?; return kind }
+    let n = w.u32(b)?.to_u64()
+    if kind == G_LINE { lite_run(b, mut w, mut g, kind, n, packed)?; return kind }
+    geo_need(b, w, n * 4)?
+    g.nodes.push(GeoNode { kind, count: n })
+    for _ in 0..n {
+        if kind == G_POLYGON {
+            let k = w.u32(b)?.to_u64()
+            lite_run(b, mut w, mut g, G_RING, k, packed)?
+        } else {
+            if w.byte(b)? != 0x69 { fail NotGeo { why: "One of its parts has no mark" } }
+            let inner = lite_shape(b, mut w, mut g, depth + 1)?
+            if !may_hold(kind, inner) { fail NotGeo { why: "It holds a shape that does not belong in it" } }
+        }
+    }
+    kind
+}
+
+priv fn lite_run(b: [u8], mut w: Wkb, mut g: Geo, kind: u8, n: u64, packed: bool) fails { NotGeo } {
+    if !packed { wkb_run(b, mut w, mut g, kind, n)?; return }
+    let wide = g.wide()
+    // Steps are four bytes each, but M is always written in full.
+    let small = (wide - (if g.m { 1 } else { 0 })) * 4 + (if g.m { 8 } else { 0 })
+    if n > 0 { geo_need(b, w, (n - 1) * small)? }
+    g.nodes.push(GeoNode { kind, count: n })
+    for i in 0..n {
+        for d in 0..wide {
+            if i == 0 || i + 1 == n || g.m && d + 1 == wide { g.nums.push(w.f64(b)?) } else {
+                let step = std.f32.from_bits(w.u32(b)?).to_f64()
+                g.nums.push(g.nums[g.nums.len() - wide] + step)
+            }
+        }
+    }
+}
+
+/// SQL Server's own form. A geography keeps latitude first, and nothing in the bytes says that it is one.
+pub fn read_mssql(b: [u8], geography: bool) -> Geo fails { NotGeo } {
+    let w = Wkb {}
+    let g = Geo {}
+    let srid = w.u32(b)?
+    g.srid = if srid == 0xFFFF_FFFF { 0 } else { srid }
+    let version = w.byte(b)?
+    let flags = w.byte(b)?
+    if version == 0 || version > 2 || flags & 0xC0 != 0 { fail NotGeo { why: "It does not start like a SQL Server shape" } }
+    g.z = flags & 1 != 0
+    g.m = flags & 2 != 0
+    let wide = g.wide()
+    let n: u64 = if flags & 8 != 0 { 1 } else if flags & 16 != 0 { 2 } else { w.u32(b)?.to_u64() }
+    geo_need(b, w, n * wide * 8)?
+    let nums: Vec<f64> = Vec.filled(n * wide, 0.0)
+    for i in 0..n {
+        let one = w.f64(b)?
+        let two = w.f64(b)?
+        nums[i * wide] = if geography { two } else { one }
+        nums[i * wide + 1] = if geography { one } else { two }
+    }
+    for d in 2..wide { for i in 0..n { nums[i * wide + d] = w.f64(b)? } }
+    if flags & 24 != 0 {
+        if w.at != b.len() { fail NotGeo { why: "There is more after its end" } }
+        g.nodes.push(GeoNode { kind: if n == 1 { G_POINT } else { G_LINE }, count: n })
+        g.nums = nums
+        return g
+    }
+    let figures = w.u32(b)?.to_u64()
+    geo_need(b, w, figures * 5)?
+    let marks: Vec<u8> = []
+    let starts: Vec<u64> = []
+    for _ in 0..figures {
+        marks.push(w.byte(b)?)
+        let at = w.u32(b)?.to_u64()
+        if at > n || starts.len() > 0 && at < starts[starts.len() - 1] { fail NotGeo { why: "Its parts are out of order" } }
+        starts.push(at)
+    }
+    starts.push(n)
+    let shapes = w.u32(b)?.to_u64()
+    if shapes == 0 { fail NotGeo { why: "It holds no shape" } }
+    geo_need(b, w, shapes * 9)?
+    let s = Shapes { marks, starts }
+    for _ in 0..shapes {
+        s.parents.push(w.u32(b)?)
+        s.first.push(w.u32(b)?)
+        s.kinds.push(w.byte(b)?)
+    }
+    if version == 2 && w.at < b.len() {
+        let k = w.u32(b)?.to_u64()
+        geo_need(b, w, k)?
+        for _ in 0..k { s.pieces.push(w.byte(b)?) }
+    }
+    if w.at != b.len() { fail NotGeo { why: "There is more after its end" } }
+    let next: u64 = 0
+    ms_shape(mut s, nums, mut g, mut next, 0)?
+    if next != shapes { fail NotGeo { why: "Its parts are out of order" } }
+    g
+}
+
+priv struct Shapes {
+    marks: Vec<u8>
+    starts: Vec<u64>
+    parents: Vec<u32> = []
+    first: Vec<u32> = []
+    kinds: Vec<u8> = []
+    pieces: Vec<u8> = []
+    /// How many pieces of compound curves were used.
+    used: u64 = 0
+}
+
+/// Where the figures of shape `i` start and stop.
+priv fn Shapes.figures(s: Shapes, i: u64) -> (u64, u64) fails { NotGeo } {
+    let last = s.marks.len()
+    if s.first[i] == 0xFFFF_FFFF { return (0, 0) }
+    let from = s.first[i].to_u64()
+    let to = last
+    for j in i + 1..s.first.len() { if s.first[j] != 0xFFFF_FFFF { to = s.first[j].to_u64(); break } }
+    if from > to || to > last { fail NotGeo { why: "Its parts are out of order" } }
+    (from, to)
+}
+
+priv fn ms_run(s: Shapes, nums: Vec<f64>, mut g: Geo, kind: u8, figure: u64) {
+    let wide = g.wide()
+    let from = s.starts[figure]
+    let to = s.starts[figure + 1]
+    g.nodes.push(GeoNode { kind, count: to - from })
+    for i in from * wide..to * wide { g.nums.push(nums[i]) }
+}
+
+priv fn ms_shape(mut s: Shapes, nums: Vec<f64>, mut g: Geo, mut next: u64, depth: u64) fails { NotGeo } {
+    if depth > GEO_DEEP { fail NotGeo { why: "Its shapes are nested too deep" } }
+    let me = next
+    next += 1
+    let kind = s.kinds[me]
+    let (from, to) = s.figures(me)?
+    match kind {
+        1 | 2 | 8 => {
+            if to == from { g.nodes.push(GeoNode { kind, count: 0 }) } else if to - from != 1 || kind == 1 && s.starts[to] - s.starts[from] != 1 { fail NotGeo { why: "Its parts do not add up" } } else { ms_run(s, nums, mut g, kind, from) }
+        }
+        3 => {
+            g.nodes.push(GeoNode { kind, count: to - from })
+            for f in from..to { ms_run(s, nums, mut g, G_RING, f) }
+        }
+        9 => { if to - from != 1 { fail NotGeo { why: "Its parts do not add up" } }; ms_compound(mut s, nums, mut g, from)? }
+        10 => {
+            g.nodes.push(GeoNode { kind, count: to - from })
+            for f in from..to { match s.marks[f] { 2 => ms_run(s, nums, mut g, G_ARC, f), 3 => ms_compound(mut s, nums, mut g, f)?, _ => ms_run(s, nums, mut g, G_LINE, f) } }
+        }
+        4 | 5 | 6 | 7 => {
+            let at = g.nodes.len()
+            g.nodes.push(GeoNode { kind, count: 0 })
+            let held: u64 = 0
+            while next < s.parents.len() && s.parents[next] == me.to_u32() {
+                if !may_hold(kind, s.kinds[next]) { fail NotGeo { why: "It holds a shape that does not belong in it" } }
+                ms_shape(mut s, nums, mut g, mut next, depth + 1)?
+                held += 1
+            }
+            g.nodes[at] = GeoNode { kind, count: held }
+        }
+        _ => fail NotGeo { why: "That kind of shape is unknown" }
+    }
+}
+
+/// A curve of lines and arcs. Each piece says whether it goes on with the one before it.
+priv fn ms_compound(mut s: Shapes, nums: Vec<f64>, mut g: Geo, figure: u64) fails { NotGeo } {
+    let wide = g.wide()
+    let at = s.starts[figure]
+    let stop = s.starts[figure + 1]
+    let head = g.nodes.len()
+    g.nodes.push(GeoNode { kind: G_COMPOUND, count: 0 })
+    let held: u64 = 0
+    while at + 1 < stop {
+        if s.used >= s.pieces.len() { fail NotGeo { why: "Its parts do not add up" } }
+        let piece = s.pieces[s.used]
+        if piece > 3 { fail NotGeo { why: "Its parts do not add up" } }
+        let arc = piece == 1 || piece == 3
+        let node = g.nodes.len()
+        g.nodes.push(GeoNode { kind: if arc { G_ARC } else { G_LINE }, count: 1 })
+        for d in 0..wide { g.nums.push(nums[at * wide + d]) }
+        let go: u8 = if arc { 1 } else { 0 }
+        let step: u64 = if arc { 2 } else { 1 }
+        let count: u64 = 1
+        let first = true
+        while at + step < stop && s.used < s.pieces.len() && (first || s.pieces[s.used] == go) {
+            for i in (at + 1) * wide..(at + step + 1) * wide { g.nums.push(nums[i]) }
+            at += step
+            count += step
+            s.used += 1
+            first = false
+        }
+        if first { fail NotGeo { why: "Its parts do not add up" } }
+        g.nodes[node] = GeoNode { kind: if arc { G_ARC } else { G_LINE }, count }
+        held += 1
+    }
+    g.nodes[head] = GeoNode { kind: G_COMPOUND, count: held }
+}
+
+/// `0x01…` or `01…` as bytes. Nothing when a letter is no hex.
+pub fn from_hex(t: [u8]) -> Option<Vec<u8>> {
+    let i: u64 = if t.len() >= 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X') { 2 } else { 0 }
+    if (t.len() - i) % 2 != 0 { return .None }
+    let out: Vec<u8> = []
+    out.reserve((t.len() - i) / 2)
+    while i < t.len() {
+        let a = hex_digit(t[i])
+        let b = hex_digit(t[i + 1])
+        if a > 15 || b > 15 { return .None }
+        out.push(a * 16 + b)
+        i += 2
+    }
+    .Some(out)
+}
+
+priv fn hex_digit(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
+    255
+}
+
+// ---- Text ----
+
+priv struct Wkt { at: u64 = 0, dims: u8 = 0 }
+
+priv fn wkt_gap(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' }
+
+priv fn Wkt.skip(mut w: Wkt, b: [u8]) { while w.at < b.len() && wkt_gap(b[w.at]) { w.at += 1 } }
+
+priv fn Wkt.word(mut w: Wkt, b: [u8]) -> str {
+    w.skip(b)
+    let from = w.at
+    while w.at < b.len() && (b[w.at] >= 'a' && b[w.at] <= 'z' || b[w.at] >= 'A' && b[w.at] <= 'Z') { w.at += 1 }
+    std.text.ascii_upper_str(std.text.from_utf8_lossy(b[from..w.at]))
+}
+
+priv fn Wkt.take(mut w: Wkt, b: [u8], c: u8) -> bool {
+    w.skip(b)
+    if w.at < b.len() && b[w.at] == c { w.at += 1; true } else { false }
+}
+
+priv fn Wkt.open(mut w: Wkt, b: [u8]) fails { NotGeo } { if !w.take(b, '(') { fail NotGeo { why: "A ( is missing${w.spot()}" } } }
+
+priv fn Wkt.spot(w: Wkt) -> str { " at letter ${w.at + 1}" }
+
+/// Goes on after a comma, or stops at the closing bracket.
+priv fn Wkt.more(mut w: Wkt, b: [u8]) -> bool fails { NotGeo } {
+    if w.take(b, ',') { return true }
+    if w.take(b, ')') { return false }
+    fail NotGeo { why: "A , or ) is missing${w.spot()}" }
+}
+
+priv fn Wkt.number(mut w: Wkt, b: [u8]) -> Option<f64> fails { NotGeo } {
+    w.skip(b)
+    let from = w.at
+    while w.at < b.len() {
+        let c = b[w.at]
+        if c >= '0' && c <= '9' || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E' { w.at += 1 } else { break }
+    }
+    if w.at == from { return .None }
+    let x = try { std.num.parse_f64_bytes(b[from..w.at])? } catch { _ => fail NotGeo { why: "“${std.text.from_utf8_lossy(b[from..w.at])}” is no number" } }
+    if !x.is_finite() { fail NotGeo { why: "A number is too large" } }
+    .Some(x)
+}
+
+/// Reads WKT, with PostGIS's `SRID=4326;` in front when there is one.
+pub fn read_wkt(text: str) -> Geo fails { NotGeo } {
+    let b: [u8] = text
+    let g = Geo {}
+    let w = Wkt {}
+    w.skip(b)
+    if b.len() - w.at > 5 && std.text.ascii_upper_str(std.text.from_utf8_lossy(b[w.at..w.at + 5])) == "SRID=" {
+        w.at += 5
+        let from = w.at
+        while w.at < b.len() && b[w.at] != ';' { w.at += 1 }
+        g.srid = match whole(std.text.from_utf8_lossy(b[from..w.at]).trim()) { .Some(n) if n < 1_000_000 => n.to_u32(), _ => fail NotGeo { why: "The SRID is no number" } }
+        if w.at < b.len() { w.at += 1 }
+    }
+    wkt_shape(b, mut w, mut g, 0)?
+    w.skip(b)
+    if w.at < b.len() { fail NotGeo { why: "There is more after its end${w.spot()}" } }
+    g
+}
+
+priv fn wkt_kind(word: str) -> u8 {
+    match word {
+        "POINT" => 1, "LINESTRING" => 2, "POLYGON" => 3, "MULTIPOINT" => 4, "MULTILINESTRING" => 5, "MULTIPOLYGON" => 6
+        "GEOMETRYCOLLECTION" => 7, "GEOMCOLLECTION" => 7, "CIRCULARSTRING" => 8, "COMPOUNDCURVE" => 9, "CURVEPOLYGON" => 10, "MULTICURVE" => 11
+        "MULTISURFACE" => 12, "POLYHEDRALSURFACE" => 15, "TIN" => 16, "TRIANGLE" => 17
+        _ => 0
+    }
+}
+
+/// How many numbers a point has is settled by the word after the kind, or by the first point.
+priv fn Wkt.settle(mut w: Wkt, mut g: Geo, z: bool, m: bool) fails { NotGeo } {
+    if w.dims == 0 { w.dims = 1; g.z = z; g.m = m } else if g.z != z || g.m != m { fail NotGeo { why: "Its points do not all have the same number of coordinates" } }
+}
+
+priv fn wkt_shape(b: [u8], mut w: Wkt, mut g: Geo, depth: u64) -> u8 fails { NotGeo } {
+    if depth > GEO_DEEP { fail NotGeo { why: "Its shapes are nested too deep" } }
+    let word = w.word(b)
+    let kind = wkt_kind(word)
+    let tail = ""
+    if kind == 0 {
+        // Some write POINTZ in one word.
+        for end in ["ZM", "Z", "M"] { if kind == 0 && word.ends_with(end) { kind = wkt_kind(word[0..word.len() - end.len()]); tail = end.clone() } }
+        if kind == 0 { fail NotGeo { why: if word == "" { "A kind of shape is missing${w.spot()}" } else { "“$word” is no kind of shape" } } }
+    }
+    let keep = w.at
+    let after = w.word(b)
+    if tail == "" && (after == "Z" || after == "M" || after == "ZM") { tail = after; after = w.word(b) } else if after != "EMPTY" { w.at = keep; after = "" }
+    if tail != "" { w.settle(mut g, tail != "M", tail != "Z")? }
+    if after == "EMPTY" { g.nodes.push(GeoNode { kind, count: 0 }); return kind }
+    if after != "" { fail NotGeo { why: "“$after” does not belong there" } }
+    wkt_body(b, mut w, mut g, kind, depth)?
+    kind
+}
+
+priv fn wkt_body(b: [u8], mut w: Wkt, mut g: Geo, kind: u8, depth: u64) fails { NotGeo } {
+    w.open(b)?
+    let at = g.nodes.len()
+    g.nodes.push(GeoNode { kind, count: 0 })
+    let n: u64 = 0
+    if kind == G_POINT {
+        wkt_place(b, mut w, mut g)?
+        if !w.take(b, ')') { fail NotGeo { why: "A ) is missing${w.spot()}" } }
+        g.nodes[at] = GeoNode { kind, count: 1 }
+        return
+    }
+    loop {
+        match kind {
+            2 | 8 | 30 => wkt_place(b, mut w, mut g)?
+            3 | 17 => wkt_part(b, mut w, mut g, G_RING, depth)?
+            4 => {
+                // MULTIPOINT((1 2),(3 4)) and MULTIPOINT(1 2,3 4) are both in use.
+                w.skip(b)
+                if w.at < b.len() && b[w.at] != '(' && b[w.at] < 'A' {
+                    g.nodes.push(GeoNode { kind: G_POINT, count: 1 })
+                    wkt_place(b, mut w, mut g)?
+                } else { wkt_part(b, mut w, mut g, G_POINT, depth)? }
+            }
+            5 => wkt_part(b, mut w, mut g, G_LINE, depth)?
+            6 | 15 => wkt_part(b, mut w, mut g, G_POLYGON, depth)?
+            16 => wkt_part(b, mut w, mut g, G_TRIANGLE, depth)?
+            _ => {
+                // Curves hold plain lines without their name.
+                w.skip(b)
+                if kind != G_MANY && w.at < b.len() && b[w.at] == '(' { wkt_part(b, mut w, mut g, if kind == G_SURFACES { G_POLYGON } else { G_LINE }, depth)? } else {
+                    let inner = wkt_shape(b, mut w, mut g, depth + 1)?
+                    if !may_hold(kind, inner) { fail NotGeo { why: "${wkt_word(kind)} cannot hold ${wkt_word(inner)}" } }
+                }
+            }
+        }
+        n += 1
+        if !w.more(b)? { break }
+    }
+    g.nodes[at] = GeoNode { kind, count: n }
+}
+
+/// One part that is not named: `(…)` or `EMPTY`.
+priv fn wkt_part(b: [u8], mut w: Wkt, mut g: Geo, kind: u8, depth: u64) fails { NotGeo } {
+    w.skip(b)
+    if w.at < b.len() && b[w.at] == '(' { wkt_body(b, mut w, mut g, kind, depth + 1)?; return }
+    if w.word(b) != "EMPTY" { fail NotGeo { why: "A ( is missing${w.spot()}" } }
+    g.nodes.push(GeoNode { kind, count: 0 })
+}
+
+priv fn wkt_place(b: [u8], mut w: Wkt, mut g: Geo) fails { NotGeo } {
+    let n: u64 = 0
+    while n < 5 {
+        match w.number(b)? { .Some(x) => g.nums.push(x), .None => break }
+        n += 1
+    }
+    if n < 2 { fail NotGeo { why: "A point needs two numbers${w.spot()}" } }
+    if n > 4 { fail NotGeo { why: "A point has too many numbers${w.spot()}" } }
+    if w.dims == 0 { w.settle(mut g, n >= 3, n == 4)? }
+    if n != g.wide() { fail NotGeo { why: "Its points do not all have the same number of coordinates" } }
+}
+
+/// A coordinate as short as it can be written without losing any of it.
+pub fn geo_number(x: f64) -> str {
+    let t = "$x"
+    if t.ends_with(".0") { t[0..t.len() - 2].clone() } else { t }
+}
+
+/// Where a writer is in a geometry.
+priv struct Walk { node: u64 = 0, num: u64 = 0 }
+
+priv fn Walk.next(mut w: Walk, g: Geo) -> GeoNode {
+    w.node += 1
+    g.nodes[w.node - 1]
+}
+
+/// WKT as PostGIS writes it.
+pub fn Geo.wkt(g: Geo) -> str {
+    let out = std.bytes.Bytes.new()
+    let w = Walk {}
+    if g.nodes.len() > 0 { put_wkt(mut out, g, mut w, true) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// WKT with the system in front, which PostGIS reads back.
+pub fn Geo.ewkt(g: Geo) -> str { if g.srid == 0 { g.wkt() } else { "SRID=${g.srid};${g.wkt()}" } }
+
+priv fn put_place(mut out: std.bytes.Bytes, g: Geo, mut w: Walk, n: u64, between: str) {
+    for d in 0..n {
+        if d > 0 { out.push_str(between) }
+        out.push_str(geo_number(g.nums[w.num + d]))
+    }
+    w.num += g.wide()
+}
+
+priv fn put_wkt(mut out: std.bytes.Bytes, g: Geo, mut w: Walk, named: bool) {
+    let n = w.next(g)
+    if named {
+        out.push_str(wkt_word(n.kind))
+        if g.z || g.m { out.push_str(if g.z && g.m { " ZM" } else if g.z { " Z" } else { " M" }) }
+        if g.z || g.m || n.count == 0 { out.push_str(" ") }
+    }
+    if n.count == 0 { out.push_str("EMPTY"); return }
+    out.push_str("(")
+    for i in 0..n.count {
+        if i > 0 { out.push_str(",") }
+        if n.kind == G_POINT || n.kind == G_LINE || n.kind == G_ARC || n.kind == G_RING { put_place(mut out, g, mut w, g.wide(), " ") } else {
+            let inner = g.nodes[w.node].kind
+            put_wkt(mut out, g, mut w, n.kind == G_MANY || n.kind >= G_COMPOUND && n.kind <= G_SURFACES && inner != G_LINE && inner != G_POLYGON)
+        }
+    }
+    out.push_str(")")
+}
+
+/// WKB. With `more`, PostGIS's own marks for Z, M and the system, else ISO's.
+pub fn Geo.wkb(g: Geo, more: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let w = Walk {}
+    if g.nodes.len() > 0 { put_wkb(mut out, g, mut w, more, true) }
+    out.view_of().to_vec()
+}
+
+priv fn put_wkb(mut out: std.bytes.Bytes, g: Geo, mut w: Walk, more: bool, top: bool) {
+    let n = w.next(g)
+    if n.kind != G_RING {
+        out.push_byte(1)
+        let code = n.kind.to_u32()
+        let tag = top && more && g.srid != 0
+        if more { code = code | (if g.z { 0x8000_0000 } else { 0 }) | (if g.m { 0x4000_0000 } else { 0 }) | (if tag { 0x2000_0000 } else { 0 }) } else { code += (if g.z { 1000 } else { 0 }) + (if g.m { 2000 } else { 0 }) }
+        out.push_u32_le(code)
+        if tag { out.push_u32_le(g.srid) }
+    }
+    if n.kind == G_POINT && n.count == 0 { for _ in 0..g.wide() { out.push_u64_le(0x7FF8_0000_0000_0000) }; return }
+    if n.kind != G_POINT { out.push_u32_le(n.count.to_u32()) }
+    if n.kind == G_POINT || n.kind == G_LINE || n.kind == G_ARC || n.kind == G_RING {
+        for _ in 0..n.count * g.wide() { out.push_u64_le(g.nums[w.num].to_bits()); w.num += 1 }
+    } else { for _ in 0..n.count { put_wkb(mut out, g, mut w, more, false) } }
+}
+
+/// SpatiaLite's own form. Nothing for curves, which it does not have, or groups inside groups.
+pub fn Geo.spatialite(g: Geo) -> Option<Vec<u8>> {
+    if g.nodes.is_empty() || g.is_empty() { return .None }
+    for i in 0..g.nodes.len() { let k = g.nodes[i].kind; if k > G_MANY && k != G_RING || i > 0 && k >= G_POINTS && k <= G_MANY { return .None } }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0)
+    out.push_byte(1)
+    out.push_u32_le(g.srid)
+    let (x0, y0, x1, y1) = g.bounds()
+    for v in [x0, y0, x1, y1] { out.push_u64_le(v.to_bits()) }
+    out.push_byte(0x7C)
+    let w = Walk {}
+    put_lite(mut out, g, mut w)
+    out.push_byte(0xFE)
+    .Some(out.view_of().to_vec())
+}
+
+priv fn put_lite(mut out: std.bytes.Bytes, g: Geo, mut w: Walk) {
+    let n = w.next(g)
+    if n.kind != G_RING { out.push_u32_le(n.kind.to_u32() + (if g.z { 1000 } else { 0 }) + (if g.m { 2000 } else { 0 })) }
+    if n.kind != G_POINT { out.push_u32_le(n.count.to_u32()) }
+    if n.kind == G_POINT || n.kind == G_LINE || n.kind == G_RING {
+        for _ in 0..n.count * g.wide() { out.push_u64_le(g.nums[w.num].to_bits()); w.num += 1 }
+    } else { for _ in 0..n.count { if n.kind != G_POLYGON { out.push_byte(0x69) }; put_lite(mut out, g, mut w) } }
+}
+
+/// GeoPackage's form, with a box as most writers give it.
+pub fn Geo.gpkg(g: Geo) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let none = g.is_empty()
+    out.push_str("GP")
+    out.push_byte(0)
+    let point = g.kind() == G_POINT
+    out.push_byte(if none { 0x11 } else if point { 1 } else { 3 })
+    out.push_u32_le(g.srid)
+    if !none && !point { let (x0, y0, x1, y1) = g.bounds(); for v in [x0, x1, y0, y1] { out.push_u64_le(v.to_bits()) } }
+    out.push_bytes(g.wkb(false).view_of())
+    out.view_of().to_vec()
+}
+
+/// The box around it: least x, least y, most x, most y.
+pub fn Geo.bounds(g: Geo) -> (f64, f64, f64, f64) {
+    let x0 = std.f64.INFINITY
+    let y0 = std.f64.INFINITY
+    let x1 = std.f64.NEG_INFINITY
+    let y1 = std.f64.NEG_INFINITY
+    let w = g.wide()
+    let i: u64 = 0
+    while i + 1 < g.nums.len() {
+        let x = g.nums[i]
+        let y = g.nums[i + 1]
+        if x.is_finite() && y.is_finite() { x0 = x0.min(x); y0 = y0.min(y); x1 = x1.max(x); y1 = y1.max(y) }
+        i += w
+    }
+    (x0, y0, x1, y1)
+}
+
+// ---- GeoJSON ----
+
+/// Reads GeoJSON: a geometry, a feature, or a whole collection of features. Longitude and latitude unless it says otherwise.
+pub fn read_geojson(text: str) -> Geo fails { NotGeo } {
+    let v = try { std.json.Value.parse(text)? } catch { _ => fail NotGeo { why: "That is not valid JSON" } }
+    geojson_of(v)?
+}
+
+pub fn geojson_of(v: std.json.Value) -> Geo fails { NotGeo } {
+    let g = Geo { srid: 4326 }
+    let dims: u64 = 0
+    json_shape(v, mut g, mut dims, 0)?
+    if member(v, "crs") is .Some(c) { if json_crs(c) is .Some(n) { g.srid = n } }
+    g
+}
+
+/// `EPSG:3857`, `urn:ogc:def:crs:EPSG::3857`: the number at the end.
+priv fn json_crs(c: std.json.Value) -> Option<u32> {
+    let name = (member(member(c, "properties")?, "name")?).as_str()?
+    if name.ends_with("CRS84") { return .Some(4326) }
+    let from = name.len()
+    while from > 0 && name.byte(from - 1) >= '0' && name.byte(from - 1) <= '9' { from -= 1 }
+    match whole(name[from..name.len()]) { .Some(n) if n > 0 && n < 1_000_000 => .Some(n.to_u32()), _ => .None }
+}
+
+priv fn json_shape(v: std.json.Value, mut g: Geo, mut dims: u64, depth: u64) -> u8 fails { NotGeo } {
+    if depth > GEO_DEEP { fail NotGeo { why: "Its shapes are nested too deep" } }
+    if !v.is_object() { fail NotGeo { why: "GeoJSON starts with {" } }
+    let ty = (member(v, "type") ?? .Null).as_str() ?? ""
+    let kind: u8 = match ty {
+        "Point" => 1, "LineString" => 2, "Polygon" => 3, "MultiPoint" => 4, "MultiLineString" => 5, "MultiPolygon" => 6, "GeometryCollection" | "FeatureCollection" => 7
+        "Feature" => {
+            let inner = member(v, "geometry") ?? .Null
+            if inner.is_null() { g.nodes.push(GeoNode { kind: G_MANY, count: 0 }); return G_MANY }
+            return json_shape(inner, mut g, mut dims, depth + 1)?
+        }
+        "" => fail NotGeo { why: "It has no type" }
+        _ => fail NotGeo { why: "“${ty[0..ty.floor_char_boundary(std.num.min<u64>(ty.len(), 40))]}” is no kind of shape in GeoJSON" }
+    }
+    if kind == G_MANY {
+        let list = member(v, if ty == "FeatureCollection" { "features" } else { "geometries" }) ?? .Null
+        let .List(items) = list else { fail NotGeo { why: "Its list of shapes is missing" } }
+        g.nodes.push(GeoNode { kind, count: items.len() })
+        for i in 0..items.len() { json_shape(items[i], mut g, mut dims, depth + 1)? }
+        return kind
+    }
+    json_coords(member(v, "coordinates") ?? .Null, mut g, mut dims, kind)?
+    kind
+}
+
+priv fn json_coords(v: std.json.Value, mut g: Geo, mut dims: u64, kind: u8) fails { NotGeo } {
+    let .List(items) = v else { fail NotGeo { why: "Its coordinates are missing" } }
+    if kind == G_POINT {
+        if items.len() == 0 { g.nodes.push(GeoNode { kind, count: 0 }); return }
+        g.nodes.push(GeoNode { kind, count: 1 })
+        json_place(v, mut g, mut dims)?
+        return
+    }
+    g.nodes.push(GeoNode { kind, count: items.len() })
+    for i in 0..items.len() {
+        let it: view std.json.Value = items[i]
+        match kind {
+            2 | 30 => json_place(it, mut g, mut dims)?
+            3 => json_coords(it, mut g, mut dims, G_RING)?
+            4 => json_coords(it, mut g, mut dims, G_POINT)?
+            5 => json_coords(it, mut g, mut dims, G_LINE)?
+            _ => json_coords(it, mut g, mut dims, G_POLYGON)?
+        }
+    }
+}
+
+priv fn json_place(v: std.json.Value, mut g: Geo, mut dims: u64) fails { NotGeo } {
+    let .List(items) = v else { fail NotGeo { why: "A point is a list of numbers" } }
+    let n = items.len()
+    if n < 2 || n > 4 { fail NotGeo { why: "A point has two or three numbers" } }
+    if dims == 0 { dims = n; g.z = n >= 3; g.m = n == 4 }
+    if n != dims { fail NotGeo { why: "Its points do not all have the same number of coordinates" } }
+    for i in 0..items.len() {
+        match items[i].as_f64() { .Some(x) if x.is_finite() => g.nums.push(x), _ => fail NotGeo { why: "A point is a list of numbers" } }
+    }
+}
+
+/// GeoJSON's text. It has no word for curves, so those come out as lines and polygons.
+pub fn Geo.geojson(g: Geo) -> str {
+    let flat = g.straight()
+    let out = std.bytes.Bytes.new()
+    let w = Walk {}
+    if flat.nodes.len() > 0 { put_geojson(mut out, flat, mut w) } else { out.push_str("null") }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn put_geojson(mut out: std.bytes.Bytes, g: Geo, mut w: Walk) {
+    let k = g.nodes[w.node].kind
+    if k == G_MANY {
+        let n = w.next(g)
+        out.push_str("{\"type\":\"GeometryCollection\",\"geometries\":[")
+        for i in 0..n.count { if i > 0 { out.push_str(",") }; put_geojson(mut out, g, mut w) }
+        out.push_str("]}")
+        return
+    }
+    let name = match k { 1 => "Point", 2 => "LineString", 3 | 17 => "Polygon", 4 => "MultiPoint", 5 => "MultiLineString", _ => "MultiPolygon" }
+    out.push_str("{\"type\":\"$name\",\"coordinates\":")
+    put_coords(mut out, g, mut w)
+    out.push_str("}")
+}
+
+priv fn put_coords(mut out: std.bytes.Bytes, g: Geo, mut w: Walk) {
+    let n = w.next(g)
+    let deep: u64 = if g.z { 3 } else { 2 }
+    if n.kind == G_POINT { out.push_str("["); if n.count > 0 { put_place(mut out, g, mut w, deep, ",") }; out.push_str("]"); return }
+    out.push_str("[")
+    for i in 0..n.count {
+        if i > 0 { out.push_str(",") }
+        if n.kind == G_LINE || n.kind == G_RING { out.push_str("["); put_place(mut out, g, mut w, deep, ","); out.push_str("]") } else { put_coords(mut out, g, mut w) }
+    }
+    out.push_str("]")
+}
+
+// ---- Curves ----
+
+/// The same shape with every arc drawn as short lines, and only the kinds everybody knows.
+pub fn Geo.straight(g: Geo) -> Geo {
+    if !g.nodes.any({ n => n.kind >= G_ARC && n.kind != G_RING }) { return g.clone() }
+    let out = Geo { srid: g.srid, z: g.z, m: g.m }
+    let w = Walk {}
+    straighten(g, mut w, mut out, false)
+    out
+}
+
+priv fn straighten(g: Geo, mut w: Walk, mut out: Geo, ring: bool) {
+    let n = w.next(g)
+    let at = out.nodes.len()
+    let wide = g.wide()
+    match n.kind {
+        8 => {
+            out.nodes.push(GeoNode { kind: G_LINE, count: 0 })
+            let from = out.nums.len()
+            put_arcs(g, mut w, mut out, n.count)
+            out.nodes[at] = GeoNode { kind: if ring { G_RING } else { G_LINE }, count: (out.nums.len() - from) / wide }
+        }
+        9 => {
+            out.nodes.push(GeoNode { kind: G_LINE, count: 0 })
+            let from = out.nums.len()
+            for i in 0..n.count {
+                let part = w.next(g)
+                // Each piece starts where the one before it stopped.
+                if i > 0 && out.nums.len() > from { out.nums.truncate(out.nums.len() - wide) }
+                if part.kind == G_ARC { put_arcs(g, mut w, mut out, part.count) } else { for _ in 0..part.count * wide { out.nums.push(g.nums[w.num]); w.num += 1 } }
+            }
+            out.nodes[at] = GeoNode { kind: if ring { G_RING } else { G_LINE }, count: (out.nums.len() - from) / wide }
+        }
+        1 | 2 | 30 => {
+            out.nodes.push(GeoNode { kind: if ring { G_RING } else { n.kind }, count: n.count })
+            for _ in 0..n.count * wide { out.nums.push(g.nums[w.num]); w.num += 1 }
+        }
+        _ => {
+            let kind: u8 = match n.kind { 10 | 17 => G_POLYGON, 11 => G_LINES, 12 | 15 | 16 => G_POLYGONS, k => k }
+            out.nodes.push(GeoNode { kind, count: n.count })
+            for _ in 0..n.count { straighten(g, mut w, mut out, kind == G_POLYGON) }
+        }
+    }
+}
+
+/// Points along the arcs of a curve: each goes through three points, and starts where the last one stopped.
+priv fn put_arcs(g: Geo, mut w: Walk, mut out: Geo, count: u64) {
+    let wide = g.wide()
+    let from = w.num
+    w.num += count * wide
+    if count == 0 { return }
+    for d in 0..wide { out.nums.push(g.nums[from + d]) }
+    let i: u64 = 0
+    while i + 2 < count {
+        let a = from + i * wide
+        let b = a + wide
+        let c = b + wide
+        let (ax, ay) = (g.nums[a], g.nums[a + 1])
+        let (bx, by) = (g.nums[b], g.nums[b + 1])
+        let (cx, cy) = (g.nums[c], g.nums[c + 1])
+        let whole_circle = ax == cx && ay == cy
+        let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+        let ox = (ax + bx) / 2.0
+        let oy = (ay + by) / 2.0
+        if !whole_circle {
+            let (aa, bb, cc) = (ax * ax + ay * ay, bx * bx + by * by, cx * cx + cy * cy)
+            ox = (aa * (by - cy) + bb * (cy - ay) + cc * (ay - by)) / d
+            oy = (aa * (cx - bx) + bb * (ax - cx) + cc * (bx - ax)) / d
+        }
+        let r = (ax - ox).hypot(ay - oy)
+        if ox.is_finite() && oy.is_finite() && r.is_finite() && r > 0.0 {
+            let turn = std.f64.PI * 2.0
+            let t0 = (ay - oy).atan2(ax - ox)
+            let t1 = (by - oy).atan2(bx - ox)
+            let t2 = (cy - oy).atan2(cx - ox)
+            // Which way round passes through the middle point.
+            let left = turned(t1 - t0)
+            let sweep = if whole_circle { turn } else { turned(t2 - t0) }
+            if !whole_circle && left > sweep { sweep = sweep - turn }
+            let steps = std.num.min<u64>((sweep.abs() / turn * 64.0).to_u64() + 2, 64)
+            for s in 1..steps {
+                let k = s.to_f64() / steps.to_f64()
+                let t = t0 + sweep * k
+                out.nums.push(ox + r * t.cos())
+                out.nums.push(oy + r * t.sin())
+                for e in 2..wide { out.nums.push(g.nums[a + e] + (g.nums[c + e] - g.nums[a + e]) * k) }
+            }
+        } else { for e in 0..wide { out.nums.push(g.nums[b + e]) } }
+        for e in 0..wide { out.nums.push(g.nums[c + e]) }
+        i += 2
+    }
+}
+
+/// An angle brought into one turn.
+priv fn turned(t: f64) -> f64 {
+    let turn = std.f64.PI * 2.0
+    t - (t / turn).floor() * turn
+}
+
+// ---- Which form is it? ----
+
+/// Types that hold nothing but shapes. `geography(Point,4326)` and `POLYGON` count, `point` in PostgreSQL does not.
+pub fn geo_type(e: Engine, type_name: str) -> bool {
+    let t = std.text.ascii_lower_str(type_name)
+    if t.starts_with("geometry") || t.starts_with("geography") || t.starts_with("geomcollection") { return true }
+    if e.traits().speech is .Pg { return false }
+    let word = t.split("(")[0].trim().clone()
+    match word {
+        "point" | "linestring" | "polygon" | "multipoint" | "multilinestring" | "multipolygon" | "geometrycollection" => true
+        "ring" => e.traits().speech is .Click
+        "pointz" | "linestringz" | "polygonz" | "multipointz" | "multilinestringz" | "multipolygonz" => true
+        _ => false
+    }
+}
+
+/// A cell as a geometry, when that is what it is. Its form decides, never the name of its column.
+pub fn geo_cell(e: Engine, type_name: str, kind: u8, raw: [u8]) -> Option<Geo> {
+    if raw.len() < 5 || kind == NULL || kind == NUMBER || kind == BOOL || kind == TIME { return .None }
+    let known = geo_type(e, type_name)
+    let globe = known && std.text.ascii_lower_str(type_name).starts_with("geography")
+    let c = raw[0]
+    if kind == BYTES || c == '0' {
+        // The smallest shape is a point: five bytes and two numbers.
+        if raw.len() < 28 { return .None }
+        if from_hex(raw) is .Some(b) { return geo_bytes(e, known, globe, b) }
+        return .None
+    }
+    let g = if c == '{' {
+        if !json_hint(raw) { return .None }
+        try { .Some(read_geojson(std.text.from_utf8_lossy(raw))?) } catch { NotGeo { .. } => .None }
+    } else if (c == '(' || c == '[') && known && e.traits().speech is .Click { click_geo(type_name, raw) } else {
+        let up = c & 0xDF
+        if up != 'P' && up != 'L' && up != 'M' && up != 'G' && up != 'C' && up != 'S' && up != 'T' { return .None }
+        try { .Some(read_wkt(std.text.from_utf8_lossy(raw))?) } catch { NotGeo { .. } => .None }
+    }
+    if g is .Some(x) && globe && x.srid == 0 { let on = x.clone(); on.srid = 4326; return .Some(on) }
+    g
+}
+
+/// Looks for GeoJSON's two words before reading a whole document.
+priv fn json_hint(raw: [u8]) -> bool {
+    let head = std.text.from_utf8_lossy(raw[0..std.num.min<u64>(raw.len(), 400)])
+    head.contains("\"type\"") || raw.len() > 400 && std.text.from_utf8_lossy(raw).contains("\"type\"")
+}
+
+priv fn geo_bytes(e: Engine, known: bool, globe: bool, b: Vec<u8>) -> Option<Geo> {
+    if b.len() > 2 && b[0] == 'G' && b[1] == 'P' { return try { .Some(read_gpkg(b)?) } catch { NotGeo { .. } => .None } }
+    if e.traits().speech is .Tds && known { return try { .Some(read_mssql(b, globe)?) } catch { NotGeo { .. } => .None } }
+    if b.len() >= 45 && b[0] == 0 && b[38] == 0x7C && b[b.len() - 1] == 0xFE { let g: Option<Geo> = try { .Some(read_spatialite(b)?) } catch { NotGeo { .. } => .None }; if g is .Some(_) { return g } }
+    if e.traits().speech is .MySql && known { return try { .Some(read_mysql_geo(b)?) } catch { NotGeo { .. } => .None } }
+    if b[0] > 1 { return .None }
+    let g: Option<Geo> = try { .Some(read_wkb(b)?) } catch { NotGeo { .. } => .None }
+    if g is .Some(x) && globe && x.srid == 0 { let on = x.clone(); on.srid = 4326; return .Some(on) }
+    g
+}
+
+/// ClickHouse's shapes are lists of pairs: `(1,2)`, `[(0,0),(1,0)]`, `[[(0,0),…]]`.
+priv fn click_geo(type_name: str, raw: [u8]) -> Option<Geo> {
+    let kind: u8 = match std.text.ascii_lower_str(type_name) { "point" => 1, "ring" => 30, "linestring" => 2, "polygon" => 3, "multilinestring" => 5, "multipolygon" => 6, _ => return .None }
+    let t = std.text.from_utf8_lossy(raw).replace("(", "[").replace(")", "]")
+    let v = try { std.json.Value.parse(t)? } catch { _ => return .None }
+    let g = Geo {}
+    if kind == G_RING { g.nodes.push(GeoNode { kind: G_POLYGON, count: 1 }) }
+    let dims: u64 = 0
+    try { json_coords(v, mut g, mut dims, kind)? } catch { NotGeo { .. } => return .None }
+    .Some(g)
+}
+
+/// What somebody typed, as GeoJSON or WKT.
+pub fn typed_geo(text: str) -> Geo fails { NotGeo } {
+    let t = text.trim().clone()
+    if t.is_empty() { fail NotGeo { why: "Type GeoJSON or WKT, like POINT(122.56 10.72)" } }
+    let g = if t.starts_with("{") { read_geojson(t)? } else { read_wkt(t)? }
+    g.check()?
+    g
+}
+
+/// Refuses what databases refuse: open rings and lines of one point.
+pub fn Geo.check(g: Geo) fails { NotGeo } {
+    let at: u64 = 0
+    let w = g.wide()
+    for n in g.nodes {
+        let points = n.kind == G_POINT || n.kind == G_LINE || n.kind == G_ARC || n.kind == G_RING
+        if !points { continue }
+        if n.kind == G_LINE && n.count == 1 { fail NotGeo { why: "A line needs two points" } }
+        if n.kind == G_RING && n.count > 0 {
+            if n.count < 4 { fail NotGeo { why: "A ring needs four points, the last the same as the first" } }
+            let last = at + (n.count - 1) * w
+            if g.nums[at] != g.nums[last] || g.nums[at + 1] != g.nums[last + 1] { fail NotGeo { why: "A ring must end where it starts" } }
+        }
+        at += n.count * w
+    }
+}
