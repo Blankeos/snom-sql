@@ -1,0 +1,14 @@
+CREATE SEQUENCE ids START 5;
+CREATE TYPE mood AS ENUM ('sad', 'ok');
+CREATE TABLE people(id INTEGER PRIMARY KEY, name VARCHAR, big HUGEINT, d DECIMAL(38,10), b BLOB, m mood, ts TIMESTAMPTZ, l INTEGER[], st STRUCT(a INT, b VARCHAR), mp MAP(VARCHAR, INT), u UUID, f DOUBLE);
+INSERT INTO people VALUES (1, 'Ünïcödé 🐘 ''', 170141183460469231731687303715884105727, 1234567890123456789012345678.0123456789, '\x00\xFF'::BLOB, 'ok', '2026-01-01 00:00:00+08', [1, NULL], {'a': 1, 'b': 'x'}, MAP {'k': 1}, '00000000-0000-0000-0000-000000000001', 'nan'), (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'infinity');
+INSERT INTO people(id, name) SELECT i, 'n' || i FROM range(3, 5000) t(i);
+CREATE TABLE kids(id BIGINT DEFAULT nextval('ids'), who INTEGER REFERENCES people(id));
+INSERT INTO kids(who) SELECT id FROM people LIMIT 100;
+CREATE TABLE "odd.""ta ble"("a b" INT);
+INSERT INTO "odd.""ta ble" VALUES (1), (NULL);
+CREATE SCHEMA more;
+CREATE TABLE more.deep(x INT);
+INSERT INTO more.deep VALUES (7);
+CREATE INDEX low ON people(name);
+CREATE VIEW v AS SELECT p.name, k.id FROM people p JOIN kids k ON k.who = p.id;

@@ -218,6 +218,13 @@ pub fn Seat.backup(mut s: Seat, ask: CopyAsk, tool: str, room: str, out: std.syn
         } else { t.step.total = 0 }
         run_tool(plan_run(d, ask, tool, folder, part)?, std.path.file_name(tool) ?? tool.clone(), room, file, out, mut t)?
         if ask.kind is .LiteText && ask.part is .Both { lite_whole(file)? }
+        if ask.kind is .LiteText && !(ask.part is .Rows) {
+            // Some numbers it writes it cannot read again, so this is the only way to know. An empty name is a database that is thrown away.
+            t.step.now = "Reading it back"
+            t.tell(out, true)
+            try { run_tool(Run { tool: tool.clone(), folder: folder.clone(), input: file.clone(), args: ["-batch", "-bail", "-safe", "-init", "/dev/null", ""] }, "sqlite3", room, "", out, mut t)? }
+            catch { f => fail Fault { text: "SQLite cannot read back the text it wrote", hint: "${f.text}\nChoose the SQLite file format instead. That one holds everything." } }
+        }
     }
     if Stop.asked() { fail Fault { text: "Stopped" } }
     let size = file_size(file)

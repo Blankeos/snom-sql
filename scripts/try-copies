@@ -11,6 +11,7 @@ tools = os.environ.get("SNOM_TOOLS", "")
 top = pathlib.Path(tempfile.mkdtemp(prefix="snom-copies."))
 temp = subprocess.run(["getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True, text=True).stdout.strip()
 PORT = 56400
+DUCK = os.environ.get("SNOM_DUCK_CLI", "duckdb")
 good = bad = 0
 
 
@@ -192,6 +193,113 @@ def mysql(image="mysql:8.4", engine="mysql", client="mysql", dump="mysqldump", m
 
 
 def mariadb(): mysql("mariadb:11.8", "mariadb", "mariadb", "mariadb-dump", ("--routines", "--events"))
+
+
+def tidb():
+    with Server("pingcap/tidb:v8.5.4", 4000, ready="true", mem="1200m") as s:
+        mysql = ["docker", "run", "--rm", "-i", "--network", f"container:{s.name}", "mysql:8.4"]
+        me = [*mysql, "mysql", "-h127.0.0.1", "-P4000", "-uroot", "--default-character-set=utf8mb4"]
+        for _ in range(40):
+            if subprocess.run([*me, "-e", "CREATE USER me@'%' IDENTIFIED BY 'p\"w #'; GRANT ALL ON *.* TO me@'%'; CREATE DATABASE shop"], capture_output=True).returncode == 0: break
+            time.sleep(1)
+        text = data("mysql.sql")
+        text = text[:text.index("CREATE TRIGGER")]
+        sh(*me, "shop", text=text)
+        url = f"tidb://me:p%22w%20%23@127.0.0.1:{PORT}/shop"
+        finger = lambda d, *a: re.sub(r"(?m)^(-- (Host|Dump completed|Current Database).*)$", "", sh(*mysql, "mysqldump", "-h127.0.0.1", "-P4000", "-uroot", "--set-gtid-purged=OFF", "--column-statistics=0", "--hex-blob", "--order-by-primary", "--no-tablespaces", *a, d))
+        f = there_and_back("text", url, "shop", finger, "sql")
+        ok("into one that is full: replaces when told to", snom("--restore", url, f, "new_one", "replace") and finger("shop") == finger("new_one"), snom.said[-300:])
+        there_and_back("structure", url, "shop", lambda d: finger(d, "--no-data"), "sql", "structure", into="bare")
+        refusals(url, url.replace("p%22w", "wrong"), f, "sql")
+
+
+def sqlite():
+    base = top / "it's -sh op.db"
+    sql = lambda f, *a, text=None: sh("sqlite3", str(f), *a, text=text)
+    sql(base, text=data("lite.sql"))
+    url = str(base)
+    finger = lambda f: sql(f, ".dump", "PRAGMA user_version", "PRAGMA page_size")
+    f = there_and_back("file", url, base, finger, "db", into=top / "new one.db")
+    # The number an app keeps in a file is not part of its text.
+    text = lambda f: sql(f, ".dump")
+    ok("text that sqlite3 cannot read again: said", not snom("--backup", url, top / "inf.sql", "text") and "cannot read back" in snom.said and not (top / "inf.sql").exists(), snom.said[-300:])
+    sql(base, "UPDATE people SET f = 2 WHERE f > 1e308")
+    t = there_and_back("text", url, base, text, "sql", "text", into=top / "new two.db")
+    ok("over a file that is there: refused", not snom("--restore", url, f, top / "new one.db") and "already" in snom.said, snom.said)
+    g = top / "some.sql"
+    ok("chosen tables", snom("--backup", url, g, "only=people,odd_%\"ta") and snom("--restore", url, g, top / "chosen.db"), snom.said[-300:])
+    ok("chosen tables: only those", sql(top / "chosen.db", "SELECT group_concat(name, '|') FROM (SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite%' ORDER BY 1)").strip() == 'odd_%"ta|people', snom.said)
+    ok("structure", snom("--backup", url, top / "bare.sql", "structure") and snom("--restore", url, top / "bare.sql", top / "bare.db") and sql(top / "bare.db", "SELECT count(*) FROM people").strip() == "0", snom.said[-300:])
+    evil = top / "evil.sql"; mark = top / "hacked"
+    evil.write_text(f"PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\nCREATE TABLE a(x);\n.shell touch '{mark}'\nCOMMIT;\n")
+    ok("a file that starts a program: refused", not snom("--restore", url, evil, top / "evil.db") and not mark.exists() and not (top / "evil.db").exists(), snom.said[-300:])
+    shut = top / "shut"; shut.mkdir(); shut.chmod(0o500)
+    ok("a folder without permission: said", not snom("--backup", url, shut / "x.db") and "cannot be written" in snom.said, snom.said[-300:])
+    ok("a file that is cut short: refused", not cut(url, t, "sql"), snom.said[-300:])
+    b = bytearray(f.read_bytes()); (top / "cut.db").write_bytes(b[:len(b) // 2])
+    ok("a cut database file: refused", not snom("--restore", url, top / "cut.db", top / "cut_new.db"), snom.said[-300:])
+    tidy()
+
+
+def duckdb():
+    base = top / "it's -sh op.duckdb"
+    url = str(base)
+    run = lambda f, text: sh(DUCK, str(f), "-csv", text=text)
+    run(base, data("duck.sql"))
+    finger = lambda f: run(f, "SELECT table_name, sql FROM duckdb_tables() ORDER BY 1; SELECT view_name, sql FROM duckdb_views() WHERE NOT internal ORDER BY 1; SELECT index_name, sql FROM duckdb_indexes() ORDER BY 1; SELECT sequence_name, last_value FROM duckdb_sequences(); FROM people ORDER BY id; FROM kids ORDER BY id; FROM \"odd.\"\"ta ble\"; FROM more.deep; FROM v ORDER BY ALL;")
+    f = there_and_back("file", url, base, finger, "duckdb", into=top / "new one.duckdb")
+    ok("over a file that is there: refused", not snom("--restore", url, f, top / "new one.duckdb") and "already" in snom.said, snom.said)
+    shut = top / "shut"; shut.mkdir(); shut.chmod(0o500)
+    ok("a folder without permission: said", not snom("--backup", url, shut / "x.duckdb") and "cannot be written" in snom.said, snom.said[-300:])
+    b = f.read_bytes(); (top / "cut.duckdb").write_bytes(b[:len(b) // 2])
+    ok("a cut file: refused", not snom("--restore", url, top / "cut.duckdb", top / "cut_new.duckdb") and not (top / "cut_new.duckdb").exists(), snom.said[-300:])
+    tidy()
+
+
+def mongo():
+    pw, enc = "p:a@/s$ w'\"", "p%3Aa%40%2Fs%24%20w%27%22"
+    with Server("mongo:8", 27017, ready="mongosh --quiet --eval 'db.runCommand({ping:1}).ok' 'mongodb://root:start@127.0.0.1/admin'", env=["MONGO_INITDB_ROOT_USERNAME=root", "MONGO_INITDB_ROOT_PASSWORD=start"], mem="900m") as s:
+        js = lambda text, d="admin": s.run("mongosh", "--quiet", "mongodb://root:start@127.0.0.1/" + d + "?authSource=admin", "--eval", text)
+        js("db.createUser({user:'me',pwd:" + repr(pw) + ",roles:['root']})")
+        s.run("mongosh", "--quiet", "mongodb://root:start@127.0.0.1/sh-op?authSource=admin", text=data("mongo.js"))
+        url = f"mongodb://me:{enc}@127.0.0.1:{PORT}/sh-op?authSource=admin"
+        look = """const o=[];for(const c of db.getCollectionInfos().sort((a,b)=>a.name<b.name?-1:1)){delete c.info.uuid;o.push(EJSON.stringify(c,{relaxed:false}));if(c.type=='collection'){if(!c.name.startsWith('system.'))o.push(EJSON.stringify(db.getCollection(c.name).getIndexes().sort((a,b)=>a.name<b.name?-1:1)))}if(!c.name.startsWith('system.'))db.getCollection(c.name).find().sort({_id:1}).forEach(d=>o.push(EJSON.stringify(d,{relaxed:false})))}print(o.join('\\n'))"""
+        finger = lambda d: js(look, d).replace(d + ".", "X.")
+        f = there_and_back("archive", url, "sh-op", finger, "archive")
+        ok("into one that is full: asks first", not snom("--restore", url, f, "new_one") and "already holds" in snom.said, snom.said)
+        js("db.people.deleteMany({_id:{$gt:5}})", "new_one")
+        ok("into one that is full: replaces when told to", snom("--restore", url, f, "new_one", "replace") and finger("sh-op") == finger("new_one"), snom.said[-300:])
+        g = top / "some.archive"
+        ok("chosen: backup", snom("--backup", url, g, "only=people,-odd $x"), snom.said[-300:])
+        ok("chosen: restore", snom("--restore", url, g, "chosen"), snom.said[-400:])
+        ok("chosen: only those", js("print(db.getCollectionNames().sort().join('|'))", "chosen").strip() == "-odd $x|people", js("print(db.getCollectionNames())", "chosen"))
+        refusals(url, url.replace(enc, "wrong"), f, "archive")
+        ok("what a failed restore made is gone", "cut_one" not in js("print(db.adminCommand({listDatabases:1}).databases.map(d=>d.name))"))
+
+
+def redis(image="redis:7-alpine"):
+    pw, enc = "p:a s'\"w", "p%3Aa%20s%27%22w"
+    with Server(image, 6379, "redis-server", "--requirepass", pw, ready="redis-cli ping", mem="300m") as s:
+        cli = lambda *a, text=None: s.run("redis-cli", "--no-auth-warning", "-a", pw, *a, text=text)
+        cli("-n", "2", text=data("redis.txt"))
+        url = lambda n: f"redis://:{enc}@127.0.0.1:{PORT}/{n}"
+        look = """local o={} local ks=redis.call('KEYS','*') table.sort(ks) for _,k in ipairs(ks) do o[#o+1]=redis.sha1hex(k)..' '..redis.call('TYPE',k).ok..' '..(redis.call('PTTL',k)>0 and tostring(redis.call('PEXPIRETIME',k)) or '-')..' '..redis.sha1hex(redis.call('DUMP',k)) end return table.concat(o,'\\n')"""
+        finger = lambda n: cli("-n", str(n), "EVAL", look, "0")
+        f = top / "a.redis"
+        ok("commands: backup", snom("--backup", url(2), f, "text"), snom.said[-500:])
+        ok("commands: restore", snom("--restore", url(5), f, "5"), snom.said[-500:])
+        a, b = finger(2), finger(5)
+        ok("commands: the same", a == b and a.count("\n") > 900, first_difference(a, b))
+        ok("into one that is full: asks first", not snom("--restore", url(5), f, "5") and "already holds" in snom.said, snom.said)
+        ok("into one that is full: replaces when told to", snom("--restore", url(5), f, "5", "replace") and finger(2) == finger(5), snom.said[-300:])
+        evil = top / "evil.redis"; evil.write_bytes(f.read_bytes() + b"*1\r\n$8\r\nFLUSHALL\r\n")
+        ok("a file with other commands: refused", not snom("--restore", url(6), evil, "6") and finger(2) == a, snom.said[-300:])
+        r = top / "a.rdb"
+        ok("snapshot: backup", snom("--backup", url(2), r), snom.said[-500:])
+        ok("snapshot: whole", "RDB looks OK" in sh("docker", "run", "--rm", "-i", "-v", f"{top}:/d:ro", image, "redis-check-rdb", "/d/a.rdb"), "")
+        ok("snapshot: restore is explained", not snom("--restore", url(2), r, "2"), snom.said)
+        print("     " + snom.said.strip()[:300])
+        refusals(url(2), url(2).replace(enc, "wrong"), f, "redis")
 
 
 if __name__ == "__main__":

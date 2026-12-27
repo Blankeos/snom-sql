@@ -35,8 +35,8 @@ pub fn copy_once(url: str, restore: bool, file: str, into: str, extra: Vec<str>)
             if !only.is_empty() {
                 seat.ready()?
                 for t in provide { Way.Direct } { seat.db[0].things()? } { if only.contains(t.name.clone()) { ask.tables.push(t.clone()) } else { ask.rest.push(t.clone()) } }
-                ask.kind = kind_for(e, ask.kind, ask.part, true)
             }
+            if !restore { ask.kind = kind_for(e, ask.kind, ask.part, !only.is_empty()) }
             let name = ask.kind.tool(e, restore)
             let tool = ""
             if name.len() > 0 {
