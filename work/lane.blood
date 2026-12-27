@@ -21,6 +21,8 @@ pub enum Job {
     /// Only for the lane that asks. It never opens a connection.
     Errand { errand: Errand }
     FindAgents
+    /// Writes the bytes of a cell, given as `0x` and hex, to a file.
+    Keep { raw: Vec<u8>, path: str }
     /// Only for the lane that draws.
     Paint { chore: Chore }
     Close
@@ -66,6 +68,7 @@ pub fn lane(id: u64, jobs: std.sync.Channel<Job>, out: std.sync.Channel<Note>) n
         Embedded.raise(id, 0)
         if job is .Close { seat.shut(); continue }
         if job is .Errand { errand } { provide { Stop.On(id), Way.Direct } { run_errand(id, errand, out) }; continue }
+        if job is .Keep { raw, path } { keep_bytes(id, raw, path, out); continue }
         if job is .FindAgents { send_news(out, id, .Agents { found: find_agents() }); continue }
         provide { Stop.On(id) } { seat.take(id, job, out) }
     }
@@ -207,6 +210,14 @@ priv fn Db.work(mut d: Db, id: u64, job: Job, out: std.sync.Channel<Note>) needs
         }
         _ => {}
     }
+}
+
+priv fn keep_bytes(id: u64, raw: Vec<u8>, path: str, out: std.sync.Channel<Note>) needs { std.sys.Fs } {
+    let b = from_hex(raw.view_of()) ?? raw.clone()
+    try {
+        std.sys.Fs.write_atomic(path, b.view_of())?
+        send_news(out, id, .Told { text: "${size_words(b.len())} saved", path: path.clone() })
+    } catch { std.sys.IoError { .. } => send_news(out, id, .Failed { to: .None, what: "Saving", fault: Fault { text: "The file could not be written", hint: path.clone() } }) }
 }
 
 /// Sends the shapes in rows ahead of the rows themselves, on their way to the thread that draws.

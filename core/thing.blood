@@ -31,6 +31,8 @@ pub struct Field {
     /// The database fills it in.
     auto: bool = false
     note: str = ""
+    /// The words it can hold, when the type has a list of them somewhere else.
+    choices: Vec<str> = []
 }
 
 @derive(Eq, Show)
@@ -87,11 +89,36 @@ pub fn Shape.bond_at(s: Shape, col: str) -> Option<Bond> {
     .None
 }
 
+/// The words in a type that lists them: `enum('a','b')`, `Enum8('a' = 1, 'b' = 2)`.
+pub fn type_choices(name: str) -> Vec<str> {
+    let low = std.text.ascii_lower_str(name).clone()
+    for w in ["nullable(", "lowcardinality("] { if low.starts_with(w) { return type_choices(name[w.len()..name.len()].clone()) } }
+    if !low.starts_with("enum(") && !low.starts_with("enum8(") && !low.starts_with("enum16(") { return [] }
+    let b: [u8] = name
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '\'' { i += 1; continue }
+        let word = std.bytes.Bytes.new()
+        i += 1
+        while i < b.len() {
+            if b[i] == '\\' && low.starts_with("enum8(") && i + 1 < b.len() { word.push_byte(b[i + 1]); i += 2; continue }
+            if b[i] == '\'' { if i + 1 < b.len() && b[i + 1] == '\'' { word.push_byte('\''); i += 2; continue }; break }
+            word.push_byte(b[i])
+            i += 1
+        }
+        i += 1
+        out.push(std.text.from_utf8_lossy(word.view_of()))
+    }
+    out
+}
+
 /// What a column of this type usually holds.
 pub fn kind_of_type(name: str) -> u8 {
     let t = std.text.ascii_lower_str(name).clone()
     for w in ["nullable(", "lowcardinality("] { if t.starts_with(w) { return kind_of_type(t[w.len()..].clone()) } }
     if t.ends_with("[]") || t.starts_with("array") || t.starts_with("map") || t.starts_with("struct") || t.starts_with("tuple") || t.starts_with("json") || t.starts_with("super") || t == "variant" || t == "object" { return JSON }
+    if t.ends_with("range") { return TEXT }
     if t.starts_with("bool") || t == "bit" || t == "tinyint(1)" { return BOOL }
     if t.starts_with("interval") { return TEXT }
     for w in ["int", "uint", "bigint", "smallint", "tinyint", "mediumint", "serial", "bigserial", "smallserial", "numeric", "bignumeric", "number", "decfloat", "fixed", "decimal", "dec", "float", "double", "real", "money", "smallmoney", "oid", "hugeint", "ubigint", "uinteger", "usmallint", "utinyint", "uhugeint", "varint", "counter", "year", "binary_float", "binary_double"] {

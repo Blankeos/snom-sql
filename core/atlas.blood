@@ -216,7 +216,7 @@ pub fn Rows.survey(mut r: Rows, e: Engine, first: u64) -> Vec<Atlas> {
     let maps: Vec<GeoCol> = []
     for col in 0..r.cols.len() {
         // Four maps are more than anybody looks at.
-        if maps.len() == 4 || !r.holds_shapes(e, col) { continue }
+        if maps.len() == 12 || !r.holds_shapes(e, col) { continue }
         let g = GeoCol { col }
         let a = Atlas { col }
         for row in 0..r.count() {

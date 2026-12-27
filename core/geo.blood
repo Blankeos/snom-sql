@@ -1016,7 +1016,7 @@ priv fn turned(t: f64) -> f64 {
 // ---- Which form is it? ----
 
 /// A type in small letters, without the schema it lives in: `postgis.geometry(Point,4326)` is `geometry(point,4326)`.
-priv fn bare_type(type_name: str) -> str {
+pub fn bare_type(type_name: str) -> str {
     let t = std.text.ascii_lower_str(type_name).replace("\"", "")
     let paren = t.find("(") ?? t.len()
     let dot = t[0..paren].rfind(".") ?? paren
@@ -1045,8 +1045,8 @@ pub fn geo_cell(e: Engine, type_name: str, kind: u8, raw: [u8]) -> Option<Geo> {
     let globe = known && bare_type(type_name).starts_with("geography")
     let c = raw[0]
     if kind == BYTES || c == '0' {
-        // The smallest shape is a point: five bytes and two numbers.
-        if raw.len() < 28 { return .None }
+        // The smallest shape is a point, five bytes and two numbers, or one with nothing in it where shapes are all there is.
+        if raw.len() < (if known { 18 } else { 28 }) { return .None }
         if from_hex(raw) is .Some(b) { return geo_bytes(e, known, globe, b) }
         return .None
     }
