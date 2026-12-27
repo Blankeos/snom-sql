@@ -109,6 +109,14 @@ def newer_off():
     assert "newer=" not in d.play("wait 3300", "idle", "say", open=[str(d.path), "--newer", at])[0] and not asked
 
 
+def map_file_opens():
+    """A map program's file is a database to open, not a backup to restore."""
+    d = Desk("mapfile")
+    path = d.path.rename(d.dir / "places.gpkg")
+    said = d.play("say", open=[str(path)])
+    assert "up=true" in said[0] and "copy=" not in said[0], said
+
+
 def edit_waits():
     d = Desk("waits")
     said = d.play(*NEW_NAME, "say", "key cmd+s", "wait 80", "say")
@@ -428,7 +436,7 @@ def try_one(case):
 
 
 cases = [edit_waits, edit_saves, edit_undone, delete_row, failed_batch, drop_asks, drop_agreed, wide_delete_asks, production_asks, read_only,
-         paging, mistakes, several, imports, backs_up, restores, plain_sql_is_no_backup, exports, exports_excel, excel_from_a_query, export_stops, structure, comes_back, keeps_no_password, asks_an_agent, switches, long_list, list_opens, list_taken, list_stays_away, closed_port, broken_file, shapes_index, newer_told, newer_quiet, newer_off]
+         paging, mistakes, several, imports, backs_up, restores, plain_sql_is_no_backup, exports, exports_excel, excel_from_a_query, export_stops, structure, comes_back, keeps_no_password, asks_an_agent, switches, long_list, list_opens, list_taken, list_stays_away, closed_port, broken_file, shapes_index, map_file_opens, newer_told, newer_quiet, newer_off]
 if len(sys.argv) > 1:
     cases = [c for c in cases if c.__name__ in sys.argv[1:]]
 with ThreadPoolExecutor(4) as pool:

@@ -79,7 +79,7 @@ priv fn read_whole(path: str) -> Option<str> needs { std.sys.Fs } {
 /// Opens a file that was dropped or chosen: a database, or text to run or import.
 priv fn take_file(mut a: App, path: str) needs { std.sys.Fs } {
     let low = std.text.ascii_lower_str(path).clone()
-    let opens = low.ends_with(".sqlite") || low.ends_with(".sqlite3") || low.ends_with(".db") || low.ends_with(".db3") || low.ends_with(".duckdb") || low.ends_with(".ddb") || low.ends_with(".csv") || low.ends_with(".tsv")
+    let opens = low.ends_with(".sqlite") || low.ends_with(".sqlite3") || low.ends_with(".db") || low.ends_with(".db3") || low.ends_with(".gpkg") || low.ends_with(".duckdb") || low.ends_with(".ddb") || low.ends_with(".csv") || low.ends_with(".tsv")
     // Anything else could be a backup, which shows from what is in it.
     if !opens && !(a.sheet is .Form { .. }) { a.need(.Peek { path: path.clone(), chosen: false }); return }
     open_text(mut a, path)
