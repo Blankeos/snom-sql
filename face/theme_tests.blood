@@ -46,9 +46,11 @@ test "a wrong theme file says what is wrong and where" {
 }
 
 test "a theme written as a file reads back the same" {
-    for t in themes() {
+    let all = themes()
+    all.push(Theme2 { id: "x", name: "Bare", round: 0.0, light: .Some(Side2 { background: 0xFFFFFF, text: 0x101010, accent: 0x204080, danger: .Some(0xAA0000) }) })
+    for t in all {
         let .Ok(back) = read_theme("copy.txt", write_theme(t, t.name)) else { assert false; return }
-        assert back.name == t.name && back.light == t.light && back.dark == t.dark
+        assert back.name == t.name && back.light == t.light && back.dark == t.dark && back.round == t.round
     }
 }
 
@@ -57,6 +59,9 @@ test "the themes of earlier versions find their successors" {
 }
 
 test "a folder of themes keeps the good ones and explains the others" {
-    let w = wardrobe_of("\u{1}a.txt\nbackground: #FFF\ntext: #000\naccent: #06C\n\u{1}b.txt\nbackground: red\n")
+    let w = wardrobe_of("\u{1}a.txt\nbackground: #FFF\ntext: #000\naccent: #06C\n\u{1}b.txt\nbackground: red\n", [])
     assert w.own.len() == 1 && w.bad.len() == 1 && w.bad[0].file == "b.txt"
+    // Half a change does not take the look away.
+    let later = wardrobe_of("\u{1}a.txt\nbackground: #F\n", w.own)
+    assert later.own == w.own && later.bad.len() == 1
 }

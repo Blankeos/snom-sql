@@ -87,11 +87,11 @@ pub fn read_theme(file: str, text: str) -> Result<Theme2, str> {
 
 /// A theme as a file, to start a new one from.
 pub fn write_theme(t: Theme2, name: str) -> str {
-    let out = "# A theme for snom-sql. Save the file and the app follows along.\n# Only background, text and accent are needed. More, if you like:\n# sidebar, number, string, time, keyword, good, warning, danger\n\nname: ${name}\n# square, small, usual or round\ncorners: usual\n"
+    let out = "# A theme for snom-sql. Save the file and the app follows along.\n# Only background, text and accent are needed. More, if you like:\n# sidebar, number, string, time, keyword, good, warning, danger\n\nname: ${name}\n# square, small, usual or round\ncorners: ${if t.round < 0.25 { "square" } else if t.round < 0.75 { "small" } else if t.round < 1.25 { "usual" } else { "round" }}\n"
     for x in [("light", t.light.clone()), ("dark", t.dark.clone())] {
         if x.1 is .Some(s) {
-            out.push("\n${x.0}\n  background: ${colour_word(s.background)}\n  sidebar: ${colour_word(s.sidebar ?? s.background)}\n  text: ${colour_word(s.text)}\n  accent: ${colour_word(s.accent)}\n")
-            for y in [("number", s.number), ("string", s.string), ("time", s.time), ("keyword", s.keyword)] { if y.1 is .Some(c) { out.push("  ${y.0}: ${colour_word(c)}\n") } }
+            out.push("\n${x.0}\n  background: ${colour_word(s.background)}\n  text: ${colour_word(s.text)}\n  accent: ${colour_word(s.accent)}\n")
+            for y in [("sidebar", s.sidebar), ("number", s.number), ("string", s.string), ("time", s.time), ("keyword", s.keyword), ("good", s.good), ("warning", s.warning), ("danger", s.danger)] { if y.1 is .Some(c) { out.push("  ${y.0}: ${colour_word(c)}\n") } }
         }
     }
     out
@@ -120,13 +120,13 @@ pub fn themes_text(folder: str) -> str needs { std.sys.Fs } {
     out
 }
 
-/// The same, read.
-pub fn wardrobe_of(text: str) -> Wardrobe {
+/// The same, read. A file that went wrong while it was being changed keeps the look it had in `before`.
+pub fn wardrobe_of(text: str, before: Vec<Theme2>) -> Wardrobe {
     let w = Wardrobe { text: text.clone() }
     for part in text.split("\u{1}") {
         if part.len() == 0 { continue }
         let .Some((file, body)) = cut_at(part, "\n") else { continue }
-        match read_theme(file, body) { .Ok(t) => w.own.push(t), .Err(why) => w.bad.push(BadTheme { file, why }) }
+        match read_theme(file, body) { .Ok(t) => w.own.push(t), .Err(why) => { for t in before { if t.file == file { w.own.push(t.clone()) } }; w.bad.push(BadTheme { file, why }) } }
     }
     w
 }

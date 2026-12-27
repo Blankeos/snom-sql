@@ -28,7 +28,7 @@ pub fn App.theme_now(a: App) -> str {
 pub fn App.wardrobe_in(mut a: App, text: str) {
     if text == a.wardrobe.text { return }
     let first = a.wardrobe.text.len() == 0 && a.now == 0
-    a.wardrobe = wardrobe_of(text)
+    a.wardrobe = wardrobe_of(text, a.wardrobe.own)
     a.need(.Shade)
     if !first && !a.wardrobe.bad.is_empty() { let b = a.wardrobe.bad[0].clone(); a.tell("${b.file}. ${b.why}", true) }
 }
