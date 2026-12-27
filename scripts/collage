@@ -99,7 +99,8 @@ page = (root / "art/collage/page.html").read_text()
 for name, text in fill.items():
     page = page.replace("{{" + name + "}}", text)
 (work / "page.html").write_text(page)
-shutil.copytree(root / "art/collage/logos", work / "logos")
+for folder in ("logos", "agents"):
+    shutil.copytree(root / "art/collage" / folder, work / folder)
 shutil.copy(root / "art/collage/ask.png", shots / "ask.png")
 tall = 380 + 16 + 440 + 16 + 366
 picture = work / "page.png"
