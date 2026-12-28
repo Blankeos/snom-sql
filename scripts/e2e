@@ -425,6 +425,106 @@ def broken_file():
     assert "up=true" in said[0] or "fault=" in said[0], said
 
 
+DIAGRAM = ["key cmd+k", "type diagram", "key enter", "idle"]
+
+
+def spots(d, *steps):
+    """Where the cards of the diagram are in the window, by the names of their tables."""
+    return {n: tuple(map(int, at.split(","))) for n, at in (x.split("=") for x in d.play(*DIAGRAM, *steps, "spots")[-1].split())}
+
+
+def diagram_opens():
+    d = Desk("diagram")
+    at = spots(d)
+    # A view has no keys, so it has no card.
+    assert set(at) == {"customers", "orders", "order_items", "products"}, d.said
+    said = d.play(*DIAGRAM, "say", "click %d,%d" % at["products"], "say", "key esc", "say", "key right", "say", "key cmd+enter", "idle", "say")
+    assert "tables=4 links=3" in said[0] and "picked=" not in said[0], said[0]
+    assert "picked=products" in said[1] and "picked=" not in said[2] and "picked=" in said[3], said
+    assert "tab=Diagram" not in said[4] and "total=" in said[4], said[4]
+    x, y = at["orders"]
+    said = d.play(*DIAGRAM, f"right {x},{y}", "wait 40", f"click {x + 60},{y + 45}", "idle", "say", "key ctrl+tab", "wait 40", "say")
+    assert "tab=orders" in said[0] and "tab=Diagram" in said[1], said
+
+
+def diagram_from_a_table():
+    """The menu of a table in the sidebar leads to its card."""
+    d = Desk("diagram-menu")
+    said = d.play("right 60,190", "wait 40", "shot menu", "click 110,265", "idle", "wait 40", "say")
+    assert "tab=Diagram" in said[0] and "picked=order_items" in said[0], said
+
+
+def diagram_remembers():
+    """A card stays where it was put, ⌘Z takes that back, and so does tidying up."""
+    d = Desk("diagram-drag", name="Shop")
+    here = lambda *steps, **k: d.play(*steps, open=[])
+    into = ["key enter", "idle", *DIAGRAM]
+    at = {n: tuple(map(int, p.split(","))) for n, p in (x.split("=") for x in here(*into, "spots")[-1].split())}
+    x, y = at["customers"]
+    grab = [f"down {x},{y}", f"move {x + 90},{y + 150}", f"move {x + 180},{y + 260}", f"up {x + 180},{y + 260}", "wait 60", f"click {x + 180},{y + 262}", "wait 40"]
+    said = here(*into, *grab, "say")
+    assert "picked=customers" in said[0] and "moved=true" in said[0], said
+    place = said[0].split(" card=")[1].split()[0]
+    notes = json.loads((d.home / "diagrams.json").read_text())
+    assert [m["table"].lstrip(".") for m in notes[0]["moved"]] == ["customers"], notes
+    # The tab comes back by itself the next time.
+    said = here("key enter", "idle", "key cmd+f", "type customers", "key enter", "idle", "say", "key cmd+z", "wait 40", "say")
+    assert f"card={place}" in said[0] and "moved=true" in said[0], said
+    # What can be taken back is only what was done since.
+    assert f"card={place}" in said[1], said
+    said = here("key enter", "idle", *grab[:4], "key cmd+f", "type customers", "key enter", "idle", "key cmd+k", "type diagram", "key esc", "wait 40", "say")
+    assert "tab=Diagram" in said[0], said
+    # A drag that Esc ends never happened.
+    before = here("key enter", "idle", "key cmd+f", "type orders", "key enter", "idle", "say", "spots")
+    x, y = {n: tuple(map(int, p.split(","))) for n, p in (q.split("=") for q in before[1].split())}["orders"]
+    after = here("key enter", "idle", "key cmd+f", "type orders", "key enter", "idle", f"down {x},{y}", f"move {x + 70},{y + 90}", "key esc", f"up {x + 70},{y + 90}", "wait 40", "say")
+    assert before[0].split(" card=")[1].split()[0] == after[0].split(" card=")[1].split()[0] and "moved=false" in after[0], (before[0], after)
+
+
+def diagram_narrows():
+    d = Desk("diagram-near")
+    with sqlite3.connect(d.path) as db:
+        db.executescript("create table wide (id integer primary key, %s, order_id integer references orders(id)); create table alone (id integer)" % ", ".join(f"c{i} text" for i in range(20)))
+    said = d.play(*DIAGRAM, "say", "key cmd+f", "type customers", "key enter", "idle", "type 1", "idle", "say", "type 2", "idle", "say", "key esc", "idle", "say",
+                  "key cmd+f", "type wide", "key enter", "idle", "key space", "idle", "say", "key space", "idle", "say")
+    assert "tables=6 links=4" in said[0], said[0]
+    assert "tables=2 links=1" in said[1] and "steps=1" in said[1], said[1]
+    assert "tables=4" in said[2] and "steps=2" in said[2], said[2]
+    assert "tables=6 links=4" in said[3] and "steps=0" in said[3] and "picked=customers" in said[3], said[3]
+    assert "picked=wide open=true" in said[4] and "picked=wide open=false" in said[5], said[4:]
+
+
+def diagram_moves():
+    d = Desk("diagram-move")
+    zoom = lambda line: int(line.split("zoom=")[1].split()[0])
+    middle = lambda line: tuple(map(int, line.split("middle=")[1].split()[0].split(",")))
+    said = d.play(*DIAGRAM, "say", "type +", "idle", "say", "type 0", "idle", "say", "roll 700,300 0,60", "say", "drag 1100,600 1000,560", "wait 40", "say", "pinch 700,300 1.5", "say", "key shift+down", "idle", "say")
+    assert zoom(said[1]) > zoom(said[0]) == zoom(said[2]), said
+    assert middle(said[3])[1] > middle(said[2])[1] and zoom(said[3]) == zoom(said[2]), said[3]
+    assert middle(said[4])[0] > middle(said[3])[0], said[4]
+    assert zoom(said[5]) > zoom(said[4]) and middle(said[6])[1] > middle(said[5])[1], said[5:]
+
+
+def diagram_leaves():
+    """The diagram as files and as text."""
+    d = Desk("diagram-out")
+    menu = lambda n: ["click 1158,740", "wait 40", f"click 1040,{655 + 29 * n}", "idle", "wait 400"]
+    said = d.play(*DIAGRAM, *menu(0), "say", *menu(1), "say", *menu(2), "say", "key cmd+t", "key cmd+v", "wait 40", "say")
+    svg = xml.fromstring(next(d.home.glob("*diagram.svg")).read_text())
+    words = {t.text for t in svg.iter("{http://www.w3.org/2000/svg}text")}
+    assert {"customers", "order_items", "product_id"} <= words, words
+    png = next(d.home.glob("*diagram.png")).read_bytes()
+    assert png[:8] == b"\x89PNG\r\n\x1a\n" and struct.unpack(">2I", png[16:24])[0] > 800, png[:30]
+    assert "erDiagram" in said[3] and "||--o{" in said[3], said[3]
+
+
+def diagram_follows():
+    """A table that is made or dropped shows up, or goes, without opening the diagram again."""
+    said = Desk("diagram-new").play(*DIAGRAM, "say", *run("create table notes (id integer primary key, order_id integer references orders(id))"), "key ctrl+shift+tab", "idle", "wait 60", "say")
+    assert "tables=4 links=3" in said[0], said
+    assert any("tables=5 links=4" in s for s in said[1:]), said
+
+
 def try_one(case):
     try:
         case()
@@ -435,7 +535,7 @@ def try_one(case):
         return f"FAIL {case.__name__}: {type(e).__name__} {e}"
 
 
-cases = [edit_waits, edit_saves, edit_undone, delete_row, failed_batch, drop_asks, drop_agreed, wide_delete_asks, production_asks, read_only,
+cases = [diagram_opens, diagram_from_a_table, diagram_remembers, diagram_narrows, diagram_moves, diagram_leaves, diagram_follows, edit_waits, edit_saves, edit_undone, delete_row, failed_batch, drop_asks, drop_agreed, wide_delete_asks, production_asks, read_only,
          paging, mistakes, several, imports, backs_up, restores, plain_sql_is_no_backup, exports, exports_excel, excel_from_a_query, export_stops, structure, comes_back, keeps_no_password, asks_an_agent, switches, long_list, list_opens, list_taken, list_stays_away, closed_port, broken_file, shapes_index, map_file_opens, newer_told, newer_quiet, newer_off]
 if len(sys.argv) > 1:
     cases = [c for c in cases if c.__name__ in sys.argv[1:]]
