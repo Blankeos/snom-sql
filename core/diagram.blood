@@ -123,7 +123,7 @@ pub fn Card.port_span(c: Card, cols: Vec<u64>) -> (f64, f64) {
 
 /// Whether an engine says which tables point at which.
 pub fn Engine.has_bonds(e: Engine) -> bool {
-    match e { .Postgres | .Cockroach | .Greengage | .MySql | .MariaDb | .TiDb | .Sqlite | .LibSql | .DuckDb | .SqlServer | .Oracle | .Firebird | .Snowflake | .BigQuery => true, _ => false }
+    match e { .Postgres | .Cockroach | .Greengage | .MySql | .MariaDb | .TiDb | .Sqlite | .LibSql | .D1 | .DuckDb | .SqlServer | .Oracle | .Firebird | .Snowflake | .BigQuery => true, _ => false }
 }
 
 /// Why there is nothing to draw, for an engine that has or tells no foreign keys.

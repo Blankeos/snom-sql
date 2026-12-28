@@ -226,7 +226,7 @@ test "near tables by the number of steps" {
 
 test "an engine without foreign keys says so, by its name" {
     for e in [Engine.ClickHouse, .Trino, .Redshift, .Mongo] { assert !e.has_bonds() && e.no_bonds().contains("foreign key") }
-    for e in [Engine.Postgres, .MySql, .Sqlite, .SqlServer, .Oracle] { assert e.has_bonds() }
+    for e in [Engine.Postgres, .MySql, .Sqlite, .D1, .SqlServer, .Oracle] { assert e.has_bonds() }
 }
 
 test "a card held over another still shows its links" {
