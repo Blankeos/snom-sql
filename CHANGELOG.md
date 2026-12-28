@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.0
+
+Your whole schema in one picture, Cloudflare D1, and big results that stay smooth.
+
+- **Diagram.** Every table and the keys between them, laid out for you. Drag cards, show only what is near a table, export PNG, SVG or Mermaid. 2,000 tables stay smooth. It is in `⌘K`, and in the menu of a table
+- **Cloudflare D1.** Database number 24. Paste an account and token, or drop a Wrangler project to open its local database
+- **Find columns.** `⌘K` finds any column, says which tables have it, and takes you there
+- **Large results.** 1,000,000 rows by 100 columns scroll in under 4 ms a frame on an Apple M6
+
+Fixed:
+
+- `⌃Tab` changes tabs from the rows of a table too
+- Binary and map cells can be edited where SQLite is older than 3.41
+
+Good to know:
+
+- D1 was tried with Cloudflare's own local engine and a stand-in for its API, not yet with the hosted service
+- Memory is the limit for large results: from about 200 million cells, or 3 GB, scrolling can stutter. [All the numbers](https://github.com/Blankeos/snom-sql/blob/main/docs/design.md#speed)
+- [What was tried, database by database](https://github.com/Blankeos/snom-sql/blob/main/docs/databases.md)
+
+Update with `brew upgrade --cask snom-sql`. It is still not notarized by Apple, so macOS asks once more after an update: open **System Settings > Privacy & Security** and click **Open Anyway**.
+
 ## 0.2.0
 
 Your data on a map, whole databases in a file, and suggestions that finish the join for you.
