@@ -2,11 +2,11 @@
 
 # snom-sql
 
-A small, quick database app for the Mac. One window for 23 databases, usable without a mouse, free and offline: no account, no telemetry, no paid tier. Written in [Blood](https://github.com/anomalyco/blood), window and wire protocols included.
+A small, quick database app for the Mac. One window for 24 databases, usable without a mouse, free and offline: no account, no telemetry, no paid tier. Written in [Blood](https://github.com/anomalyco/blood), window and wire protocols included.
 
 ![Logos of 23 databases, districts on a map coloured by a column, a JSON value folded open, a query rewritten by an AI for you to accept (Claude Code, Codex, OpenCode or any ACP agent), six themes, a 5.5 MB download, free](docs/pictures/features.webp)
 
-**Works with 23 databases:** PostgreSQL, MySQL, SQLite, MongoDB, SQL Server, MariaDB, Redis, ClickHouse, DuckDB, Oracle, Snowflake, BigQuery, DynamoDB, Amazon Redshift, Cassandra, Turso (libSQL), CockroachDB, ScyllaDB, Trino, TiDB, SurrealDB, Firebird, Greengage. [How well each was tried](docs/databases.md).
+**Works with 24 databases:** PostgreSQL, MySQL, SQLite, MongoDB, SQL Server, MariaDB, Redis, ClickHouse, DuckDB, Oracle, Snowflake, BigQuery, DynamoDB, Amazon Redshift, Cassandra, Turso (libSQL), Cloudflare D1, CockroachDB, ScyllaDB, Trino, TiDB, SurrealDB, Firebird, Greengage. [How well each was tried](docs/databases.md).
 
 ## Install
 
