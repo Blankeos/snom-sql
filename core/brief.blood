@@ -33,6 +33,7 @@ pub fn tongue(e: Engine) -> str {
         .Dynamo => "PartiQL as DynamoDB takes it"
         .Tds => "T-SQL"
         .Big => "GoogleSQL"
+        .D1 => "SQLite SQL as Cloudflare D1 takes it, without BEGIN, COMMIT or ATTACH"
         .Oracle => "Oracle SQL, without a slash at the end"
         _ => "${e.name()} SQL"
     }

@@ -46,6 +46,8 @@ pub struct HelperForm { helper: Helper, key: str = "", keep: bool = true, show: 
 
 /// The kind and version of a database, and nothing else of its greeting.
 pub fn server_word(e: Engine, greeting: str) -> str {
+    // Its greeting has a name in it and no version.
+    if e is .D1 { return e.name() }
     let b: [u8] = greeting
     let i: u64 = 0
     while i < b.len {
