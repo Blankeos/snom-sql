@@ -52,7 +52,7 @@ The package runs on systems as old as the one it is built on. The Linux workflow
 
 ## Windows
 
-Blood 0.0.25 can build windowed programs for Windows on x86_64, marked experimental. All of the app's Blood code compiles for it, checked from a Mac with `blood build --target x86_64-pc-windows-msvc --emit ir`. Nothing has run on Windows. Missing:
+Blood 0.0.26 can build windowed programs for Windows on x86_64, marked experimental. All of the app's Blood code compiles for it, checked from a Mac with `blood build --target x86_64-pc-windows-msvc --emit ir`. Nothing has run on Windows. Missing:
 
 - A `windows/` folder beside `linux/`, behind the same functions: menu and dialogs, Credential Manager, TLS through Schannel, starting `ssh` and other tools, opening links.
 - `unix/` without POSIX threads, `fork` and `dlopen`, and SQLite and zlib to link with.

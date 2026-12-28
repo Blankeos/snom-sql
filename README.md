@@ -44,7 +44,7 @@ Or [download the app](https://github.com/Blankeos/snom-sql/releases/latest/downl
 
 ## Build it yourself
 
-Needs [Blood](https://github.com/anomalyco/blood) 0.0.25, and [a few more things on Linux](docs/platforms.md#building). An app you build on your own Mac opens without the warning.
+Needs [Blood](https://github.com/anomalyco/blood) 0.0.26, and [a few more things on Linux](docs/platforms.md#building). An app you build on your own Mac opens without the warning.
 
 ```sh
 blood pkg fetch                # once
