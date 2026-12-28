@@ -437,6 +437,7 @@ pub fn is_char(ch: u32, c: u8) -> bool { ch == c.to_u32() }
 /// Keys the grid leaves to the rest of the window.
 priv fn grid_leaves(key: ui.KeyIn, m: ui.Mods) -> bool {
     match key {
+        .Tab => m.ctrl
         .Escape | .F { .. } | .Hotkey { .. } => true
         .Char { ch } => if m.cmd { !(is_char(ch, 'c') || is_char(ch, 'v') || is_char(ch, 'a') || is_char(ch, 'z')) || m.shift } else { !m.ctrl }
         _ => false

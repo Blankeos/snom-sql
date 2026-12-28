@@ -706,6 +706,28 @@ def d1_tools():
     assert "ask=" in said[1] and "customer_id" in log and "SQLite" in log and "0123456789abcdef" not in log and "pretend-token" not in log, said
 
 
+def tabs_turn():
+    """⌃Tab goes to the next tab from the rows of a table too, and Tab alone to the next cell."""
+    said = Desk("tabs").play(*table("orders"), *table("customers"), "say", *keys("tab"), "say", *keys("ctrl+shift+tab"), "wait 40", "say", *keys("ctrl+tab"), "wait 40", "say")
+    assert ["tab=" + x.split("tab=")[1].split()[0] for x in said] == ["tab=customers", "tab=customers", "tab=orders", "tab=customers"] and "at=0,1" in said[1] and "at=0,1" in said[3], said
+
+
+def d1_draws_and_finds():
+    """A diagram and the columns of a D1 database, on the hosted API and in Wrangler's own file, each with a few questions and without Cloudflare's tables."""
+    s = cloud()
+    d = Desk("d1_together")
+    before = len(s.calls)
+    said = d.play(*DIAGRAM, "say", "key cmd+f", "type orders", "key enter", "idle", "say", "key cmd+k", "wait 80", "type customer_id", "idle", "say", "key esc", "key esc", "key cmd+k", "type customers", "key enter", "idle", "say", "key ctrl+shift+tab", "wait 40", "say", open=[s.url()])
+    assert "tables=4 links=3" in said[0] and "picked=orders" in said[1], said
+    assert "customer_id" in said[2], said[2]
+    assert "tab=customers" in said[3] and "tab=Diagram" in said[4], said
+    assert len(s.calls) - before < 25, [c[2][:90] for c in s.calls[before:]]
+    with sqlite3.connect(d.path) as db:
+        db.execute("create table _cf_KV (secret_column text)")
+    said = d.play(*DIAGRAM, "say", "key cmd+k", "wait 80", "type secret_col", "idle", "say")
+    assert "tables=4 links=3" in said[0] and "secret_column" not in said[1], said
+
+
 def d1_project():
     """The file is found the way Wrangler names it, from what wrangler.toml says, a folder further down."""
     d = Desk("d1_project")
@@ -741,7 +763,7 @@ cases = [diagram_opens, diagram_from_a_table, diagram_remembers, diagram_narrows
          failed_batch, drop_asks, drop_agreed, wide_delete_asks, production_asks, read_only, paging, mistakes, several, imports, backs_up, restores, plain_sql_is_no_backup, exports,
          exports_excel, excel_from_a_query, export_stops, structure, comes_back, keeps_no_password, asks_an_agent, switches, long_list, list_opens, list_taken, list_stays_away, closed_port,
          broken_file, shapes_index, map_file_opens, newer_told, newer_quiet, newer_off, d1_browses, d1_saves, d1_saves_all_or_none, d1_read_only, d1_reader, d1_big_numbers, d1_chooses,
-         d1_refusals, d1_copies, d1_tools, d1_project, finds_columns, groups_columns, types_columns, columns_stay_fresh]
+         d1_refusals, d1_copies, d1_tools, tabs_turn, d1_draws_and_finds, d1_project, finds_columns, groups_columns, types_columns, columns_stay_fresh]
 if len(sys.argv) > 1:
     cases = [c for c in cases if c.__name__ in sys.argv[1:]]
 with ThreadPoolExecutor(4) as pool:
