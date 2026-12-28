@@ -250,6 +250,7 @@ priv fn editor_leaves(key: ui.KeyIn, m: ui.Mods, hinting: bool, vim: bool) -> bo
         .F { .. } | .Hotkey { .. } => true
         .Escape => !(hinting || vim)
         .Enter => m.cmd
+        .Tab => m.ctrl
         .Char { ch } => if m.cmd { !(is_char(ch, 'a') || is_char(ch, 'c') || is_char(ch, 'x') || is_char(ch, 'v') || is_char(ch, 'z') || is_char(ch, '/') || is_char(ch, 'f') || is_char(ch, 'g')) } else { !m.ctrl }
         _ => false
     }
