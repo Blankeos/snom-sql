@@ -1,7 +1,7 @@
 name: Install check
 
 # Installs the published cask on a clean Mac, the way the README says to,
-# then removes it. Start it by hand after a release.
+# then removes it. A second Mac upgrades from the version before. Start it by hand after a release.
 on: workflow_dispatch
 
 permissions:
@@ -30,3 +30,37 @@ jobs:
         run: |
           brew uninstall --cask --zap snom-sql
           [ ! -e /Applications/snom-sql.app ]
+
+  upgrade:
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - name: Install the version before
+        run: |
+          set -euo pipefail
+          brew tap blankeos/tap
+          cd "$(brew --repository blankeos/tap)"
+          before=$(git log -2 --format=%H -- Casks/snom-sql.rb | tail -1)
+          git checkout --quiet "$before" -- Casks/snom-sql.rb
+          brew install --cask blankeos/tap/snom-sql
+          git checkout --quiet HEAD -- Casks/snom-sql.rb
+          mkdir -p ~/Library/Application\ Support/snom-sql
+          echo '{"kept":true}' > ~/Library/Application\ Support/snom-sql/upgrade-check.json
+      - name: Upgrade
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          app=/Applications/snom-sql.app
+          version() { /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$app/Contents/Info.plist"; }
+          old=$(version)
+          brew upgrade --cask blankeos/tap/snom-sql
+          new=$(version)
+          latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          echo "from $old to $new, latest release $latest"
+          [ "$old" != "$new" ]
+          [ "v$new" = "$latest" ]
+          codesign --verify --deep --strict "$app"
+          grep -q kept ~/Library/Application\ Support/snom-sql/upgrade-check.json
