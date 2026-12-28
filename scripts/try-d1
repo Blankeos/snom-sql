@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Tries Cloudflare's hosted D1, which nothing else here does.
+
+    CLOUDFLARE_ACCOUNT_ID=… CLOUDFLARE_API_TOKEN=… scripts/try-d1
+
+The token needs D1: Edit for that account. Three databases with new names are made, tried and deleted again, and no other is
+opened. Make a token just for this and delete it afterwards: programs on this Mac can see it while this runs. Set
+CLOUDFLARE_READ_TOKEN too, one with D1: Read, to see that it can look and not touch."""
+import json, os, pathlib, re, secrets, subprocess, sys, urllib.error, urllib.request
+
+root = pathlib.Path(__file__).resolve().parent.parent
+binary = os.environ.get("SNOM_BIN", str(root / "build/dev"))
+try:
+    account, token = os.environ["CLOUDFLARE_ACCOUNT_ID"], os.environ["CLOUDFLARE_API_TOKEN"]
+except KeyError as e:
+    sys.exit(f"{e.args[0]} is not set.\n\n{__doc__}")
+reader = os.environ.get("CLOUDFLARE_READ_TOKEN", "")
+api = os.environ.get("SNOM_D1_API", "https://api.cloudflare.com/client/v4")
+place = api.split("/")[2]
+end = "" if api.startswith("https") else "?sslmode=disable"
+
+
+def call(method, path="", body=None):
+    q = urllib.request.Request(f"{api}/accounts/{account}/d1/database{path}", json.dumps(body).encode() if body else None,
+                               {"Authorization": f"Bearer {token}", "Content-Type": "application/json", "User-Agent": "snom-sql"}, method=method)
+    try:
+        return json.load(urllib.request.urlopen(q, timeout=60))["result"]
+    except urllib.error.HTTPError as e:
+        raise SystemExit(f"{method} {path or 'databases'}: {e.code} {e.read()[:400].decode(errors='replace')}")
+
+
+def run(*command, **env):
+    done = subprocess.run([str(c) for c in command], capture_output=True, text=True, env={**os.environ, **env}, timeout=900)
+    said = done.stdout + done.stderr
+    for secret in filter(None, (token, reader)):
+        said = said.replace(secret, "…")
+    return done.returncode, said.strip()
+
+
+url = lambda base, key=token: f"d1://{account}:{key}@{place}/{base}{end}"
+made, bad = {}, 0
+
+
+def tell(name, good, said):
+    global bad
+    bad += not good
+    print(f"{'ok  ' if good else 'BAD '} {name}\n     " + said.replace("\n", "\n     "), flush=True)
+
+
+try:
+    for key in ("probe", "shop", "logs"):
+        name = f"snom-try-{key}-{secrets.token_hex(4)}"
+        made[key] = call("POST", body={"name": name})["uuid"]
+        print(f"made {name}", flush=True)
+    code, said = run(binary, "--probe", url(made["probe"]))
+    tell("probe", code == 0, said)
+    code, said = run(root / "scripts/try-copies", "d1", SNOM_D1=url(made["shop"]), SNOM_D1_OTHER=made["logs"], SNOM_D1_API=api)
+    tell("back up and restore", code == 0, said)
+    code, said = run(binary, "--query", url(made["shop"], "not-a-token"), "select 1")
+    tell("a wrong token is refused", "token" in said, said)
+    code, said = run(binary, "--query", url("00000000-0000-4000-8000-000000000000"), "select 1")
+    tell("a database that is not there", "no such database" in said, said)
+    if reader:
+        code, said = run(binary, "--query", url(made["shop"], reader), "select count(*) from people")
+        tell("the reading token reads", code == 0, said)
+        code, said = run(binary, "--query", url(made["shop"], reader), "create table no(a)")
+        left = call("POST", f"/{made['shop']}/raw", {"sql": "select count(*) from sqlite_master where name = 'no'"})
+        tell("the reading token cannot write", left[0]["results"]["rows"] == [[0]] and "token" in said, said)
+finally:
+    for base in made.values():
+        call("DELETE", f"/{base}")
+    print(f"deleted {len(made)} databases")
+sys.exit(1 if bad else 0)
