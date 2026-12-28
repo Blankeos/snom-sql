@@ -187,11 +187,15 @@ static BOOL drop_do(id self, SEL _cmd, id<NSDraggingInfo> info) {
 void snom_drop_setup(void) {
     NSView *view = window().contentView;
     if (!view) return;
-    Class cls = object_getClass(view);
+    // The view is a plain one, which has these already and refuses. So this one view gets a class of its own, which answers them.
+    Class cls = objc_allocateClassPair(object_getClass(view), "SnomDropView", 0);
+    if (!cls) return;
     class_addMethod(cls, @selector(draggingEntered:), (IMP)drop_on, "Q@:@");
     class_addMethod(cls, @selector(draggingUpdated:), (IMP)drop_on, "Q@:@");
     class_addMethod(cls, @selector(prepareForDragOperation:), (IMP)drop_yes, "c@:@");
     class_addMethod(cls, @selector(performDragOperation:), (IMP)drop_do, "c@:@");
+    objc_registerClassPair(cls);
+    object_setClass(view, cls);
     [view registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
 }
 
