@@ -1,0 +1,137 @@
+/// The columns and keys of every table at once, for the diagram: three questions for the whole database, where asking
+/// table by table would be thousands.
+namespace snom
+
+/// Three questions. Columns answer with (schema, table, column, type, nullable), keys with (schema, table, index,
+/// column, primary), in the order of their columns, and only those that no two rows can share. Links answer with
+/// (schema, table, name, column, to schema, to table, to column).
+priv fn Db.plan_words(d: Db) -> Option<(str, str, str)> {
+    let speech = d.engine.traits().speech
+    match speech {
+        .Pg => {
+            let v = d.pg[0].major()
+            // The parts of a partitioned table have its columns and keys, and would only repeat it.
+            let own = "c.relkind IN ('r','p','f')${if v < 10 { "" } else { " AND NOT c.relispartition" }} AND n.nspname NOT IN ('pg_catalog','information_schema','pg_toast','crdb_internal','pg_extension','gp_toolkit','pg_internal') AND n.nspname NOT LIKE 'pg_temp%' AND n.nspname NOT LIKE 'pg_toast_temp%'"
+            let from = "pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace"
+            .Some((
+                "SELECT n.nspname, c.relname, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), CASE WHEN a.attnotnull THEN 0 ELSE 1 END FROM ${from} JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid WHERE ${own} AND a.attnum > 0 AND NOT a.attisdropped ORDER BY 1, 2, a.attnum",
+                "SELECT n.nspname, c.relname, i.indexrelid::text, a.attname, CASE WHEN i.indisprimary THEN 1 ELSE 0 END FROM ${from} JOIN pg_catalog.pg_index i ON i.indrelid = c.oid CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY k(n, ord) JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.n WHERE ${own} AND i.indisunique AND i.indpred IS NULL AND i.indexprs IS NULL AND k.ord <= i.${if v < 11 { "indnatts" } else { "indnkeyatts" }} ORDER BY 1, 2, 3, k.ord",
+                "SELECT n.nspname, c.relname, f.conname, a.attname, m.nspname, r.relname, b.attname FROM ${from} JOIN pg_catalog.pg_constraint f ON f.conrelid = c.oid AND f.contype = 'f' CROSS JOIN LATERAL unnest(f.conkey) WITH ORDINALITY k(n, ord) JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.n JOIN pg_catalog.pg_class r ON r.oid = f.confrelid JOIN pg_catalog.pg_namespace m ON m.oid = r.relnamespace JOIN pg_catalog.pg_attribute b ON b.attrelid = r.oid AND b.attnum = f.confkey[k.ord] WHERE ${own} ORDER BY 1, 2, 3, 5, 6, k.ord"
+            ))
+        }
+        .MySql => {
+            // With a database picked, its tables go without its name, as they do in the list.
+            let own = "CASE WHEN database() IS NULL THEN table_schema NOT IN ('mysql', 'sys', 'information_schema', 'performance_schema', 'INFORMATION_SCHEMA', 'PERFORMANCE_SCHEMA', 'METRICS_SCHEMA') ELSE table_schema = database() END"
+            let home = "CASE WHEN database() IS NULL THEN table_schema ELSE '' END"
+            .Some((
+                "SELECT ${home}, table_name, column_name, column_type, CASE WHEN is_nullable = 'YES' THEN 1 ELSE 0 END FROM information_schema.columns WHERE ${own} ORDER BY table_schema, table_name, ordinal_position",
+                "SELECT ${home}, table_name, index_name, column_name, CASE WHEN index_name = 'PRIMARY' THEN 1 ELSE 0 END FROM information_schema.statistics WHERE non_unique = 0 AND ${own} ORDER BY table_schema, table_name, index_name, seq_in_index",
+                "SELECT ${home}, table_name, constraint_name, column_name, CASE WHEN referenced_table_schema = database() THEN '' ELSE referenced_table_schema END, referenced_table_name, referenced_column_name FROM information_schema.key_column_usage WHERE referenced_table_name IS NOT NULL AND ${own} ORDER BY table_schema, table_name, constraint_name, ordinal_position"
+            ))
+        }
+        .Sqlite | .Hrana => {
+            let own = "sqlite_master m WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' AND m.name NOT LIKE 'libsql_%' AND m.name NOT LIKE '_litestream_%'"
+            .Some((
+                "SELECT '', m.name, c.name, c.type, CASE WHEN c.\"notnull\" = 0 AND c.pk = 0 THEN 1 ELSE 0 END FROM ${own.replace(" m WHERE", " m, pragma_table_xinfo(m.name) c WHERE")} AND c.hidden <> 1 ORDER BY m.name, c.cid",
+                // The key of the row's own number has no index, so keys are asked of the columns.
+                "SELECT '', m.name, '', c.name, 1, c.pk FROM ${own.replace(" m WHERE", " m, pragma_table_info(m.name) c WHERE")} AND c.pk > 0 UNION ALL SELECT '', m.name, l.name, i.name, 0, i.seqno FROM ${own.replace(" m WHERE", " m, pragma_index_list(m.name) l, pragma_index_info(l.name) i WHERE")} AND l.\"unique\" = 1 AND l.partial = 0 AND l.origin <> 'pk' ORDER BY 2, 3, 6",
+                "SELECT '', m.name, f.id, f.\"from\", '', f.\"table\", coalesce(f.\"to\", (SELECT p.name FROM pragma_table_info(f.\"table\") p WHERE p.pk = f.seq + 1)) FROM ${own.replace(" m WHERE", " m, pragma_foreign_key_list(m.name) f WHERE")} ORDER BY m.name, f.id, f.seq"
+            ))
+        }
+        .Tds => {
+            let size = "CASE WHEN ty.is_user_defined = 1 THEN '' WHEN ty.name IN ('varchar', 'char', 'varbinary', 'binary') THEN CASE c.max_length WHEN -1 THEN '(max)' ELSE '(' + CAST(c.max_length AS varchar(10)) + ')' END WHEN ty.name IN ('nvarchar', 'nchar') THEN CASE c.max_length WHEN -1 THEN '(max)' ELSE '(' + CAST(c.max_length / 2 AS varchar(10)) + ')' END WHEN ty.name IN ('decimal', 'numeric') THEN '(' + CAST(c.precision AS varchar(10)) + ',' + CAST(c.scale AS varchar(10)) + ')' WHEN ty.name IN ('time', 'datetime2', 'datetimeoffset') AND c.scale <> 7 THEN '(' + CAST(c.scale AS varchar(10)) + ')' ELSE '' END"
+            let from = "sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id"
+            let own = "o.type = 'U' AND o.is_ms_shipped = 0"
+            .Some((
+                "SELECT s.name, o.name, c.name, ty.name + ${size}, CASE WHEN c.is_nullable = 1 THEN 1 ELSE 0 END FROM ${from} JOIN sys.columns c ON c.object_id = o.object_id JOIN sys.types ty ON ty.user_type_id = c.user_type_id WHERE ${own} ORDER BY s.name, o.name, c.column_id",
+                "SELECT s.name, o.name, i.name, c.name, CASE WHEN i.is_primary_key = 1 THEN 1 ELSE 0 END FROM ${from} JOIN sys.indexes i ON i.object_id = o.object_id JOIN sys.index_columns k ON k.object_id = i.object_id AND k.index_id = i.index_id JOIN sys.columns c ON c.object_id = k.object_id AND c.column_id = k.column_id WHERE ${own} AND i.is_unique = 1 AND i.has_filter = 0 AND k.is_included_column = 0 ORDER BY s.name, o.name, i.name, k.key_ordinal",
+                "SELECT s.name, o.name, object_name(k.constraint_object_id), here.name, object_schema_name(k.referenced_object_id), object_name(k.referenced_object_id), there.name FROM ${from} JOIN sys.foreign_key_columns k ON k.parent_object_id = o.object_id JOIN sys.columns here ON here.object_id = k.parent_object_id AND here.column_id = k.parent_column_id JOIN sys.columns there ON there.object_id = k.referenced_object_id AND there.column_id = k.referenced_column_id WHERE ${own} ORDER BY s.name, o.name, k.constraint_object_id, k.constraint_column_id"
+            ))
+        }
+        .Oracle => {
+            let own = "c.owner IN (SELECT username FROM all_users WHERE oracle_maintained = 'N')"
+            .Some((
+                "SELECT c.owner, c.table_name, c.column_name, ${ORA_TYPE}, CASE WHEN c.nullable = 'Y' THEN 1 ELSE 0 END FROM all_tab_cols c JOIN all_tables t ON t.owner = c.owner AND t.table_name = c.table_name WHERE ${own} AND c.hidden_column = 'NO' ORDER BY c.owner, c.table_name, c.column_id",
+                "SELECT c.owner, c.table_name, c.constraint_name, k.column_name, CASE WHEN c.constraint_type = 'P' THEN 1 ELSE 0 END FROM all_constraints c JOIN all_cons_columns k ON k.owner = c.owner AND k.constraint_name = c.constraint_name WHERE ${own} AND c.constraint_type IN ('P', 'U') ORDER BY c.owner, c.table_name, c.constraint_name, k.position",
+                "SELECT c.owner, c.table_name, c.constraint_name, a.column_name, b.owner, b.table_name, b.column_name FROM all_constraints c JOIN all_cons_columns a ON a.owner = c.owner AND a.constraint_name = c.constraint_name JOIN all_cons_columns b ON b.owner = c.r_owner AND b.constraint_name = c.r_constraint_name AND b.position = a.position WHERE ${own} AND c.constraint_type = 'R' ORDER BY c.owner, c.table_name, c.constraint_name, a.position"
+            ))
+        }
+        .Fire => {
+            let own = "r.rdb$$view_blr IS NULL AND coalesce(r.rdb$$system_flag, 0) = 0"
+            .Some((
+                "SELECT '', trim(r.rdb$$relation_name), trim(c.rdb$$field_name), ${FIRE_TYPE}, CASE WHEN coalesce(c.rdb$$null_flag, f.rdb$$null_flag, 0) = 0 THEN 1 ELSE 0 END FROM rdb$$relations r JOIN rdb$$relation_fields c ON c.rdb$$relation_name = r.rdb$$relation_name JOIN rdb$$fields f ON f.rdb$$field_name = c.rdb$$field_source WHERE ${own} ORDER BY 2, c.rdb$$field_position",
+                "SELECT '', trim(r.rdb$$relation_name), trim(i.rdb$$index_name), trim(g.rdb$$field_name), CASE WHEN k.rdb$$constraint_type = 'PRIMARY KEY' THEN 1 ELSE 0 END FROM rdb$$relations r JOIN rdb$$indices i ON i.rdb$$relation_name = r.rdb$$relation_name JOIN rdb$$index_segments g ON g.rdb$$index_name = i.rdb$$index_name LEFT JOIN rdb$$relation_constraints k ON k.rdb$$index_name = i.rdb$$index_name WHERE ${own} AND i.rdb$$unique_flag = 1 ORDER BY 2, 3, g.rdb$$field_position",
+                "SELECT '', trim(r.rdb$$relation_name), trim(c.rdb$$constraint_name), trim(a.rdb$$field_name), '', trim(u.rdb$$relation_name), trim(b.rdb$$field_name) FROM rdb$$relations r JOIN rdb$$relation_constraints c ON c.rdb$$relation_name = r.rdb$$relation_name JOIN rdb$$ref_constraints x ON x.rdb$$constraint_name = c.rdb$$constraint_name JOIN rdb$$relation_constraints u ON u.rdb$$constraint_name = x.rdb$$const_name_uq JOIN rdb$$index_segments a ON a.rdb$$index_name = c.rdb$$index_name JOIN rdb$$index_segments b ON b.rdb$$index_name = u.rdb$$index_name AND b.rdb$$field_position = a.rdb$$field_position WHERE ${own} ORDER BY 2, 3, a.rdb$$field_position"
+            ))
+        }
+        .Duck => {
+            let own = "database_name = current_database()"
+            .Some((
+                "SELECT c.schema_name, c.table_name, c.column_name, c.data_type, CASE WHEN c.is_nullable THEN 1 ELSE 0 END FROM duckdb_columns() c WHERE c.${own} AND NOT c.internal ORDER BY 1, 2, c.column_index",
+                "SELECT schema_name, table_name, constraint_index, unnest(constraint_column_names), CASE WHEN constraint_type = 'PRIMARY KEY' THEN 1 ELSE 0 END FROM duckdb_constraints() WHERE ${own} AND constraint_type IN ('PRIMARY KEY', 'UNIQUE')",
+                "SELECT schema_name, table_name, constraint_index, unnest(constraint_column_names), schema_name, referenced_table, unnest(referenced_column_names) FROM duckdb_constraints() WHERE ${own} AND constraint_type = 'FOREIGN KEY'"
+            ))
+        }
+        _ => .None
+    }
+}
+
+/// Every table with its columns, keys and links. What is only in a table's own page (defaults, notes, its statement)
+/// is left out.
+pub fn Db.plan(mut d: Db, things: Vec<Thing>) -> Vec<Shape> needs { Line, Stop } fails { Fault } {
+    if d.plan_words() is .Some((cols, keys, links)) {
+        let c = d.run(cols, [], 0)?
+        let k = d.run(keys, [], 0)?
+        let l = d.run(links, [], 0)?
+        return gather_plan(things, c.rows, k.rows, l.rows)
+    }
+    // These have no one place to ask, so it goes table by table.
+    let out: Vec<Shape> = []
+    for t in things {
+        if t.sort is .View | .Stored { continue }
+        if Stop.asked() { fail Fault { text: "Stopped" } }
+        out.push(d.shape(t)?)
+    }
+    out
+}
+
+/// The answers to the three questions, put together. Tables without a single column in the answer are parts of
+/// others, or not for this login to see, and are left out.
+pub fn gather_plan(things: Vec<Thing>, cols: Rows, keys: Rows, links: Rows) -> Vec<Shape> {
+    let all: Vec<Shape> = []
+    let at: Map<str, u64> = Map.new()
+    // SQLite takes the names of tables and columns in any case, and keeps each as it was written.
+    let loose: Map<str, u64> = Map.new()
+    for t in things {
+        if t.sort is .View | .Stored { continue }
+        let _ = at.insert("${t.schema}\t${t.name}", all.len())
+        let _ = loose.insert(std.text.ascii_lower_str("${t.schema}\t${t.name}"), all.len())
+        all.push(Shape { thing: t.clone() })
+    }
+    for i in 0..cols.count() {
+        let .Some(n) = at.get_cloned("${cols.cell(i, 0)}\t${cols.cell(i, 1)}") else { continue }
+        let ty = cols.cell(i, 3).trim().clone()
+        all[n].fields.push(Field { name: cols.cell(i, 2), kind: kind_of_type(ty), type_name: ty, nullable: cols.cell(i, 4) == "1" })
+    }
+    for i in 0..keys.count() {
+        let .Some(n) = at.get_cloned("${keys.cell(i, 0)}\t${keys.cell(i, 1)}") else { continue }
+        let primary = keys.cell(i, 4) == "1"
+        add_to_index(mut all[n].indexes, keys.cell(i, 2), keys.cell(i, 3), true, primary, "")
+    }
+    for n in 0..all.len() { for x in 0..all[n].indexes.len() {
+        if !all[n].indexes[x].primary { continue }
+        for k in 0..all[n].indexes[x].cols.len() { for j in 0..all[n].fields.len() { if all[n].fields[j].name == all[n].indexes[x].cols[k] { all[n].fields[j].key = k + 1 } } }
+    } }
+    for i in 0..links.count() {
+        let .Some(n) = at.get_cloned("${links.cell(i, 0)}\t${links.cell(i, 1)}") else { continue }
+        let (schema, table, col) = (links.cell(i, 4), links.cell(i, 5), links.cell(i, 6))
+        let to = "$schema\t$table"
+        if !at.contains(to) { if loose.get_cloned(std.text.ascii_lower_str(to)) is .Some(m) {
+            table = all[m].thing.name.clone()
+            for f in all[m].fields { if std.text.ascii_lower_str(f.name) == std.text.ascii_lower_str(col) { col = f.name.clone() } }
+        } }
+        add_to_bond(mut all[n].bonds, links.cell(i, 2), links.cell(i, 3), schema, table, col)
+    }
+    all.retain { s => !s.fields.is_empty() }
+    all
+}

@@ -1,0 +1,68 @@
+namespace snom
+
+/// Lays a diagram out as it was noted.
+priv fn again(n: BoardNote, shapes: Vec<Shape>) -> (Graph, Plan, Routes) {
+    let open: Set<str> = Set.new()
+    for k in n.open { let _ = open.insert(k.clone()) }
+    let g = graph_of(shapes, .None, open)
+    let p = plan_again(n, mut g) ?? arrange(g)
+    let r = lay_out(mut g, p)
+    if g.part() { r = lay_out(mut g, p) }
+    (g, p, r)
+}
+
+priv fn card_named(g: Graph, name: str) -> u64 { for i in 0..g.cards.len() { if g.cards[i].thing.name == name { return i } }; 999999 }
+
+test "a diagram opens as it was left" {
+    let shapes = made_up(60, 1)
+    let g = graph_of(shapes, .None, Set.new())
+    let p = arrange(g)
+    let _ = lay_out(mut g, p)
+    let k = card_named(g, "t7")
+    g.cards[k].moved = true
+    g.cards[k].x = 0.0 - 900.0
+    g.cards[k].y = 77.0
+    let text = std.json.encode(note_board(4, "shop", .None, g, p))
+    let n: BoardNote = try { std.json.decode(text)? } catch { std.json.Bad { .. } => BoardNote { conn: 0 } }
+    let (h, _, r) = again(n, shapes)
+    for i in 0..g.cards.len() { assert h.cards[i].x == g.cards[i].x && h.cards[i].y == g.cards[i].y }
+    assert wrong_with(h, r) == ""
+}
+
+test "new tables find a place and the others stay in their columns" {
+    let shapes = store_tables()
+    let g = graph_of(shapes, .None, Set.new())
+    let p = arrange(g)
+    let n = note_board(1, "", .None, g, p)
+    let _ = shapes.remove(4)?
+    shapes[2].bonds.push(Bond { name: "x", cols: ["amount"], schema: "", table: "refunds", to_cols: ["id"] })
+    shapes.push(table_of("", "refunds", ["*id", "reason_id>reasons.id"]))
+    shapes.push(table_of("", "reasons", ["*id"]))
+    shapes.push(table_of("", "alone", ["*id"]))
+    let (h, q, r) = again(n, shapes)
+    assert wrong_with(h, r) == ""
+    let count: u64 = 0
+    for s in q.shelves { for c in s.cols { assert !c.is_empty(); count += c.len() } }
+    assert count == h.cards.len()
+    assert h.cards[card_named(h, "refunds")].x == h.cards[card_named(h, "order_items")].x
+}
+
+test "a note of another database is no use" {
+    let g = graph_of(store_tables(), .None, Set.new())
+    let n = note_board(1, "", .None, g, arrange(g))
+    let other = graph_of(made_up(30, 1), .None, Set.new())
+    assert plan_again(n, mut other) is .None
+}
+
+test "dragged cards step aside for those that grew" {
+    let shapes = made_up(30, 1)
+    let g = graph_of(shapes, .None, Set.new())
+    let p = arrange(g)
+    let _ = lay_out(mut g, p)
+    let (a, b) = (card_named(g, "t3"), card_named(g, "t20"))
+    g.cards[a].moved = true
+    g.cards[a].x = g.cards[b].x + 20.0
+    g.cards[a].y = g.cards[b].y + 5.0
+    assert g.part()
+    assert wrong_with(g, lay_out(mut g, p)) == ""
+}

@@ -1,0 +1,57 @@
+namespace snom
+
+priv fn long_at(b: Vec<u8>, at: u64) -> u64 { b[at].to_u64() | (b[at + 1].to_u64() << 8) | (b[at + 2].to_u64() << 16) | (b[at + 3].to_u64() << 24) }
+
+test "a picture holds every card, escapes what XML minds, and is as big as the diagram" {
+    let (g, r) = laid([table_of("", "a<b>&\"c\"", ["*id", "n"]), table_of("", "kids", ["*id", "up>a<b>&\"c\".id"])])
+    let s = g.svg(r, Inks {})
+    assert s.starts_with("<svg ") && s.ends_with("</svg>\n")
+    assert s.contains("a&lt;b&gt;&amp;&quot;c&quot;")
+    assert !s.contains("a<b>")
+    assert s.contains("fill=\"#ffffff\"")
+    let b = g.bounds(r)
+    for c in g.cards { assert c.x >= b.0 && c.y >= b.1 && c.x + c.w <= b.2 && c.y + c.h <= b.3 }
+}
+
+test "words too long for their place are cut, and short ones are left alone" {
+    assert cut_words("orders", 12.0, false, 200.0) == "orders"
+    let s = cut_words("a_very_long_name_for_a_column", 12.0, false, 70.0)
+    assert s.ends_with("…") && s.len() < 16
+    assert cut_words("čšžćđčšžćđčšž", 12.0, false, 40.0).ends_with("…")
+}
+
+test "the bytes for the painter hold as many marks as there are" {
+    let (g, r) = laid(store_tables())
+    let b = g.packed(r, Inks {})
+    let (i, n): (u64, u64) = (0, 0)
+    while i < b.len() {
+        i += match b[i] { 1 => 25, 2 => 13 + 8 * long_at(b, i + 9), _ => 27 + long_at(b, i + 23) }
+        n += 1
+    }
+    assert i == b.len()
+    assert n == g.marks(r, Inks {}).len()
+}
+
+test "Mermaid gets keys, links and who may be missing" {
+    let (g, _) = laid(store_tables())
+    let m = g.mermaid()
+    assert m.starts_with("erDiagram\n")
+    assert m.contains("    \"orders\" {\n        int id PK\n        int customer_id FK\n        int total\n    }\n")
+    assert m.contains("        int order_id PK, FK\n")
+    assert m.contains("\"customers\" |o--o{ \"orders\" : \"customer_id\"")
+    assert m.contains("\"orders\" ||--o{ \"order_items\" : \"order_id\"")
+    assert m.contains("\"categories\" |o--o{ \"categories\" : \"parent_id\"")
+}
+
+test "Mermaid gets names it can read, however odd they are" {
+    let s = table_of("", "odd \"one\"", ["*2nd id", "é", "ok-1"])
+    s.fields[1].type_name = "numeric(10, 2)"
+    s.fields[2].type_name = "character varying(20)[]"
+    let (g, _) = laid([s])
+    let m = g.mermaid()
+    assert m.contains("\"odd 'one'\" {")
+    assert m.contains(" c_2nd_id PK\n")
+    assert m.contains(" c__\n")
+    // A type, a name and at most one word of keys: Mermaid reads no more than that.
+    for line in m.split("\n") { if line.starts_with("        ") { let n: u64 = 0; for _ in line.trim().split(" ") { n += 1 }; assert n <= 3 } }
+}

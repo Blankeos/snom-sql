@@ -51,9 +51,9 @@ priv fn point_of(text: str) -> (f32, f32) {
 }
 
 /// Things that have to reach the disk soon.
-priv struct Dirty { settings: bool = false, profiles: bool = false, kept: bool = false, past: bool = false, desks: bool = false, since: u64 = 0 }
+priv struct Dirty { settings: bool = false, profiles: bool = false, kept: bool = false, past: bool = false, desks: bool = false, boards: bool = false, since: u64 = 0 }
 
-priv fn Dirty.any(d: Dirty) -> bool { d.settings || d.profiles || d.kept || d.past || d.desks }
+priv fn Dirty.any(d: Dirty) -> bool { d.settings || d.profiles || d.kept || d.past || d.desks || d.boards }
 
 priv fn save_all(a: App, mut d: Dirty) needs { std.sys.Fs } {
     if d.settings { a.store.save_settings() }
@@ -61,6 +61,7 @@ priv fn save_all(a: App, mut d: Dirty) needs { std.sys.Fs } {
     if d.kept { a.store.save_kept() }
     if d.past { a.store.save_past() }
     if d.desks { a.store.save_desks() }
+    if d.boards { a.store.save_boards() }
     d = Dirty {}
 }
 
@@ -130,6 +131,7 @@ priv fn serve(mut a: App, mut sh: ui.Window, mut d: Dirty, mut vault: Vault, lan
                 .SaveKept => d.kept = true
                 .SavePast => d.past = true
                 .SaveDesks => d.desks = true
+                .SaveBoards => d.boards = true
                 .SaveMade => a.store.save_made()
                 .Copying { sure } => { let secret = if a.copying is .Some(c) { if c.profile.id > 0 { vault.get(secret_name(c.profile.id)) } else { "" } } else { "" }; a.copy_send(sure, secret) }
                 .OpenText { path } => open_text(mut a, path)
@@ -271,6 +273,14 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
     // A long scroll by a script, and how long each picture of it took.
     let glide: u64 = 0
     let slide: f32 = 0.0
+    // The same with two fingers that spread by this much every picture, and back again after half of them.
+    let swell: f64 = 0.0
+    // Or with the mouse, which was pressed here and goes this far every picture.
+    let haul: f32 = 0.0
+    let hx: f32 = 0.0
+    let hy: f32 = 0.0
+    // When a script began to wait for a diagram to be on the screen.
+    let opening: u64 = 0
     let took: Vec<u64> = []
     // A script can have everything move as it would on a screen, and take sixty pictures of each second of it.
     let lively = false
@@ -304,7 +314,9 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
 
         // A script plays the part of the person. In a real window it leaves the app open for one.
         let woke = std.sys.Clock.now()
-        if glide > 0 { scene.input(mut a, .Wheel { x: a.w * 0.6, y: a.h * 0.7, dy: slide, dx: 0.0, precise: true }); touched = true }
+        if glide > 0 && haul != 0.0 { hx += haul; hy += haul * 0.6; scene.input(mut a, .Move { x: hx, y: hy }); touched = true }
+        else if glide > 0 && swell > 0.0 { let _ = a.board_pinch(if took.len() < (took.len() + glide) / 2 { swell } else { 1.0 / swell }, a.w.to_f64() * 0.6, a.h.to_f64() * 0.5); a.settle(); touched = true }
+        else if glide > 0 { scene.input(mut a, .Wheel { x: a.w * 0.6, y: a.h * 0.7, dy: slide, dx: 0.0, precise: true }); touched = true }
         if (watching || cue < start.script.len()) && glide == 0 && shot.len() == 0 && (rush || !((a.awaits() || a.map_unready()) && now < pause + 20 * SECOND)) && now >= pause {
             // The end of a script is somebody quitting.
             if cue >= start.script.len() { if a.copy_works() { a.need(.Quit) } else { break } }
@@ -325,13 +337,20 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
                         let _ = sh.route_event(e, mut scene, mut a)
                     }
                     "move" => { let (x, y) = point_of(s.with); scene.input(mut a, .Move { x, y }) }
-                    "down" => { let (x, y) = point_of(s.with); scene.input(mut a, .Move { x, y }); scene.input(mut a, .Down { x, y }); a.look.hand = Hand { down: scene.hovered() } }
+                    "down" => { let (x, y) = point_of(s.with); scene.input(mut a, .Move { x, y }); scene.input(mut a, .Down { x, y }); a.look.hand = Hand { down: scene.hovered() }; hx = x; hy = y }
                     "up" => { let (x, y) = point_of(s.with); scene.input(mut a, .Up { x, y }); a.look.hand = Hand {} }
                     "drag" => if cut_at(s.with, " ") is .Some((p, q)) { let (x, y) = point_of(p); let (x2, y2) = point_of(q); scene.input(mut a, .Down { x, y }); scene.input(mut a, .Move { x: x2, y: y2 }); scene.input(mut a, .Up { x: x2, y: y2 }); a.look.hand = Hand {} }
                     // At a place: x,y and how far.
                     "roll" => if cut_at(s.with, " ") is .Some((p, by)) { let (x, y) = point_of(p); let (dx, dy) = point_of(by); scene.input(mut a, .Wheel { x, y, dy, dx, precise: true }) }
                     "wheel" => { let (x, y) = point_of(s.with); scene.input(mut a, .Wheel { x: a.w * 0.6, y: a.h * 0.7, dy: y, dx: x, precise: true }) }
-                    "glide" => { let (n, dy) = point_of(s.with); glide = n.to_u64(); slide = dy; took = [] }
+                    // Two fingers spread at a place: x,y and by how much.
+                    "pinch" => if cut_at(s.with, " ") is .Some((p, by)) { let (x, y) = point_of(p); let _ = a.board_pinch(std.num.parse_f64(by) ?? 1.0, x.to_f64(), y.to_f64()) }
+                    "spots" => std.sys.Stdio.write_out("${a.board_spots()}\n") ?? ()
+                    "glide" => { let (n, dy) = point_of(s.with); glide = n.to_u64(); slide = dy; swell = 0.0; haul = 0.0; took = [] }
+                    "swell" => if cut_at(s.with, ",") is .Some((n, by)) { glide = std.num.parse_u64(n) ?? 0; swell = std.num.parse_f64(by) ?? 1.0; haul = 0.0; took = [] }
+                    "haul" => { let (n, by) = point_of(s.with); glide = n.to_u64(); haul = by; took = [] }
+                    // How long from here until the diagram is drawn.
+                    "opening" => opening = std.sys.Clock.now()
                     "menu" => { a.hear_msg(menu_msg(std.num.parse_u64(s.with) ?? 0)); a.settle() }
                     // A press of the real window, which goes the way of a real one.
                     "press" => if !watching { let (x, y) = point_of(s.with); Shell.try_click(x.to_f64(), y.to_f64()) }
@@ -353,6 +372,8 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
         if !watching {
             let chosen = Shell.menu_take()
             if chosen > 0 { a.hear_msg(menu_msg(chosen)); a.settle(); touched = true }
+            let spread = Shell.pinch(0)
+            if spread != 1.0 && a.board_pinch(spread, Shell.pinch(1), Shell.pinch(2)) { touched = true }
             let path = take_drop()
             if path.len() > 0 { take_file(mut a, path); touched = true }
         }
@@ -400,6 +421,7 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
             else if !(shown is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) { let _ = sh.present(mut scene, shown, active) }
             if first && start.watch == "-" { std.sys.Stdio.write_out("first picture after ${(std.sys.Clock.now() - began) / 1_000_000} ms\n") ?? () }
         }
+        if opening > 0 && a.board_shown() { std.sys.Stdio.write_out("diagram after ${(std.sys.Clock.now() - opening) / 1000} µs\n") ?? (); opening = 0 }
         if glide > 0 {
             took.push(std.sys.Clock.now() - woke)
             glide -= 1
@@ -455,6 +477,7 @@ pub fn App.report(a: App) -> str {
         if t.total is .Some(n) { head.push(" total=${n}") }
         if t.fault is .Some(f) { head.push(" error=${f.text}") }
         if t.kind is .Query { head.push(" sql=[${t.script.text.replace("\n", "\\n")}]") }
+        if t.kind is .Diagram { head.push(t.board.report()) }
         if t.hints is .Some(h) {
             head.push(" hints=${h.hints.items.len()}${if h.hints.quiet { " quiet" } else { " chosen=${h.hints.items[h.at].word}" }}:")
             for i in 0..std.num.min<u64>(h.hints.items.len(), 6) { head.push(" ${h.hints.items[i].word} (${h.hints.items[i].note});") }

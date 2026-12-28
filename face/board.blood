@@ -1,0 +1,649 @@
+/// The diagram of a database: what it shows, where one looks, and what keys and the pointer do to it.
+///
+/// core/diagram.blood knows the cards, core/arrange.blood where they go and core/route.blood how links run. This file
+/// moves around in it, and face/board_draw.blood draws it.
+namespace snom
+
+/// What can be done to a diagram, by a button, a key or a menu.
+@derive(Copy, Eq, Show)
+pub enum BoardDo { In, Out, Fit, Tidy, Find, Rows, Structure, Unfold, Name, Steps(u8), Png, Svg, Mermaid, Retry }
+
+@derive(Copy)
+pub enum BoardHold {
+    None
+    /// The ground, and the view when it was taken hold of.
+    Ground { x: f32, y: f32, from: MapView, moved: bool }
+    /// A card, and where in it.
+    Card { ix: u64, x: f32, y: f32, gx: f64, gy: f64, moved: bool }
+    /// The small picture of everything.
+    Small
+}
+
+priv fn no_box() -> (f64, f64, f64, f64) { (0.0, 0.0, 1.0, 1.0) }
+
+/// A diagram, and where one looks at it.
+pub struct Board {
+    /// Only one schema, or all of them.
+    schema: Option<str> = .None
+    ready: bool = false
+    /// Which reading of the database this was made from.
+    made: u64 = 0
+    g: Graph = Graph {}
+    plan: Plan = Plan {}
+    r: Routes = Routes {}
+    /// The box around everything, and the tables with the most links first.
+    box: (f64, f64, f64, f64) = no_box()
+    known: Vec<u64> = []
+    /// Everything, while only a table and what is near it is shown, and how many steps near is.
+    whole: Vec<Whole> = []
+    steps: u8 = 0
+    /// The place in the middle, and how many points one unit is.
+    view: Option<MapView> = .None
+    goal: Option<(MapView, MapView, u64)> = .None
+    /// The room it was fitted to, until somebody moves it.
+    fitted: Option<(f64, f64)> = .None
+    pick: Option<u64> = .None
+    over: Option<u64> = .None
+    hold: BoardHold = .None
+    /// The card in the hand, and how its links run meanwhile.
+    lift: Option<u64> = .None
+    loose: Vec<(u64, Vec<(f64, f64)>)> = []
+    /// How it was before the last few changes.
+    past: Vec<BoardNote> = []
+    /// The table to go to as soon as it is there.
+    want: str = ""
+    /// Changes whenever anything that is drawn does, other than what is picked.
+    rev: u64 = 0
+}
+
+/// A diagram put aside.
+pub struct Whole { g: Graph, plan: Plan, r: Routes, view: Option<MapView> }
+
+pub fn board_id() -> ui.Id { ui.key("root").child("face").child("main").child("board").child("ground") }
+pub fn board_title(schema: Option<str>) -> str { if schema is .Some(s) { "Diagram of ${if s.len() > 0 { s.clone() } else { "the rest" }}" } else { "Diagram" } }
+
+pub const BOARD_MOST: f64 = 2.0
+
+/// How far out one can go: a little farther than everything.
+priv fn Board.least(b: Board, w: f64, h: f64) -> f64 { (b.fit_view(w, h).scale * 0.7).min(1.0) }
+
+pub fn Board.fit_view(b: Board, w: f64, h: f64) -> MapView {
+    let (bw, bh) = ((b.box.2 - b.box.0).max(1.0), (b.box.3 - b.box.1).max(1.0))
+    let scale = ((w - 48.0).max(40.0) / bw).min((h - 48.0).max(40.0) / bh).min(1.0)
+    MapView { x: (b.box.0 + b.box.2) / 2.0, y: (b.box.1 + b.box.3) / 2.0, scale }
+}
+
+/// A view that still has something in it.
+priv fn Board.kept(b: Board, v: MapView, w: f64, h: f64) -> MapView {
+    let scale = if v.scale.is_finite() { v.scale.max(b.least(w, h)).min(BOARD_MOST) } else { 1.0 }
+    let (rx, ry) = (w / scale * 0.4, h / scale * 0.4)
+    MapView { x: v.x.max(b.box.0 - rx).min(b.box.2 + rx), y: v.y.max(b.box.1 - ry).min(b.box.3 + ry), scale }
+}
+
+/// Where a place on the screen is in the diagram.
+pub fn into_board(v: MapView, x: f64, y: f64, w: f64, h: f64) -> (f64, f64) { (v.x + (x - w / 2.0) / v.scale, v.y + (y - h / 2.0) / v.scale) }
+
+pub fn Board.card_at(b: Board, x: f64, y: f64) -> Option<u64> {
+    for i in 0..b.g.cards.len() { let c: view Card = b.g.cards[i]; if x >= c.x && x < c.x + c.w && y >= c.y && y < c.y + c.h { return .Some(i) } }
+    .None
+}
+
+pub fn Board.find_key(b: Board, key: str) -> Option<u64> { for i in 0..b.g.cards.len() { if b.g.cards[i].key == key { return .Some(i) } }; .None }
+
+/// Whether the small picture of everything helps, and where it is: its corner, its size and its scale.
+pub fn Board.small(b: Board, w: f64, h: f64) -> Option<(f64, f64, f64, f64, f64)> {
+    let .Some(v) = b.view else { return .None }
+    if b.g.cards.len() < 12 || w < 520.0 || h < 320.0 || v.scale < b.fit_view(w, h).scale * 1.5 { return .None }
+    let (bw, bh) = ((b.box.2 - b.box.0).max(1.0), (b.box.3 - b.box.1).max(1.0))
+    let k = (176.0 / bw).min(124.0 / bh)
+    let (sw, sh) = (bw * k + 16.0, bh * k + 16.0)
+    .Some((w - sw - 12.0, h - sh - 12.0, sw, sh, k))
+}
+
+/// One line about it, for scripts.
+pub fn Board.report(b: Board) -> str {
+    let out = " tables=${b.g.cards.len()} links=${b.g.ties.len()} ready=${b.ready} steps=${b.steps}"
+    if b.pick is .Some(i) { let c: view Card = b.g.cards[i]; out.push(" picked=${c.thing.name} open=${c.open} moved=${c.moved} card=${c.x.round().to_i64()},${c.y.round().to_i64()}") }
+    if b.over is .Some(i) { out.push(" over=${b.g.cards[i].thing.name}") }
+    if b.view is .Some(v) { out.push(" zoom=${(v.scale * 1000.0).round().to_u64()} middle=${v.x.round().to_i64()},${v.y.round().to_i64()}") }
+    out
+}
+
+/// Where a card is in the window, for scripts that aim at one.
+pub fn App.board_spots(a: App) -> str {
+    if !a.has_tab() { return "" }
+    let b: view Board = a.sessions[a.here].tabs[a.sessions[a.here].tab].board
+    let .Some(v) = b.view else { return "" }
+    let f = a.frame()
+    let (w, h) = a.board_room()
+    let out: Vec<str> = []
+    for c in b.g.cards { out.push("${c.thing.name}=${(f.x.to_f64() + w / 2.0 + (c.x + c.w / 2.0 - v.x) * v.scale).round().to_i64()},${(f.y.to_f64() + h / 2.0 + (c.y + 16.0 - v.y) * v.scale).round().to_i64()}") }
+    std.text.join(out, " ")
+}
+
+// ---- Opening, and reading what it is made of
+
+/// Opens the diagram, or goes to it when it is open, and there to a table when one is named.
+pub fn App.open_board(mut a: App, schema: Option<str>, want: str) {
+    if !a.working() { return }
+    let s = a.here
+    for i in 0..a.sessions[s].tabs.len() {
+        if !(a.sessions[s].tabs[i].kind is .Diagram) { continue }
+        let there = want.len() > 0 && a.sessions[s].tabs[i].board.find_key(want) is .Some(_)
+        if there || a.sessions[s].tabs[i].board.schema == schema { a.sessions[s].tabs[i].board.want = want.clone(); a.pick_tab(i); return }
+    }
+    // Another schema goes in place of the one in view.
+    let t = Tab { id: a.next_tab, kind: .Diagram, title: board_title(schema), board: Board { schema: schema.clone(), want: want.clone() } }
+    if a.menu is .BoardOf && a.has_tab() && a.sessions[s].tabs[a.sessions[s].tab].kind is .Diagram { t.id = a.sessions[s].tabs[a.sessions[s].tab].id; a.sessions[s].tabs[a.sessions[s].tab] = t; a.pick_tab(a.sessions[s].tab); return }
+    a.next_tab += 1
+    a.sessions[s].tabs.push(t)
+    a.pick_tab(a.sessions[s].tabs.len() - 1)
+}
+
+pub fn App.board_room(a: App) -> (f64, f64) { let f = a.frame(); (f.w.to_f64(), f.grid.to_f64()) }
+
+/// Whether a diagram is in view and laid out, for scripts that time it.
+pub fn App.board_shown(a: App) -> bool {
+    if !a.has_tab() { return false }
+    let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+    t.board.ready
+}
+
+/// Keeps the diagram in step with the database and the window. Runs before every picture.
+pub fn App.board_tick(mut a: App) {
+    if !a.has_tab() { return }
+    let s = a.here
+    let i = a.sessions[s].tab
+    if !(a.sessions[s].tabs[i].kind is .Diagram) || !a.engine().has_bonds() { return }
+    if !a.sessions[s].planned && a.sessions[s].link is .Up && !a.sessions[s].tabs[i].running && a.sessions[s].tabs[i].fault is .None {
+        a.sessions[s].tabs[i].running = true
+        a.sessions[s].tabs[i].began = a.now
+        a.job(a.sessions[s].lanes, .Plan)
+    }
+    if a.sessions[s].planned && a.sessions[s].tabs[i].board.made != a.sessions[s].plan_rev { a.board_make(s, i) }
+    if !a.sessions[s].tabs[i].board.ready { return }
+    let (w, h) = a.board_room()
+    if a.sessions[s].tabs[i].board.goal is .Some(g) {
+        let span = 240_000_000u64
+        let gone = if a.now > g.2 { a.now - g.2 } else { 0 }
+        if a.calm || gone >= span { a.sessions[s].tabs[i].board.view = .Some(g.1); a.sessions[s].tabs[i].board.goal = .None } else {
+            let x = 1.0 - gone.to_f64() / span.to_f64()
+            a.sessions[s].tabs[i].board.view = .Some(between(g.0, g.1, 1.0 - x * x * x))
+        }
+    }
+    let b = std.mem.replace(mut a.sessions[s].tabs[i].board, Board {})
+    if b.fitted is .Some(r) { if r.0 != w || r.1 != h { b.view = .None } }
+    if b.view is .None { b.view = .Some(b.fit_view(w, h)); b.fitted = .Some((w, h)) }
+    b.view = .Some(b.kept(b.view ?? MapView {}, w, h))
+    let want = std.mem.replace(mut b.want, "")
+    a.sessions[s].tabs[i].board = b
+    if want.len() > 0 { a.board_go(want) }
+}
+
+pub fn App.board_hear(mut a: App, at: u64, move shapes: Vec<Shape>) {
+    a.sessions[at].plan = shapes
+    a.sessions[at].planned = true
+    a.sessions[at].plan_rev += 1
+    for i in 0..a.sessions[at].tabs.len() { if a.sessions[at].tabs[i].kind is .Diagram { a.sessions[at].tabs[i].running = false; a.sessions[at].tabs[i].loaded = true; a.sessions[at].tabs[i].fault = .None } }
+}
+
+pub fn App.board_failed(mut a: App, at: u64, f: Fault) {
+    for i in 0..a.sessions[at].tabs.len() { if a.sessions[at].tabs[i].kind is .Diagram && a.sessions[at].tabs[i].running { a.sessions[at].tabs[i].running = false; a.sessions[at].tabs[i].fault = .Some(f.clone()) } }
+}
+
+priv fn Session.base(s: Session) -> str { s.profile.database.clone() }
+
+/// Lays the diagram out as it was left the last time, or anew.
+priv fn App.board_make(mut a: App, s: u64, i: u64) {
+    let b = std.mem.replace(mut a.sessions[s].tabs[i].board, Board {})
+    let (conn, base) = (a.sessions[s].profile.id, a.sessions[s].base())
+    b.go_whole()
+    let note: Option<BoardNote> = if b.ready { .Some(note_board(conn, base, b.schema, b.g, b.plan)) } else { .None }
+    if note is .None && conn > 0 { for n in a.store.boards { if n.conn == conn && n.base == base && n.schema == b.schema { note = .Some(n.clone()) } } }
+    let open: Set<str> = Set.new()
+    if note is .Some(n) { for k in n.open { let _ = open.insert(k.clone()) } }
+    let was = if b.pick is .Some(k) { b.g.cards[k].key.clone() } else { "" }
+    b.g = graph_of(a.sessions[s].plan, b.schema, open)
+    let old: Option<Plan> = if note is .Some(n) { plan_again(n, mut b.g) } else { .None }
+    b.plan = match move old { .Some(p) => p, .None => arrange(b.g) }
+    b.ready = true
+    b.made = a.sessions[s].plan_rev
+    b.over = .None
+    b.lift = .None
+    b.hold = .None
+    b.lay()
+    b.pick = if was.len() > 0 { b.find_key(was) } else { .None }
+    a.sessions[s].tabs[i].board = b
+    a.board_keep(s, i)
+}
+
+/// Remembers where everything is.
+priv fn App.board_keep(mut a: App, s: u64, i: u64) {
+    let conn = a.sessions[s].profile.id
+    if conn == 0 { return }
+    let base = a.sessions[s].base()
+    let n = { let b: view Board = a.sessions[s].tabs[i].board; if b.whole.is_empty() { note_board(conn, base, b.schema, b.g, b.plan) } else { note_board(conn, base, b.schema, b.whole[0].g, b.whole[0].plan) } }
+    if a.store.keep_board(move n) { a.need(.SaveBoards) }
+}
+
+/// Gives every card its place again, and every link its way.
+priv fn Board.lay(mut b: Board) {
+    b.r = lay_out(mut b.g, b.plan)
+    if b.g.part() { b.r = lay_out(mut b.g, b.plan) }
+    b.box = b.g.bounds(b.r)
+    let many: Vec<u64> = Vec.filled(b.g.cards.len(), 0)
+    for t in b.g.ties { many[t.from] += 1; many[t.to] += 1 }
+    let order: Vec<(u64, u64)> = []
+    for i in 0..many.len() { order.push((1_000_000 - std.num.min<u64>(many[i], 1_000_000), i)) }
+    order.sort()
+    b.known = []
+    for x in order { if b.known.len() < 160 { b.known.push(x.1) } }
+    b.rev += 1
+}
+
+/// Back to all the tables.
+priv fn Board.go_whole(mut b: Board) {
+    if b.whole.is_empty() { return }
+    let key = if b.pick is .Some(k) { b.g.cards[k].key.clone() } else { "" }
+    for w in move std.mem.take(mut b.whole) { b.g = w.g; b.plan = w.plan; b.r = w.r; b.view = w.view }
+    b.fitted = .None
+    b.goal = .None
+    b.steps = 0
+    b.over = .None
+    b.box = b.g.bounds(b.r)
+    b.pick = if key.len() > 0 { b.find_key(key) } else { .None }
+    b.lay()
+}
+
+/// Only the picked table and those up to `steps` links away, laid out anew.
+priv fn Board.narrow(mut b: Board, steps: u8) {
+    let .Some(k) = b.pick else { return }
+    let key = b.g.cards[k].key.clone()
+    if b.whole.is_empty() { b.whole.push(Whole { g: b.g.clone(), plan: b.plan.clone(), r: b.r.clone(), view: b.view }) }
+    let from: u64 = 0
+    for i in 0..b.whole[0].g.cards.len() { if b.whole[0].g.cards[i].key == key { from = i } }
+    let keep: Vec<bool> = []
+    for n in b.whole[0].g.steps_from(from, steps.to_u64()) { keep.push(n <= steps.to_u64()) }
+    b.g = b.whole[0].g.only(keep)
+    b.plan = arrange(b.g)
+    b.steps = steps
+    b.over = .None
+    b.pick = b.find_key(key)
+    b.view = .None
+    b.goal = .None
+    b.lay()
+}
+
+// ---- Moving around
+
+/// Which cards are lit: the picked one and those it is linked to.
+pub fn Board.lit(b: Board, one: u64) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(b.g.cards.len(), false)
+    out[one] = true
+    for t in b.g.ties { if t.from == one { out[t.to] = true }; if t.to == one { out[t.from] = true } }
+    out
+}
+
+priv fn App.board_to(mut a: App, to: MapView) {
+    let s = a.here
+    let i = a.sessions[s].tab
+    let (w, h) = a.board_room()
+    let q = a.sessions[s].tabs[i].board.kept(to, w, h)
+    let from = a.sessions[s].tabs[i].board.view ?? q
+    a.sessions[s].tabs[i].board.fitted = .None
+    a.sessions[s].tabs[i].board.goal = .Some((from, q, a.now))
+}
+
+/// Goes to a table by its whole name, and picks it.
+pub fn App.board_go(mut a: App, key: str) {
+    if !a.has_tab() { return }
+    let s = a.here
+    let i = a.sessions[s].tab
+    if a.sessions[s].tabs[i].board.find_key(key) is .None { a.sessions[s].tabs[i].board.go_whole() }
+    a.focus = .Some(board_id())
+    let .Some(k) = a.sessions[s].tabs[i].board.find_key(key) else { return }
+    a.sessions[s].tabs[i].board.pick = .Some(k)
+    let c = a.sessions[s].tabs[i].board.g.cards[k].clone()
+    let v = a.sessions[s].tabs[i].board.view ?? MapView { scale: 1.0 }
+    let (_, h) = a.board_room()
+    let scale = v.scale.max(0.9)
+    // A card taller than the window is shown from its name.
+    a.board_to(MapView { x: c.x + c.w / 2.0, y: if c.h * scale > h - 60.0 { c.y + (h / 2.0 - 30.0) / scale } else { c.y + c.h / 2.0 }, scale })
+}
+
+/// Zooms by a factor around a place on the screen.
+priv fn App.board_zoom(mut a: App, by: f64, x: f64, y: f64, slow: bool) {
+    let s = a.here
+    let i = a.sessions[s].tab
+    let (w, h) = a.board_room()
+    let v = (if slow && a.sessions[s].tabs[i].board.goal is .Some(g) { g.1 } else { a.sessions[s].tabs[i].board.view ?? MapView {} })
+    let scale = (v.scale * by).max(a.sessions[s].tabs[i].board.least(w, h)).min(BOARD_MOST)
+    let (px, py) = into_board(v, x, y, w, h)
+    let q = MapView { x: px - (x - w / 2.0) / scale, y: py - (y - h / 2.0) / scale, scale }
+    if slow { a.board_to(q); return }
+    a.sessions[s].tabs[i].board.goal = .None
+    a.sessions[s].tabs[i].board.fitted = .None
+    a.sessions[s].tabs[i].board.view = .Some(a.sessions[s].tabs[i].board.kept(q, w, h))
+}
+
+/// A pinch on the trackpad, over wherever the pointer is.
+pub fn App.board_pinch(mut a: App, by: f64, x: f64, y: f64) -> bool {
+    if !a.has_tab() || a.covered() { return false }
+    let i = a.sessions[a.here].tab
+    let kind = a.sessions[a.here].tabs[i].kind
+    if !(kind is .Diagram) || !a.sessions[a.here].tabs[i].board.ready { return false }
+    let f = a.frame()
+    a.board_zoom(by.max(0.2).min(5.0), x - f.x.to_f64(), y - f.y.to_f64(), false)
+    true
+}
+
+priv fn App.board_slide(mut a: App, dx: f64, dy: f64, slow: bool) {
+    let s = a.here
+    let i = a.sessions[s].tab
+    let v = (if slow && a.sessions[s].tabs[i].board.goal is .Some(g) { g.1 } else { a.sessions[s].tabs[i].board.view ?? MapView {} })
+    let q = MapView { x: v.x + dx / v.scale, y: v.y + dy / v.scale, scale: v.scale }
+    if slow { a.board_to(q); return }
+    let (w, h) = a.board_room()
+    a.sessions[s].tabs[i].board.goal = .None
+    a.sessions[s].tabs[i].board.fitted = .None
+    a.sessions[s].tabs[i].board.view = .Some(a.sessions[s].tabs[i].board.kept(q, w, h))
+}
+
+/// Picks the nearest table to the left, right, above or below, and brings it into view.
+priv fn App.board_step(mut a: App, dx: f64, dy: f64) {
+    let s = a.here
+    let i = a.sessions[s].tab
+    let (w, h) = a.board_room()
+    let to: Option<u64> = .None
+    {
+        let b: view Board = a.sessions[s].tabs[i].board
+        let v = b.view ?? MapView {}
+        let from = if b.pick is .Some(k) { (b.g.cards[k].x + b.g.cards[k].w / 2.0, b.g.cards[k].y + CARD_HEAD / 2.0) } else { (v.x, v.y) }
+        let best = std.f64.INFINITY
+        for k in 0..b.g.cards.len() {
+            if b.pick == Option.Some(k) { continue }
+            let c: view Card = b.g.cards[k]
+            let (x, y) = (c.x + c.w / 2.0 - from.0, c.y + CARD_HEAD / 2.0 - from.1)
+            let (along, across) = (x * dx + y * dy, (x * dy).abs() + (y * dx).abs())
+            if b.pick is .Some(_) && along < 8.0 { continue }
+            let far = if b.pick is .Some(_) { along + across * 2.5 } else { x.hypot(y) }
+            if far < best { best = far; to = .Some(k) }
+        }
+    }
+    if to is .Some(k) { a.board_pick(k, w, h) }
+}
+
+priv fn App.board_pick(mut a: App, k: u64, w: f64, h: f64) {
+    let s = a.here
+    let i = a.sessions[s].tab
+    a.sessions[s].tabs[i].board.pick = .Some(k)
+    let v = if a.sessions[s].tabs[i].board.goal is .Some(g) { g.1 } else { a.sessions[s].tabs[i].board.view ?? MapView {} }
+    let c = a.sessions[s].tabs[i].board.g.cards[k].clone()
+    let (l, t, r, d) = ((c.x - v.x) * v.scale + w / 2.0, (c.y - v.y) * v.scale + h / 2.0, (c.x + c.w - v.x) * v.scale + w / 2.0, (c.y + c.h.min((h - 60.0) / v.scale) - v.y) * v.scale + h / 2.0)
+    let pad = 28.0
+    let (mx, my) = (if l < pad { l - pad } else if r > w - pad { r - w + pad } else { 0.0 }, if t < pad { t - pad } else if d > h - pad { d - h + pad } else { 0.0 })
+    if mx != 0.0 || my != 0.0 { a.board_to(MapView { x: v.x + mx / v.scale, y: v.y + my / v.scale, scale: v.scale }) }
+}
+
+// ---- What is done to it
+
+pub fn App.board_do(mut a: App, m: BoardDo) {
+    if !a.has_tab() { return }
+    let s = a.here
+    let i = a.sessions[s].tab
+    if !(a.sessions[s].tabs[i].kind is .Diagram) { return }
+    if m is .Retry { a.sessions[s].tabs[i].fault = .None; a.sessions[s].planned = false; return }
+    if !a.sessions[s].tabs[i].board.ready { return }
+    let (w, h) = a.board_room()
+    a.focus = .Some(board_id())
+    match m {
+        .Retry => {}
+        .In => a.board_zoom(1.4, w / 2.0, h / 2.0, true)
+        .Out => a.board_zoom(1.0 / 1.4, w / 2.0, h / 2.0, true)
+        .Fit => { let q = a.sessions[s].tabs[i].board.fit_view(w, h); a.board_to(q) }
+        .Find => a.hear_msg(.Pal(.Some(.Board)))
+        .Tidy => {
+            a.board_past()
+            let b = std.mem.replace(mut a.sessions[s].tabs[i].board, Board {})
+            for k in 0..b.g.cards.len() { b.g.cards[k].moved = false; b.g.cards[k].open = false; let several = b.g.schemas > 1; b.g.cards[k].measure(several) }
+            b.plan = arrange(b.g)
+            b.lay()
+            let q = b.fit_view(w, h)
+            a.sessions[s].tabs[i].board = b
+            a.board_keep(s, i)
+            a.board_to(q)
+        }
+        .Rows | .Structure => if a.sessions[s].tabs[i].board.pick is .Some(k) { let th = a.sessions[s].tabs[i].board.g.cards[k].thing.clone(); a.open_thing(th, [], if m is .Rows { .Data } else { .Structure }) }
+        .Name => if a.sessions[s].tabs[i].board.pick is .Some(k) { let name = a.sessions[s].tabs[i].board.g.cards[k].thing.name.clone(); a.hear_msg(.CopyText(name)) }
+        .Unfold => if a.sessions[s].tabs[i].board.pick is .Some(k) { a.board_unfold(k) }
+        .Steps(n) => {
+            if n == 0 { a.sessions[s].tabs[i].board.go_whole(); if a.sessions[s].tabs[i].board.pick is .Some(k) { if a.sessions[s].tabs[i].board.view is .None { a.sessions[s].tabs[i].board.view = .Some(a.sessions[s].tabs[i].board.fit_view(w, h)) }; a.board_pick(k, w, h) } }
+            else if a.sessions[s].tabs[i].board.pick is .None { a.tell("Pick a table first", false) }
+            else { a.sessions[s].tabs[i].board.narrow(n) }
+        }
+        .Png | .Svg => {
+            a.boarding = .Some(m)
+            let name = if a.sessions[s].tabs[i].board.schema is .Some(x) && x.len() > 0 { x.clone() } else { a.sessions[s].profile.label() }
+            a.need(.ExportFile { name: "${name.replace("/", "-").replace(":", "-")} diagram.${if m is .Png { "png" } else { "svg" }}" })
+        }
+        .Mermaid => { let text = a.sessions[s].tabs[i].board.g.mermaid(); a.need(.Copy { text }); a.tell("Copied as Mermaid", false) }
+    }
+}
+
+/// Shows all the columns of a table, or folds them again. The card stays where it was on the screen.
+priv fn App.board_unfold(mut a: App, k: u64) {
+    let s = a.here
+    let i = a.sessions[s].tab
+    let b = std.mem.replace(mut a.sessions[s].tabs[i].board, Board {})
+    if b.g.cards[k].folds() {
+        let (x, y) = (b.g.cards[k].x, b.g.cards[k].y)
+        b.g.cards[k].open = !b.g.cards[k].open
+        let several = b.g.schemas > 1
+        b.g.cards[k].measure(several)
+        b.lay()
+        if b.view is .Some(v) { b.view = .Some(MapView { x: v.x + b.g.cards[k].x - x, y: v.y + b.g.cards[k].y - y, scale: v.scale }) }
+        b.fitted = .None
+        // The same card is unfolded when everything comes back.
+        if !b.whole.is_empty() { for j in 0..b.whole[0].g.cards.len() { if b.whole[0].g.cards[j].key == b.g.cards[k].key { b.whole[0].g.cards[j].open = b.g.cards[k].open; b.whole[0].g.cards[j].measure(several) } } }
+    }
+    a.sessions[s].tabs[i].board = b
+    a.board_keep(s, i)
+}
+
+/// Esc goes back one step. False when there is nowhere to go back to.
+pub fn App.board_escape(mut a: App) -> bool {
+    let s = a.here
+    let i = a.sessions[s].tab
+    if a.sessions[s].tabs[i].board.lift is .Some(k) {
+        // The card goes back to where it was taken from.
+        let _ = k
+        a.sessions[s].tabs[i].board.lift = .None
+        a.sessions[s].tabs[i].board.hold = .None
+        a.sessions[s].tabs[i].board.loose = []
+        a.board_undo()
+        return true
+    }
+    if a.sessions[s].tabs[i].board.steps > 0 { a.board_do(.Steps(0)); return true }
+    if a.sessions[s].tabs[i].board.pick is .Some(_) { a.sessions[s].tabs[i].board.pick = .None; return true }
+    false
+}
+
+/// The tables of the diagram, for the palette.
+pub fn App.board_offers(a: App) -> Vec<Offer> {
+    let out: Vec<Offer> = []
+    if !a.has_tab() { return out }
+    let b: view Board = a.sessions[a.here].tabs[a.sessions[a.here].tab].board
+    let g: view Graph = if b.whole.is_empty() { b.g } else { b.whole[0].g }
+    for c in g.cards { out.push(Offer { name: c.thing.name.clone(), note: if g.schemas > 1 { c.thing.schema.clone() } else { "" }, act: .BoardGo { key: c.key.clone() } }) }
+    out
+}
+
+/// The colours of the theme that is worn, for a picture of the diagram.
+pub fn Look.inks(l: Look) -> Inks {
+    Inks { ground: plain_rgb(board_ground(l)), card: plain_rgb(board_card(l)), rule: plain_rgb(l.line), ink: plain_rgb(l.ink), dim: plain_rgb(l.dim), faint: plain_rgb(l.faint), link: plain_rgb(board_link(l)), key: plain_rgb(l.accent) }
+}
+
+pub fn App.board_save(mut a: App, how: BoardDo, path: str) {
+    let k = a.look.inks()
+    let b: view Board = a.sessions[a.here].tabs[a.sessions[a.here].tab].board
+    let j: Job = if how is .Svg { .Keep { raw: bytes_of(b.g.svg(b.r, k)), path: path.clone() } } else {
+        .Picture { sheet: b.g.sheet(b.r, k), path: path.clone() }
+    }
+    a.job(COPY_LANE, move j)
+}
+
+// ---- The pointer and the keys
+
+/// The links of a card that is being dragged, each on its own way around the others.
+priv fn Board.lead(mut b: Board, k: u64) {
+    let out: Vec<(u64, Vec<(f64, f64)>)> = []
+    let many: u64 = 0
+    for i in 0..b.g.ties.len() {
+        let t: view Tie = b.g.ties[i]
+        if t.from != k && t.to != k { continue }
+        many += 1
+        // Beyond a few dozen nobody can follow them anyway, and looking for a way around everything takes time.
+        out.push((i, if many <= 24 { free_way(b.g, t) } else { plain_way(b.g, t) }))
+    }
+    b.loose = out
+}
+
+pub fn App.board_in(mut a: App, e: ui.InputEvent) {
+    if !a.has_tab() { return }
+    let s = a.here
+    let i = a.sessions[s].tab
+    if !(a.sessions[s].tabs[i].kind is .Diagram) || !a.sessions[s].tabs[i].board.ready { return }
+    let (w, h) = a.board_room()
+    let (x, y) = (e.x.to_f64(), e.y.to_f64())
+    let v = a.sessions[s].tabs[i].board.view ?? MapView {}
+    let (px, py) = into_board(v, x, y, w, h)
+    match e.kind {
+        .Wheel { dx, dy, precise, .. } => {
+            // Two fingers move the diagram, as they move everything else. A wheel has nothing to pinch with, so it zooms.
+            if precise && !e.mods.cmd && !e.mods.ctrl { a.board_slide(dx.to_f64(), dy.to_f64(), false) } else {
+                let d = std.num.clamp<f64>(dy.to_f64() * (if precise { 0.008 } else { 0.03 }), -0.7, 0.7)
+                a.board_zoom((0.0 - d).exp(), x, y, false)
+            }
+        }
+        .Down { button, clicks } => {
+            a.sessions[s].tabs[i].board.goal = .None
+            let hit = a.sessions[s].tabs[i].board.card_at(px, py)
+            if button is .Right {
+                let .Some(k) = hit else { return }
+                a.sessions[s].tabs[i].board.pick = .Some(k)
+                let f = a.frame()
+                a.menu = .Board { x: f.x + e.x, y: f.y + e.y }
+                return
+            }
+            if !(button is .Left) { return }
+            if a.sessions[s].tabs[i].board.small(w, h) is .Some(q) { if x >= q.0 && y >= q.1 && x < q.0 + q.2 && y < q.1 + q.3 { a.sessions[s].tabs[i].board.hold = .Small; a.board_small(x, y, w, h); return } }
+            if hit is .Some(k) {
+                if clicks == 2 { a.sessions[s].tabs[i].board.pick = .Some(k); a.sessions[s].tabs[i].board.hold = .None; a.board_do(.Rows); return }
+                let c: view Card = a.sessions[s].tabs[i].board.g.cards[k]
+                a.sessions[s].tabs[i].board.hold = .Card { ix: k, x: e.x, y: e.y, gx: px - c.x, gy: py - c.y, moved: false }
+            } else { a.sessions[s].tabs[i].board.hold = .Ground { x: e.x, y: e.y, from: v, moved: false } }
+        }
+        .Move => match a.sessions[s].tabs[i].board.hold {
+            .None => a.sessions[s].tabs[i].board.over = a.sessions[s].tabs[i].board.card_at(px, py)
+            .Small => a.board_small(x, y, w, h)
+            .Ground { x: x0, y: y0, from, moved } => {
+                let (dx, dy) = ((e.x - x0).to_f64(), (e.y - y0).to_f64())
+                // A press that wobbles is still a press.
+                if !moved && dx.hypot(dy) < 4.0 { return }
+                a.sessions[s].tabs[i].board.fitted = .None
+                a.sessions[s].tabs[i].board.view = .Some(a.sessions[s].tabs[i].board.kept(MapView { x: from.x - dx / from.scale, y: from.y - dy / from.scale, scale: from.scale }, w, h))
+                a.sessions[s].tabs[i].board.hold = .Ground { x: x0, y: y0, from, moved: true }
+            }
+            .Card { ix, x: x0, y: y0, gx, gy, moved } => {
+                if !moved && (e.x - x0).to_f64().hypot((e.y - y0).to_f64()) < 4.0 { return }
+                let b = std.mem.replace(mut a.sessions[s].tabs[i].board, Board {})
+                if !moved { if b.whole.is_empty() { b.past.push(note_board(0, "", b.schema, b.g, b.plan)); if b.past.len() > 30 { let _ = b.past.remove(0) ?? BoardNote { conn: 0 } } }; b.lift = .Some(ix); b.rev += 1; b.over = .None; b.fitted = .None }
+                b.g.cards[ix].x = px - gx
+                b.g.cards[ix].y = py - gy
+                b.lead(ix)
+                b.hold = .Card { ix, x: x0, y: y0, gx, gy, moved: true }
+                a.sessions[s].tabs[i].board = b
+            }
+        }
+        .Up { .. } | .Cancel => {
+            let hold = a.sessions[s].tabs[i].board.hold
+            a.sessions[s].tabs[i].board.hold = .None
+            if hold is .Ground { moved, .. } { if !moved && !(e.kind is .Cancel) { a.sessions[s].tabs[i].board.pick = .None } }
+            if hold is .Card { ix, moved, gy, .. } {
+                if moved { a.board_drop(ix); return }
+                if e.kind is .Cancel { return }
+                a.sessions[s].tabs[i].board.pick = .Some(ix)
+                // The last line of a folded card says how many more there are, and shows them.
+                let c: view Card = a.sessions[s].tabs[i].board.g.cards[ix]
+                if c.hidden() > 0 && gy > c.h - CARD_FOOT - CARD_LINE && v.scale >= BOARD_FULL { a.board_unfold(ix) }
+            }
+        }
+        .Leave => a.sessions[s].tabs[i].board.over = .None
+        .Text { text } => match text {
+            "+" | "=" => a.board_do(.In), "-" | "_" => a.board_do(.Out), "0" => a.board_do(.Fit), "1" => a.board_do(.Steps(1)), "2" => a.board_do(.Steps(2)), "a" => a.board_do(.Steps(0))
+            "/" => a.board_do(.Find), "s" => a.board_do(.Structure)
+            "h" => a.board_step(-1.0, 0.0), "l" => a.board_step(1.0, 0.0), "k" => a.board_step(0.0, -1.0), "j" => a.board_step(0.0, 1.0)
+            _ => {}
+        }
+        .Key { key, .. } => {
+            if key is .Char { .. } { a.board_undo(); return }
+            let (dx, dy): (f64, f64) = match key { .Left => (-1.0, 0.0), .Right => (1.0, 0.0), .Up => (0.0, -1.0), .Down => (0.0, 1.0), _ => (0.0, 0.0) }
+            if dx != 0.0 || dy != 0.0 { if e.mods.shift { a.board_slide(dx * 120.0, dy * 120.0, true) } else { a.board_step(dx, dy) }; return }
+            match key {
+                .Home => a.board_do(.Fit), .Enter => a.board_do(.Rows), .Space => a.board_do(.Unfold)
+                .PageDown => a.board_slide(0.0, h * 0.8, true), .PageUp => a.board_slide(0.0, 0.0 - h * 0.8, true)
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn App.board_past(mut a: App) {
+    let s = a.here
+    let i = a.sessions[s].tab
+    let b: view Board = a.sessions[s].tabs[i].board
+    let n = note_board(0, "", b.schema, b.g, b.plan)
+    a.sessions[s].tabs[i].board.past.push(n)
+}
+
+/// ⌘Z puts the cards back as they were before the last change.
+priv fn App.board_undo(mut a: App) {
+    let s = a.here
+    let i = a.sessions[s].tab
+    let b = std.mem.replace(mut a.sessions[s].tabs[i].board, Board {})
+    b.go_whole()
+    if !b.past.is_empty() {
+        let n = b.past[b.past.len() - 1].clone()
+        b.past.truncate(b.past.len() - 1)
+        let several = b.g.schemas > 1
+        for k in 0..b.g.cards.len() { b.g.cards[k].moved = false; b.g.cards[k].open = n.open.contains(b.g.cards[k].key.clone()); b.g.cards[k].measure(several) }
+        if plan_again(n, mut b.g) is .Some(p) { b.plan = p }
+        b.lay()
+    }
+    a.sessions[s].tabs[i].board = b
+    a.board_keep(s, i)
+}
+
+/// Lets go of a card. Where it would cover another one it goes beside it.
+priv fn App.board_drop(mut a: App, ix: u64) {
+    let s = a.here
+    let i = a.sessions[s].tab
+    let b = std.mem.replace(mut a.sessions[s].tabs[i].board, Board {})
+    b.lift = .None
+    b.loose = []
+    b.g.cards[ix].moved = true
+    b.lay()
+    if b.whole.is_empty() { a.sessions[s].tabs[i].board = b; a.board_keep(s, i) } else { a.sessions[s].tabs[i].board = b }
+}
+
+/// Looks at the place that was pressed in the small picture.
+priv fn App.board_small(mut a: App, x: f64, y: f64, w: f64, h: f64) {
+    let s = a.here
+    let i = a.sessions[s].tab
+    let .Some(q) = a.sessions[s].tabs[i].board.small(w, h) else { return }
+    let b = a.sessions[s].tabs[i].board.box
+    let v = a.sessions[s].tabs[i].board.view ?? MapView {}
+    a.sessions[s].tabs[i].board.fitted = .None
+    a.sessions[s].tabs[i].board.view = .Some(a.sessions[s].tabs[i].board.kept(MapView { x: b.0 + (x - q.0 - 8.0) / q.4, y: b.1 + (y - q.1 - 8.0) / q.4, scale: v.scale }, w, h))
+}

@@ -36,11 +36,12 @@ pub fn draw_side(mut v: ui.View<Msg>, a: App, w: f32) {
                     v.button_box("press", "Database ${what}. Switch", .Fill, .Fill, v.style(unworn()), .ShowMenu(.Database))
                     v.row("over", ui.Box { h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets.xy(S2, 0.0) }) { mut v =>
                         v.decorative()
-                        words(mut v, "name", fit(mut v, if what.len() > 0 { what } else { "No database" }, face(12.0, ui.FACE_REGULAR), w - 84.0), 12.0, ui.FACE_REGULAR, l.dim)
+                        words(mut v, "name", fit(mut v, if what.len() > 0 { what } else { "No database" }, face(12.0, ui.FACE_REGULAR), w - 114.0), 12.0, ui.FACE_REGULAR, l.dim)
                         glyph(mut v, "way", "chevron.up.chevron.down", 8.0, l.faint)
                     }
                 }
-            } else { v.row("said", ui.Box { pad: ui.Insets.xy(S2, 0.0) }) { mut v => words(mut v, "text", fit(mut v, what, face(12.0, ui.FACE_REGULAR), w - 72.0), 12.0, ui.FACE_REGULAR, l.faint) } }
+            } else { v.row("said", ui.Box { pad: ui.Insets.xy(S2, 0.0) }) { mut v => words(mut v, "text", fit(mut v, what, face(12.0, ui.FACE_REGULAR), w - 102.0), 12.0, ui.FACE_REGULAR, l.faint) } }
+            if s.link is .Up && s.profile.engine.traits().sql { knob(mut v, l, "diagram", "Diagram", "point.3.connected.trianglepath.dotted", CONTROL, false, .Do(.Diagram)) }
             knob(mut v, l, "prefs", "Settings", "gearshape", CONTROL, false, .Do(.Settings))
         }
     }
@@ -85,14 +86,17 @@ priv fn side_list(mut v: ui.View<Msg>, a: App, s: Session, w: f32) {
                         .Schema { name, shut, count } => {
                             v.stack_ix(r, ui.Box { h: .Fixed { pt: SIDE_ROW } }) { mut v =>
                                 let id = v.scope_id().child("item")
-                                under(mut v, l, list, false, v.is_hovered(id), l.r2, ui.Insets.zero())
+                                let over = v.hover_within(v.scope_id())
+                                let draws = over && name.len() > 0 && s.profile.engine.traits().sql
+                                under(mut v, l, list, false, over, l.r2, ui.Insets.zero())
                                 v.button_box("item", "${name}, ${count}", .Fill, .Fill, v.style(ui.Style { radius: l.r2, focus_for: id, ..unworn() }), .Schema(name.clone()))
                                 v.row("over", ui.Box { h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets.xy(S2, 0.0) }) { mut v =>
                                     v.decorative()
                                     words_fill(mut v, "name", if name.len() > 0 { fit(mut v, name, face(12.0, ui.FACE_REGULAR), w - 76.0) } else { "Everything else" }, 12.0, ui.FACE_REGULAR, l.faint)
-                                    if shut { words(mut v, "count", grouped(count), 12.0, ui.FACE_REGULAR, l.faint) }
-                                    glyph(mut v, "way", if shut { "chevron.right" } else { "chevron.down" }, 8.0, l.faint)
+                                    if shut && !draws { words(mut v, "count", grouped(count), 12.0, ui.FACE_REGULAR, l.faint) }
+                                    if !draws { glyph(mut v, "way", if shut { "chevron.right" } else { "chevron.down" }, 8.0, l.faint) }
                                 }
+                                if draws { v.row("tools", ui.Box { h: .Fill, align: .Center, justify: .End }) { mut v => knob(mut v, l, "diagram", "Diagram of ${name}", "point.3.connected.trianglepath.dotted", SIDE_ROW, false, .Do(.DiagramOf { name: name.clone() })) } }
                             }
                         }
                         .Item { ix } => {

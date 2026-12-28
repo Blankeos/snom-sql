@@ -20,6 +20,8 @@ pub extern service Shell {
     fn drop_take(mut out: [u8]) -> u64 = "snom_drop_take"
     /// Seconds from UTC to the time here, and a whole day more so that it is never below zero.
     fn zone() -> u64 = "snom_zone"
+    /// How far two fingers spread on the trackpad since the last time this was asked, as a factor, then where: 1 is x and 2 is y.
+    fn pinch(what: u64) -> f64 = "snom_pinch"
     fn early() = "snom_early"
     fn menu_setup() = "snom_menu_setup"
     fn menu_take() -> u64 = "snom_menu_take"

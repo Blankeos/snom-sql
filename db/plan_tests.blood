@@ -1,0 +1,27 @@
+namespace snom
+
+priv fn answer(cols: u64, lines: Vec<Vec<str>>) -> Rows {
+    let names: Vec<Column> = []
+    for i in 0..cols { names.push(Column { name: "c$i" }) }
+    let r = Rows.new(names)
+    for l in lines { for c in l { let b: [u8] = c; r.put(TEXT, b) } }
+    r
+}
+
+test "the answers about every table come together" {
+    let things: Vec<Thing> = [Thing { schema: "a", name: "orders" }, Thing { schema: "a", name: "People" }, Thing { schema: "a", name: "report", sort: .View }, Thing { schema: "a", name: "orders_2024" }]
+    let cols = answer(5, [["a", "orders", "id", "int", "0"], ["a", "orders", "line", "int", "0"], ["a", "orders", "who", "int", "1"], ["a", "People", "Id", "int", "0"], ["a", "report", "n", "int", "1"]])
+    let keys = answer(5, [["a", "orders", "pk", "line", "1"], ["a", "orders", "pk", "id", "1"], ["a", "orders", "one_each", "who", "0"], ["a", "People", "pk", "Id", "1"]])
+    let links = answer(7, [["a", "orders", "fk", "who", "a", "people", "ID"], ["b", "gone", "fk", "x", "a", "orders", "id"]])
+    let all = gather_plan(things, cols, keys, links)
+    assert all.len() == 2
+    assert all[0].thing.name == "orders"
+    // The key keeps its own order, which is not that of the columns.
+    assert all[0].fields[0].key == 2 && all[0].fields[1].key == 1 && all[0].fields[2].key == 0
+    assert all[0].fields[2].nullable && !all[0].fields[0].nullable
+    assert all[0].indexes.len() == 2 && all[0].indexes[1].unique && !all[0].indexes[1].primary
+    // As it was written where it was made, not where it was pointed at.
+    assert all[0].bonds.len() == 1 && all[0].bonds[0].table == "People" && all[0].bonds[0].to_cols[0] == "Id"
+    let g = graph_of(all, .None, Set.new())
+    assert g.ties.len() == 1 && g.ties[0].one && g.ties[0].maybe
+}

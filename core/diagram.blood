@@ -1,0 +1,249 @@
+/// A diagram of tables: a card for each, and a link for each foreign key between them.
+///
+/// Nothing here draws. This file knows what is on a card and how large it is; `arrange` finds a place for each and
+/// `route` leads the links between them.
+namespace snom
+
+/// How tall the name of a card is, one line under it, and the room below the last.
+pub const CARD_HEAD: f64 = 34.0
+pub const CARD_LINE: f64 = 22.0
+pub const CARD_FOOT: f64 = 6.0
+/// A table with more columns than this shows its keys and says how many more there are.
+priv const CARD_MOST: u64 = 10
+/// What a folded table without keys shows, so that it says something about itself.
+priv const CARD_FEW: u64 = 6
+
+@derive(Eq, Show)
+pub struct CardLine {
+    name: str
+    type_name: str = ""
+    /// Part of the primary key.
+    key: bool = false
+    /// A foreign key starts here.
+    points: bool = false
+    /// A foreign key ends here.
+    pointed: bool = false
+    nullable: bool = true
+}
+
+pub struct Card {
+    /// The table's whole name, as `shape_key` writes it.
+    key: str
+    thing: Thing
+    lines: Vec<CardLine> = []
+    /// Which of the lines are drawn. The others are behind "12 more".
+    shown: Vec<u64> = []
+    /// Somebody unfolded it.
+    open: bool = false
+    /// Its corner and its size, where one unit is one point when nothing is zoomed.
+    x: f64 = 0.0
+    y: f64 = 0.0
+    w: f64 = 0.0
+    h: f64 = 0.0
+    /// Somebody dragged it out of its place.
+    moved: bool = false
+}
+
+/// A foreign key between two cards, by their places in the list, and the columns at both ends.
+@derive(Eq, Show)
+pub struct Tie {
+    from: u64
+    to: u64
+    cols: Vec<u64>
+    to_cols: Vec<u64>
+    name: str = ""
+    /// At most one row here points at a row there, because those columns are unique.
+    one: bool = false
+    /// It may point at nothing.
+    maybe: bool = false
+}
+
+pub struct Graph { cards: Vec<Card> = [], ties: Vec<Tie> = [], schemas: u64 = 0 }
+
+pub fn Card.hidden(c: Card) -> u64 { c.lines.len() - c.shown.len() }
+/// Whether there is something to fold or unfold.
+pub fn Card.folds(c: Card) -> bool { c.open || c.hidden() > 0 }
+
+/// Letters are not all as wide, so this is a guess on the safe side. Whatever is still too long is cut when it is drawn.
+priv fn wide(text: str, each: f64) -> f64 { letters_in(text).to_f64() * each }
+
+priv fn letters_in(s: str) -> u64 {
+    let n: u64 = 0
+    let b: [u8] = s
+    for c in b { if c & 0xC0 != 0x80 { n += 1 } }
+    n
+}
+
+/// Chooses the lines that are drawn, and from them the size.
+pub fn Card.measure(mut c: Card, schemas: bool) {
+    let keys: u64 = 0
+    for l in c.lines { if l.key || l.points || l.pointed { keys += 1 } }
+    let least = if keys == 0 { CARD_FEW } else { keys }
+    let all = c.open || c.lines.len() <= CARD_MOST || c.lines.len() <= least + 2
+    let shown: Vec<u64> = []
+    for i in 0..c.lines.len() {
+        let l: view CardLine = c.lines[i]
+        if all || l.key || l.points || l.pointed || keys == 0 && i < CARD_FEW { shown.push(i) }
+    }
+    c.shown = shown
+    let w = wide(c.thing.name, 7.9) + 28.0 + (if schemas && c.thing.schema.len() > 0 { wide(c.thing.schema, 6.6) + 8.0 } else { 0.0 })
+    for i in c.shown { let l: view CardLine = c.lines[i]; w = w.max(wide(l.name, 7.2) + wide(card_type(l.type_name), 6.4) + 58.0) }
+    c.w = w.max(176.0).min(320.0).ceil()
+    c.h = CARD_HEAD + CARD_LINE * (c.shown.len() + (if c.folds() { 1u64 } else { 0u64 })).to_f64() + CARD_FOOT
+}
+
+/// A type as a card has room for it.
+pub fn card_type(t: str) -> str {
+    let s = std.text.ascii_lower_str(short_type(t)).clone()
+    if s.starts_with("enum(") { return "enum" }
+    if s.starts_with("set(") { return "set" }
+    if s.len() > 20 { return "${s[0..s.floor_char_boundary(19)]}…" }
+    s
+}
+
+/// Where a line's middle is, from the top of its card. A line that is folded away counts as the name.
+pub fn Card.line_at(c: Card, line: u64) -> f64 {
+    for i in 0..c.shown.len() { if c.shown[i] == line { return CARD_HEAD + CARD_LINE * (i.to_f64() + 0.5) } }
+    CARD_HEAD / 2.0
+}
+
+/// Where a link meets a card, from its top: between the first and the last of the columns it has.
+pub fn Card.port(c: Card, cols: Vec<u64>) -> f64 {
+    if cols.is_empty() { return CARD_HEAD / 2.0 }
+    let (lo, hi) = c.port_span(cols)
+    (lo + hi) / 2.0
+}
+
+pub fn Card.port_span(c: Card, cols: Vec<u64>) -> (f64, f64) {
+    let lo = c.line_at(cols[0])
+    let hi = lo
+    for k in cols { let y = c.line_at(k); lo = lo.min(y); hi = hi.max(y) }
+    (lo, hi)
+}
+
+/// Whether an engine says which tables point at which.
+pub fn Engine.has_bonds(e: Engine) -> bool {
+    match e { .Postgres | .Cockroach | .Greengage | .MySql | .MariaDb | .TiDb | .Sqlite | .LibSql | .DuckDb | .SqlServer | .Oracle | .Firebird | .Snowflake | .BigQuery => true, _ => false }
+}
+
+/// Why there is nothing to draw, for an engine that has or tells no foreign keys.
+pub fn Engine.no_bonds(e: Engine) -> str {
+    match e {
+        .Redshift => "snom-sql does not read foreign keys from Amazon Redshift, so there would be no links to draw."
+        .Mongo => "MongoDB keeps no foreign keys, so there are no links to draw."
+        .Trino => "Trino does not report the foreign keys of what is behind it, so there are no links to draw."
+        .Surreal => "SurrealDB has record links in place of foreign keys. They are not drawn yet."
+        _ => "${e.name()} has no foreign keys, so there are no links to draw."
+    }
+}
+
+/// The cards and links of these tables. Views have no keys, so they stay out. A key that leads to a table outside is left out.
+pub fn graph_of(shapes: Vec<Shape>, schema: Option<str>, open: Set<str>) -> Graph {
+    let g = Graph {}
+    let order: Vec<u64> = []
+    let keys: Vec<str> = []
+    for i in 0..shapes.len() {
+        let s: view Shape = shapes[i]
+        keys.push(shape_key(s.thing))
+        if !(s.thing.sort is .Table | .Foreign) { continue }
+        if schema is .Some(x) && s.thing.schema != x { continue }
+        order.push(i)
+    }
+    order.sort_by { a, b => if keys[a] < keys[b] { .Less } else { .Greater } }
+    let at: Map<str, u64> = Map.new()
+    let loose: Map<str, u64> = Map.new()
+    let seen: Set<str> = Set.new()
+    for i in order {
+        let s: view Shape = shapes[i]
+        let c = Card { key: keys[i].clone(), thing: s.thing.clone(), open: open.contains(keys[i].clone()) }
+        for f in s.fields { c.lines.push(CardLine { name: f.name.clone(), type_name: f.type_name.clone(), key: f.key > 0, nullable: f.nullable }) }
+        at.insert(keys[i].clone(), g.cards.len())
+        loose.insert(std.text.ascii_lower_str(keys[i]).clone(), g.cards.len())
+        let _ = seen.insert(s.thing.schema.clone())
+        g.cards.push(c)
+    }
+    g.schemas = seen.len()
+    for k in 0..order.len() {
+        let s: view Shape = shapes[order[k]]
+        for b in s.bonds {
+            let there = shape_key(Thing { schema: b.schema.clone(), name: b.table.clone() })
+            // SQLite does not mind how a name is capitalised.
+            let to = at.get(there) ?? loose.get(std.text.ascii_lower_str(there)) ?? g.cards.len()
+            // A key is a key, also when the table it points at is not in view.
+            for c in g.cards[k].places(b.cols) { g.cards[k].lines[c].points = true }
+            if to == g.cards.len() { continue }
+            let t = Tie { from: k, to, cols: g.cards[k].places(b.cols), to_cols: g.cards[to].places(b.to_cols), name: b.name.clone() }
+            for c in t.cols { if g.cards[k].lines[c].nullable && !g.cards[k].lines[c].key { t.maybe = true } }
+            for c in t.to_cols { g.cards[to].lines[c].pointed = true }
+            t.one = unique_on(s, b.cols)
+            g.ties.push(t)
+        }
+    }
+    let several = g.schemas > 1
+    for i in 0..g.cards.len() { g.cards[i].measure(several) }
+    g
+}
+
+priv fn Card.places(c: Card, cols: Vec<str>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for name in cols {
+        let found = false
+        for i in 0..c.lines.len() { if c.lines[i].name == name { out.push(i); found = true; break } }
+        if !found { for i in 0..c.lines.len() { if std.text.ascii_lower_str(c.lines[i].name) == std.text.ascii_lower_str(name) { out.push(i); break } } }
+    }
+    out
+}
+
+/// Whether those columns can hold each value only once.
+priv fn unique_on(s: Shape, cols: Vec<str>) -> bool {
+    if cols.is_empty() { return false }
+    let keys: u64 = 0
+    let mine: u64 = 0
+    for f in s.fields { if f.key > 0 { keys += 1; if cols.contains(f.name.clone()) { mine += 1 } } }
+    if keys > 0 && mine == keys { return true }
+    for x in s.indexes {
+        if !x.unique || x.cols.is_empty() { continue }
+        let all = true
+        for c in x.cols { if !cols.contains(c.clone()) { all = false } }
+        if all { return true }
+    }
+    false
+}
+
+/// How far each card is from one of them, counted in links whichever way they point, and at most `most`. Farther ones get `most + 1`.
+pub fn Graph.steps_from(g: Graph, from: u64, most: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(g.cards.len(), most + 1)
+    if from >= out.len() { return out }
+    out[from] = 0
+    for step in 0..most {
+        for t in g.ties {
+            if out[t.from] == step && out[t.to] > step + 1 { out[t.to] = step + 1 }
+            if out[t.to] == step && out[t.from] > step + 1 { out[t.from] = step + 1 }
+        }
+    }
+    out
+}
+
+/// Only some of the cards, with the links among them.
+pub fn Graph.only(g: Graph, keep: Vec<bool>) -> Graph {
+    let out = Graph { schemas: g.schemas }
+    let now: Vec<u64> = Vec.filled(g.cards.len(), 0)
+    for i in 0..g.cards.len() { if keep[i] { now[i] = out.cards.len(); let c = g.cards[i].clone(); c.moved = false; out.cards.push(c) } }
+    for t in g.ties { if keep[t.from] && keep[t.to] { let u = t.clone(); u.from = now[t.from]; u.to = now[t.to]; out.ties.push(u) } }
+    out
+}
+
+/// What a screen reader says about a card.
+pub fn Graph.says(g: Graph, i: u64) -> str {
+    let c: view Card = g.cards[i]
+    let (out, back): (Vec<str>, Vec<str>) = ([], [])
+    for t in g.ties {
+        if t.from == i && !out.contains(g.cards[t.to].thing.name.clone()) { out.push(g.cards[t.to].thing.name.clone()) }
+        if t.to == i && t.from != i && !back.contains(g.cards[t.from].thing.name.clone()) { back.push(g.cards[t.from].thing.name.clone()) }
+    }
+    let text = "${c.thing.name}, ${c.lines.len()} ${if c.lines.len() == 1 { "column" } else { "columns" }}"
+    if !out.is_empty() { text.push(". Points at ${std.text.join(out, ", ")}") }
+    if !back.is_empty() { text.push(". Pointed at by ${std.text.join(back, ", ")}") }
+    if out.is_empty() && back.is_empty() { text.push(". No links") }
+    text
+}

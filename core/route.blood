@@ -1,0 +1,655 @@
+/// Gives an arrangement its measures and leads the links through it.
+///
+/// A link leaves a card at its side into a gutter, and from there only ever runs in gutters, in the gaps between the
+/// cards of a column, and in the aisles between shelves. Links that end at the same column share one line. How many run
+/// side by side decides how wide a gutter is, so there is always room.
+///
+/// A card that somebody dragged away stands in nobody's column. Its links look for their own way around the others.
+namespace snom
+
+/// The room between a card and the nearest line beside it, where the marks at the ends of links are.
+priv const SIDE: f64 = 24.0
+priv const APART: f64 = 7.0
+priv const GUTTER_LEAST: f64 = 74.0
+priv const GROUP_MORE: f64 = 46.0
+priv const LOOSE_MORE: f64 = 120.0
+priv const AISLE: f64 = 110.0
+
+/// The corners of every link, one after the other. Link `i` has those up to `ends[i]`.
+pub struct Routes { pts: Vec<(f64, f64)> = [], ends: Vec<u64> = [] }
+
+pub fn Routes.of(r: Routes, i: u64) -> [(f64, f64)] { r.pts.view_of()[if i == 0 { 0 } else { r.ends[i - 1] }..r.ends[i]] }
+
+/// Several links that end at the same place share one of these in a channel, from `lo` to `hi`.
+priv struct Strand { chan: u64, lo: f64, hi: f64, track: u64 = 0, pos: f64 = 0.0 }
+
+/// Where a link turns out of or into a run, and whether it comes from the lower side of it.
+@derive(Copy)
+priv struct Stub { run: u64, at: f64, low: bool }
+
+@derive(Copy)
+priv enum Pass { Gap { col: u64, gap: u64 }, Aisle { k: u64 } }
+
+/// The way of one link: gutters, with what is between them.
+priv struct Path2 { from_right: bool = false, to_left: bool = false, shelf: Vec<u64> = [], gutter: Vec<u64> = [], pass: Vec<Pass> = [], v: Vec<u64> = [], h: Vec<u64> = [] }
+
+@derive(Copy)
+priv struct Slot { shelf: u64 = 0, col: u64 = 0, row: u64 = 0, here: bool = false }
+
+/// The numbers of the channels: gutters first, then gaps, then aisles.
+priv struct Channels { gutter: Vec<u64>, gap: Vec<Vec<u64>>, aisle: u64, count: u64 }
+
+priv struct Lanes2 { runs: Vec<Strand> = [], known: Map<(u64, u64), u64> = Map.new(), many: Vec<u64> }
+
+priv fn Lanes2.run(mut l: Lanes2, chan: u64, bundle: u64) -> u64 {
+    if l.known.get_cloned((chan, bundle)) is .Some(q) { return q }
+    let n = l.runs.len()
+    l.known.insert((chan, bundle), n)
+    l.runs.push(Strand { chan, lo: std.f64.INFINITY, hi: 0.0 - std.f64.INFINITY })
+    l.many[chan] += 1
+    n
+}
+
+/// Places every card and leads every link. Cards marked `moved` keep the place they have.
+pub fn lay_out(mut g: Graph, plan: Plan) -> Routes {
+    let n = g.cards.len()
+    let slots: Vec<Slot> = Vec.filled(n, Slot {})
+    let gutters: Vec<u64> = []
+    let gaps: Vec<Vec<u64>> = []
+    let next: u64 = 0
+    for r in 0..plan.shelves.len() { gutters.push(next); next += plan.shelves[r].cols.len() + 1 }
+    for r in 0..plan.shelves.len() {
+        let one: Vec<u64> = []
+        for c in 0..plan.shelves[r].cols.len() {
+            one.push(next)
+            let col: view Vec<u64> = plan.shelves[r].cols[c]
+            if !col.is_empty() { next += col.len() - 1 }
+            for k in 0..col.len() { slots[col[k]] = Slot { shelf: r, col: c, row: k, here: true } }
+        }
+        gaps.push(one)
+    }
+    let ch = Channels { gutter: gutters, gap: gaps, aisle: next, count: next + plan.shelves.len() + 1 }
+    let kept: Vec<(f64, f64)> = []
+    for c in g.cards { kept.push((c.x, c.y)) }
+    // As wide as the widest in the column, so that every column has straight sides. A card that was dragged away still
+    // counts, or the others would move over as soon as it left.
+    for s in plan.shelves { for c in s.cols { let w: f64 = 0.0; for i in c { w = w.max(g.cards[i].w) }; for i in c { if !g.cards[i].moved { g.cards[i].w = w } } } }
+    let m = Measures.of(plan)
+    m.across(plan, g, ch, [])
+    m.down(plan, g, ch, [])
+    m.place(plan, mut g)
+
+    let l = Lanes2 { many: Vec.filled(ch.count, 0) }
+    let ways: Vec<Path2> = []
+    for t in g.ties { ways.push(way_of(t, g, plan, slots, ch, m, mut l)) }
+    // First how many run side by side in each gutter, which gives the columns their places; then the same for the gaps.
+    for i in 0..ways.len() { ways[i].gather_down(g, g.ties[i], m, mut l) }
+    let stubs: Vec<Stub> = []
+    m.across(plan, g, ch, tracks(mut l, 0, ch.gap_first(plan), stubs))
+    for i in 0..ways.len() { ways[i].gather_across(m, ch, mut l) }
+    m.down(plan, g, ch, tracks(mut l, ch.gap_first(plan), ch.count, stubs))
+    m.place(plan, mut g)
+    m.set_passes(plan, g, ch, mut l)
+    // Now that everything has its height, the lines in the gutters are put in the order that crosses least.
+    for k in 0..l.runs.len() { if l.runs[k].chan < ch.gap_first(plan) { l.runs[k].lo = std.f64.INFINITY; l.runs[k].hi = 0.0 - std.f64.INFINITY } }
+    for i in 0..ways.len() { ways[i].gather_exact(g, g.ties[i], m, mut l, mut stubs) }
+    let used = tracks(mut l, 0, ch.gap_first(plan), stubs)
+    m.set_gutters(plan, ch, used, mut l)
+
+    let out = Routes {}
+    let strays: Vec<bool> = Vec.filled(ways.len(), false)
+    let away: Vec<u64> = []
+    for i in 0..n { if g.cards[i].moved { g.cards[i].x = kept[i].0; g.cards[i].y = kept[i].1; away.push(i) } }
+    for i in 0..ways.len() {
+        let t: view Tie = g.ties[i]
+        let from = out.pts.len()
+        if g.cards[t.from].moved || g.cards[t.to].moved || ways[i].gutter.is_empty() { strays[i] = true } else {
+            ways[i].draw(g, t, l, mut out.pts)
+            for k in away { if !clear_of(out.pts.view_of()[from..out.pts.len()], g.cards[k], 6.0) { strays[i] = true } }
+        }
+        if strays[i] { out.pts.truncate(from); for p in free_way(g, t) { out.pts.push(p) } }
+        out.ends.push(out.pts.len())
+    }
+    out
+}
+
+priv fn Channels.gap_first(c: Channels, plan: Plan) -> u64 { let n: u64 = 0; for s in plan.shelves { n += s.cols.len() + 1 }; let _ = c; n }
+
+/// Where columns, gutters, gaps and aisles are.
+priv struct Measures {
+    /// For every shelf: the left side of each gutter, and one more for the end; and the left side of each column.
+    gx: Vec<Vec<f64>>
+    cx: Vec<Vec<f64>>
+    /// The middle of each gutter.
+    gm: Vec<Vec<f64>>
+    top: Vec<f64>
+    bottom: Vec<f64>
+    /// The middle of each gap, by its channel.
+    mid: Vec<f64>
+    /// The top of each card, by shelf, column and row.
+    ys: Vec<Vec<Vec<f64>>>
+}
+
+priv fn Measures.of(p: Plan) -> Measures {
+    let m = Measures { gx: [], cx: [], gm: [], top: [], bottom: [], mid: [], ys: [] }
+    for _ in p.shelves { m.gm.push([]); m.gx.push([]); m.cx.push([]); m.top.push(0.0); m.bottom.push(0.0); m.ys.push([]) }
+    m
+}
+
+priv fn many_at(used: Vec<u64>, k: u64) -> f64 { if k < used.len() { used[k].to_f64() } else { 0.0 } }
+
+priv fn Measures.across(mut m: Measures, p: Plan, g: Graph, ch: Channels, used: Vec<u64>) {
+    let farthest: f64 = 0.0
+    // The tables without links begin at one line, which is past the widest shelf.
+    for pass in 0..2u64 {
+        for r in 0..p.shelves.len() {
+            let s: view Shelf = p.shelves[r]
+            let x: f64 = 0.0
+            let (gx, cx, gm): (Vec<f64>, Vec<f64>, Vec<f64>) = ([], [], [])
+            for c in 0..s.cols.len() + 1 {
+                let lines = many_at(used, ch.gutter[r] + c)
+                let edge = c == 0 || c == s.cols.len()
+                let room = (SIDE * 2.0 + (lines - 1.0).max(0.0) * APART).max(if edge && lines == 0.0 { 0.0 } else { GUTTER_LEAST }) + (if c > 0 && c < s.loose && s.starts.contains(c) { GROUP_MORE } else { 0.0 })
+                gx.push(x)
+                gm.push(x + room / 2.0)
+                x += room
+                if c == s.loose && c > 0 { if pass == 0 { farthest = farthest.max(x) } else { x = farthest + LOOSE_MORE } }
+                if c < s.cols.len() { cx.push(x); let w: f64 = 176.0; for i in s.cols[c] { if !g.cards[i].moved { w = w.max(g.cards[i].w) } }; x += w }
+            }
+            gx.push(x)
+            m.gx[r] = gx
+            m.cx[r] = cx
+            m.gm[r] = gm
+        }
+    }
+}
+
+/// Heights keep to a lattice, and every other column is half a line lower. So the ends of two links that face each other
+/// never lie on one line and look like one.
+priv const LATTICE: f64 = CARD_LINE
+
+priv fn Measures.down(mut m: Measures, p: Plan, g: Graph, ch: Channels, used: Vec<u64>) {
+    let first = ch.gap_first(p)
+    let mid: Vec<f64> = Vec.filled(ch.count - first, 0.0)
+    let y: f64 = 0.0
+    for r in 0..p.shelves.len() {
+        let s: view Shelf = p.shelves[r]
+        let lines = many_at(used, ch.aisle - first + r)
+        let aisle = if r == 0 { 0.0 } else { (SIDE * 2.0 + lines * APART).max(AISLE) }
+        mid[ch.aisle - first + r] = if r == 0 { 0.0 - SIDE } else { y + aisle / 2.0 }
+        y = ((y + aisle) / LATTICE).ceil() * LATTICE
+        m.top[r] = y
+        let low = y
+        let cols: Vec<Vec<f64>> = []
+        for c in 0..s.cols.len() {
+            let half = if c % 2 == 1 { LATTICE / 2.0 } else { 0.0 }
+            let at = y + half
+            let ys: Vec<f64> = []
+            for k in 0..s.cols[c].len() {
+                if k > 0 {
+                    let room = CARD_GAP.max((many_at(used, ch.gap[r][c] - first + k - 1) - 1.0) * APART + 24.0)
+                    let next = ((at + room - half) / LATTICE).ceil() * LATTICE + half
+                    mid[ch.gap[r][c] - first + k - 1] = (at + next) / 2.0
+                    at = next
+                }
+                ys.push(at)
+                at += g.cards[s.cols[c][k]].h
+            }
+            low = low.max(at)
+            cols.push(ys)
+        }
+        m.ys[r] = cols
+        m.bottom[r] = low
+        y = low
+    }
+    let last = p.shelves.len()
+    mid[ch.aisle - first + last] = y + SIDE + many_at(used, ch.aisle - first + last) * APART / 2.0
+    if last > 0 { mid[ch.aisle - first] = m.top[0] - SIDE - many_at(used, ch.aisle - first) * APART / 2.0 }
+    m.mid = mid
+}
+
+priv fn Measures.place(m: Measures, p: Plan, mut g: Graph) {
+    for r in 0..p.shelves.len() { for c in 0..p.shelves[r].cols.len() { for k in 0..p.shelves[r].cols[c].len() {
+        let i = p.shelves[r].cols[c][k]
+        g.cards[i].x = m.cx[r][c]
+        g.cards[i].y = m.ys[r][c][k]
+    } } }
+}
+
+priv fn Measures.gutter_mid(m: Measures, r: u64, c: u64) -> f64 { m.gm[r][c] }
+
+/// Links that come from everywhere to one column share their lines from where they meet.
+priv fn bundle_of(t: Tie) -> u64 { t.to * 4096 + (if t.to_cols.is_empty() { 0 } else { std.num.min<u64>(t.to_cols[0], 4095) }) }
+
+priv fn port_y(g: Graph, i: u64, cols: Vec<u64>) -> f64 { g.cards[i].y + (if cols.is_empty() { CARD_HEAD / 2.0 } else { g.cards[i].line_at(cols[0]) }) }
+
+/// Chooses the gutters, gaps and aisles a link goes through.
+priv fn way_of(t: Tie, g: Graph, p: Plan, slots: Vec<Slot>, ch: Channels, m: Measures, mut l: Lanes2) -> Path2 {
+    let w = Path2 {}
+    let (a, b) = (slots[t.from], slots[t.to])
+    if !a.here || !b.here { return w }
+    let me = bundle_of(t)
+    let first = ch.gap_first(p)
+    let (ya, yb) = (port_y(g, t.from, t.cols), port_y(g, t.to, t.to_cols))
+    if a.shelf != b.shelf {
+        let (xa, xb) = (g.cards[t.from].x, g.cards[t.to].x)
+        let right = xb + g.cards[t.to].w / 2.0 > xa + g.cards[t.from].w / 2.0
+        let ga = if right { a.col + 1 } else { a.col }
+        let gb = if right { b.col } else { b.col + 1 }
+        // Straight up or down, the same side of both is nearer.
+        if (xa - xb).abs() < 120.0 { gb = if right { b.col + 1 } else { b.col } }
+        let to = m.gutter_mid(b.shelf, gb)
+        w.shelf.push(a.shelf); w.gutter.push(ga)
+        let r = a.shelf
+        while r != b.shelf {
+            let down = r < b.shelf
+            w.pass.push(.Aisle { k: if down { r + 1 } else { r } })
+            r = if down { r + 1 } else { r - 1 }
+            if r == b.shelf { w.shelf.push(r); w.gutter.push(gb); break }
+            let best: u64 = 0
+            for c in 0..std.num.min<u64>(p.shelves[r].loose, p.shelves[r].cols.len()) + 1 { if (m.gutter_mid(r, c) - to).abs() < (m.gutter_mid(r, best) - to).abs() { best = c } }
+            w.shelf.push(r); w.gutter.push(best)
+        }
+    } else {
+        let r = a.shelf
+        let (ga, gb) = (a.col + 1, b.col)
+        if b.col < a.col { ga = a.col; gb = b.col + 1 }
+        if b.col == a.col {
+            // Around the side where there is less already.
+            let (right, left) = (ch.gutter[r] + a.col + 1, ch.gutter[r] + a.col)
+            let use_left = l.known.contains((left, me)) || !(l.known.contains((right, me))) && l.many[left] + 1 < l.many[right] && t.from != t.to
+            ga = if use_left { a.col } else { a.col + 1 }
+            gb = ga
+        }
+        w.shelf.push(r); w.gutter.push(ga)
+        let y = ya
+        let at = ga
+        while at != gb {
+            let right = gb > at
+            let c = if right { at } else { at - 1 }
+            let best: Pass = .Aisle { k: r }
+            let least = y - m.top[r] + (yb - m.top[r]) * 0.5 + 90.0
+            let under = (m.bottom[r] - y) + (m.bottom[r] - yb) * 0.5 + 90.0
+            let to = m.mid[ch.aisle - first + r]
+            if under < least { best = .Aisle { k: r + 1 }; least = under; to = m.mid[ch.aisle - first + r + 1] }
+            let cards = p.shelves[r].cols[c].len()
+            for k in 0..(if cards > 0 { cards - 1 } else { 0 }) {
+                let chan = ch.gap[r][c] + k
+                let gy = m.mid[chan - first]
+                let known = l.known.contains((chan, me))
+                let cost = (gy - y).abs() + (gy - yb).abs() * 0.5 + (if known { 0.0 } else { 20.0 + l.many[chan].to_f64() * 9.0 })
+                if cost < least { least = cost; best = .Gap { col: c, gap: k }; to = gy }
+            }
+            y = to
+            at = if right { at + 1 } else { at - 1 }
+            // Along an aisle it goes on without turning into every gutter.
+            let on = w.pass.len()
+            let same = if on > 0 && best is .Aisle { k } { let q = k; w.pass[on - 1] is .Aisle { k: z } && z == q } else { false }
+            if same { w.gutter[on] = at } else { w.pass.push(best); w.shelf.push(r); w.gutter.push(at) }
+        }
+    }
+    w.from_right = w.gutter[0] == a.col + 1
+    w.to_left = w.gutter[w.gutter.len() - 1] == b.col
+    for k in 0..w.gutter.len() { w.v.push(l.run(ch.gutter[w.shelf[k]] + w.gutter[k], me)) }
+    for k in 0..w.pass.len() { w.h.push(l.run(match w.pass[k] { .Aisle { k: q } => ch.aisle + q, .Gap { col, gap } => ch.gap[w.shelf[k]][col] + gap }, me)) }
+    // What is known until now is only about where things are.
+    for h in 0..w.h.len() { let at = m.mid[l.runs[w.h[h]].chan - first]; l.runs[w.h[h]].pos = at }
+    w
+}
+
+priv fn Strand.stretch(mut r: Strand, a: f64, b: f64) { r.lo = r.lo.min(a).min(b); r.hi = r.hi.max(a).max(b) }
+
+priv fn Path2.gather_down(w: Path2, g: Graph, t: Tie, m: Measures, mut l: Lanes2) {
+    let _ = m
+    let y = port_y(g, t.from, t.cols)
+    for k in 0..w.v.len() {
+        let next = if k < w.h.len() { l.runs[w.h[k]].pos } else { port_y(g, t.to, t.to_cols) }
+        l.runs[w.v[k]].stretch(y, next)
+        y = next
+    }
+}
+
+priv fn Path2.gather_across(w: Path2, m: Measures, ch: Channels, mut l: Lanes2) {
+    let _ = ch
+    for k in 0..w.h.len() {
+        let (a, b) = (m.gutter_mid(w.shelf[k], w.gutter[k]), m.gutter_mid(w.shelf[k + 1], w.gutter[k + 1]))
+        l.runs[w.h[k]].stretch(a, b)
+    }
+}
+
+/// The same as `gather_down`, with every height as it will be, and which side each turn is on.
+priv fn Path2.gather_exact(w: Path2, g: Graph, t: Tie, m: Measures, mut l: Lanes2, mut stubs: Vec<Stub>) {
+    let y = port_y(g, t.from, t.cols)
+    // A line that leaves a card at its right comes into the gutter from the left.
+    let low = w.from_right
+    for k in 0..w.v.len() {
+        l.runs[w.v[k]].stretch(y, y)
+        stubs.push(Stub { run: w.v[k], at: y, low })
+        let on = k < w.h.len()
+        let next = if on { l.runs[w.h[k]].pos } else { port_y(g, t.to, t.to_cols) }
+        let right = if on { m.gm[w.shelf[k + 1]][w.gutter[k + 1]] > m.gm[w.shelf[k]][w.gutter[k]] } else { w.to_left }
+        l.runs[w.v[k]].stretch(next, next)
+        stubs.push(Stub { run: w.v[k], at: next, low: !right })
+        low = right
+        y = next
+    }
+}
+
+/// Gives the runs of every channel from `from` up to `to` a track each, so that none that lie side by side share one.
+/// Gives back how many tracks each channel has.
+priv fn tracks(mut l: Lanes2, from: u64, to: u64, stubs: Vec<Stub>) -> Vec<u64> {
+    let used: Vec<u64> = Vec.filled(to - from, 0)
+    let order: Vec<(u64, f64, u64)> = []
+    for i in 0..l.runs.len() { let r: view Strand = l.runs[i]; if r.chan >= from && r.chan < to && r.hi >= r.lo { order.push((r.chan, r.lo, i)) } }
+    order.sort_by { a, b => if a.0 != b.0 { if a.0 < b.0 { .Less } else { .Greater } } else if a.1 != b.1 { if a.1 < b.1 { .Less } else { .Greater } } else if a.2 < b.2 { .Less } else { .Greater } }
+    // The turns of every run, together.
+    let start: Vec<u64> = Vec.filled(l.runs.len() + 1, 0)
+    for s in stubs { start[s.run + 1] += 1 }
+    for i in 0..l.runs.len() { start[i + 1] += start[i] }
+    let turns: Vec<Stub> = stubs.clone()
+    let fill = start.clone()
+    for s in stubs { turns[fill[s.run]] = s; fill[s.run] += 1 }
+    let i: u64 = 0
+    while i < order.len() {
+        let end = i
+        while end < order.len() && order[end].0 == order[i].0 { end += 1 }
+        let most: u64 = 0
+        if stubs.is_empty() || end - i == 1 || end - i > 60 {
+            let free: Vec<f64> = []
+            for k in i..end {
+                let r = order[k].2
+                let t = free.len()
+                for q in 0..free.len() { if free[q] + 6.0 < l.runs[r].lo { t = q; break } }
+                if t == free.len() { free.push(0.0) }
+                free[t] = l.runs[r].hi
+                l.runs[r].track = t
+            }
+            most = free.len()
+        } else {
+            // One after the other is put where it crosses the fewest that are there already.
+            let line: Vec<u64> = []
+            for k in i..end {
+                let r = order[k].2
+                let sum: u64 = 0
+                for q in line { sum += crossings(l, turns, start, r, q) }
+                let (best, least) = (0u64, sum)
+                for q in 0..line.len() {
+                    sum = sum + crossings(l, turns, start, line[q], r) - crossings(l, turns, start, r, line[q])
+                    if sum < least { least = sum; best = q + 1 }
+                }
+                line.push(r)
+                let q = line.len() - 1
+                while q > best { line.swap(q, q - 1); q -= 1 }
+            }
+            for a in 0..line.len() {
+                let t: u64 = 0
+                for b in 0..a { if l.runs[line[b]].hi + 6.0 >= l.runs[line[a]].lo && l.runs[line[a]].hi + 6.0 >= l.runs[line[b]].lo { t = std.num.max<u64>(t, l.runs[line[b]].track + 1) } }
+                l.runs[line[a]].track = t
+                most = std.num.max<u64>(most, t + 1)
+            }
+        }
+        used[order[i].0 - from] = most
+        i = end
+    }
+    used
+}
+
+/// How many lines cross when run `a` lies to the left of run `b`.
+priv fn crossings(l: Lanes2, turns: Vec<Stub>, start: Vec<u64>, a: u64, b: u64) -> u64 {
+    let n: u64 = 0
+    let (p, q): (view Strand, view Strand) = (l.runs[a], l.runs[b])
+    for k in start[b]..start[b + 1] { let s = turns[k]; if s.low && s.at > p.lo && s.at < p.hi { n += 1 } }
+    for k in start[a]..start[a + 1] { let s = turns[k]; if !s.low && s.at > q.lo && s.at < q.hi { n += 1 } }
+    n
+}
+
+priv fn Measures.set_passes(m: Measures, p: Plan, g: Graph, ch: Channels, mut l: Lanes2) {
+    let _ = g
+    let first = ch.gap_first(p)
+    let most: Vec<u64> = Vec.filled(ch.count, 0)
+    for r in l.runs { if r.chan >= first { most[r.chan] = std.num.max<u64>(most[r.chan], r.track + 1) } }
+    for i in 0..l.runs.len() { let c = l.runs[i].chan; if c >= first { let at = m.mid[c - first] + (l.runs[i].track.to_f64() - (most[c] - 1).to_f64() / 2.0) * APART; l.runs[i].pos = at } }
+}
+
+priv fn Measures.set_gutters(m: Measures, p: Plan, ch: Channels, used: Vec<u64>, mut l: Lanes2) {
+    let (mid, room): (Vec<f64>, Vec<f64>) = ([], [])
+    for r in 0..p.shelves.len() { for c in 0..p.shelves[r].cols.len() + 1 { mid.push(m.gm[r][c]); room.push((m.gm[r][c] - m.gx[r][c]) * 2.0) } }
+    let first = ch.gap_first(p)
+    for i in 0..l.runs.len() {
+        let c = l.runs[i].chan
+        if c >= first { continue }
+        let n = std.num.max<u64>(used[c], 1)
+        // The order that crosses least can ask for more lines than there was room made for. Then they move closer.
+        let step = if n > 1 { APART.min((room[c] - SIDE * 1.6) / (n - 1).to_f64()) } else { 0.0 }
+        l.runs[i].pos = mid[c] + (l.runs[i].track.to_f64() - (n - 1).to_f64() / 2.0) * step
+    }
+}
+
+priv fn turn(mut pts: Vec<(f64, f64)>, from: u64, x: f64, y: f64) {
+    let n = pts.len()
+    if n > from && (pts[n - 1].0 - x).abs() < 0.01 && (pts[n - 1].1 - y).abs() < 0.01 { return }
+    if n > from + 1 && ((pts[n - 1].0 - x).abs() < 0.01 && (pts[n - 2].0 - x).abs() < 0.01 || (pts[n - 1].1 - y).abs() < 0.01 && (pts[n - 2].1 - y).abs() < 0.01) { pts[n - 1] = (x, y); return }
+    pts.push((x, y))
+}
+
+priv fn Path2.draw(w: Path2, g: Graph, t: Tie, l: Lanes2, mut pts: Vec<(f64, f64)>) {
+    let from = pts.len()
+    let (a, b): (view Card, view Card) = (g.cards[t.from], g.cards[t.to])
+    let y = port_y(g, t.from, t.cols)
+    turn(mut pts, from, if w.from_right { a.x + a.w } else { a.x }, y)
+    for k in 0..w.v.len() {
+        let x = l.runs[w.v[k]].pos
+        turn(mut pts, from, x, y)
+        y = if k < w.h.len() { l.runs[w.h[k]].pos } else { port_y(g, t.to, t.to_cols) }
+        turn(mut pts, from, x, y)
+    }
+    turn(mut pts, from, if w.to_left { b.x } else { b.x + b.w }, y)
+}
+
+/// Whether a line keeps `pad` away from a card, or at least outside it.
+pub fn clear_of(pts: [(f64, f64)], c: Card, pad: f64) -> bool {
+    for i in 1..pts.len() {
+        let (p, q) = (pts[i - 1], pts[i])
+        if p.0.max(q.0) > c.x - pad && p.0.min(q.0) < c.x + c.w + pad && p.1.max(q.1) > c.y - pad && p.1.min(q.1) < c.y + c.h + pad { return false }
+    }
+    true
+}
+
+// ---- Around cards that were dragged
+
+/// How far a line keeps from a card it goes around, and how much of a detour a corner is worth.
+priv const KEEP: f64 = 14.0
+priv const CORNER: f64 = 40.0
+
+/// A way for one link among cards that stand anywhere.
+pub fn free_way(g: Graph, t: Tie) -> Vec<(f64, f64)> {
+    let (a, b): (view Card, view Card) = (g.cards[t.from], g.cards[t.to])
+    let (ya, yb) = (port_y(g, t.from, t.cols), port_y(g, t.to, t.to_cols))
+    if t.from == t.to { let x = a.x + a.w; return [(x, ya), (x + SIDE + 4.0, ya), (x + SIDE + 4.0, yb), (x, yb)] }
+    // A card that is held over another has no way out, and there is no need to look for one.
+    let out = (g.open_at(a.x + a.w + SIDE, ya) || g.open_at(a.x - SIDE, ya)) && (g.open_at(b.x - SIDE, yb) || g.open_at(b.x + b.w + SIDE, yb))
+    let best: Vec<(f64, f64)> = []
+    for reach in [260.0f64, 900.0] {
+        let near: Vec<u64> = []
+        let (x0, x1) = (a.x.min(b.x) - reach, (a.x + a.w).max(b.x + b.w) + reach)
+        let (y0, y1) = (ya.min(yb) - reach, ya.max(yb) + reach)
+        for i in 0..g.cards.len() { let c: view Card = g.cards[i]; if c.x < x1 && c.x + c.w > x0 && c.y < y1 && c.y + c.h > y0 { near.push(i) } }
+        best = straight_way(g, near, t, ya, yb)
+        if !best.is_empty() { return best }
+        if !out { break }
+        best = found_way(g, near, t, ya, yb)
+        if !best.is_empty() { return best }
+    }
+    // Hemmed in on all sides. It goes straight there, which is still better than not at all.
+    plain_way(g, t)
+}
+
+/// Straight there, whatever is on the way.
+pub fn plain_way(g: Graph, t: Tie) -> Vec<(f64, f64)> {
+    let (a, b): (view Card, view Card) = (g.cards[t.from], g.cards[t.to])
+    let (ya, yb) = (port_y(g, t.from, t.cols), port_y(g, t.to, t.to_cols))
+    let x = if a.x + a.w < b.x { (a.x + a.w + b.x) / 2.0 } else { (a.x + a.w).max(b.x + b.w) + SIDE }
+    let right = a.x + a.w < b.x
+    [(a.x + a.w, ya), (x, ya), (x, yb), (if right { b.x } else { b.x + b.w }, yb)]
+}
+
+priv fn Graph.open_at(g: Graph, x: f64, y: f64) -> bool { !(g.cards.any { c => x > c.x - 8.0 && x < c.x + c.w + 8.0 && y > c.y - 8.0 && y < c.y + c.h + 8.0 }) }
+
+/// With one line up or down, if that is enough.
+priv fn straight_way(g: Graph, near: Vec<u64>, t: Tie, ya: f64, yb: f64) -> Vec<(f64, f64)> {
+    let (a, b): (view Card, view Card) = (g.cards[t.from], g.cards[t.to])
+    // Where no line can go up or down from one end to the other, as stretches from left to right.
+    let shut: Vec<(f64, f64)> = []
+    for i in near {
+        let c: view Card = g.cards[i]
+        let pad = if i == t.from || i == t.to { 0.0 - 1.0 } else { 8.0 }
+        if ya.max(yb) > c.y - pad && ya.min(yb) < c.y + c.h + pad { shut.push((c.x - pad, c.x + c.w + pad)) }
+    }
+    shut.sort()
+    let walls: Vec<(f64, f64)> = []
+    for w in shut {
+        let k = walls.len()
+        if k > 0 && w.0 < walls[k - 1].1 { walls[k - 1].1 = walls[k - 1].1.max(w.1) } else { walls.push(w) }
+    }
+    let best: Option<(f64, f64, f64, f64)> = .None
+    for right in [true, false] { for left in [true, false] {
+        let xa = if right { a.x + a.w } else { a.x }
+        let xb = if left { b.x } else { b.x + b.w }
+        let lo = 0.0 - std.f64.INFINITY
+        let hi = std.f64.INFINITY
+        if right { lo = lo.max(xa + SIDE) } else { hi = hi.min(xa - SIDE) }
+        if left { hi = hi.min(xb - SIDE) } else { lo = lo.max(xb + SIDE) }
+        if lo > hi { continue }
+        let both = lo.is_finite() && hi.is_finite()
+        let mid = (lo + hi) / 2.0
+        // How far each end can go sideways before a card is in the way.
+        let (most, least) = (hi, lo)
+        for i in near {
+            let c: view Card = g.cards[i]
+            let pad = if i == t.from || i == t.to { 0.0 - 1.0 } else { 8.0 }
+            for (x, y, on) in [(xa, ya, right), (xb, yb, !left)] {
+                if y <= c.y - pad || y >= c.y + c.h + pad { continue }
+                if on { if c.x + c.w + pad > x { most = most.min(c.x - pad) } } else if c.x - pad < x { least = least.max(c.x + c.w + pad) }
+            }
+        }
+        if least > most { continue }
+        let at: Vec<f64> = if both { [mid, lo, hi] } else if lo.is_finite() { [lo] } else { [hi] }
+        for i in near { let c: view Card = g.cards[i]; at.push(c.x - KEEP); at.push(c.x + c.w + KEEP) }
+        for x in at {
+            if x < least || x > most { continue }
+            let one = ((x - xa).abs() + (x - xb).abs() + (if both { (x - mid).abs() * 0.05 } else { 0.0 }), xa, x, xb)
+            if best is .Some(was) { if !(one < was) { continue } }
+            // The last wall that begins before here must have ended.
+            let (from, end) = (0u64, walls.len())
+            while from < end { let k = (from + end) / 2; if walls[k].0 < x { from = k + 1 } else { end = k } }
+            if from > 0 && x < walls[from - 1].1 { continue }
+            best = .Some(one)
+        }
+    } }
+    let pts: Vec<(f64, f64)> = []
+    if best is .Some(w) { for p in [(w.1, ya), (w.2, ya), (w.2, yb), (w.3, yb)] { turn(mut pts, 0, p.0, p.1) } }
+    pts
+}
+
+/// The first of a sorted list that is not less.
+priv fn spot_in(list: Vec<f64>, v: f64) -> u64 { let (from, end) = (0u64, list.len()); while from < end { let k = (from + end) / 2; if list[k] < v { from = k + 1 } else { end = k } }; from }
+
+/// The shortest way with the fewest corners, along lines that pass beside cards.
+priv fn found_way(g: Graph, near: Vec<u64>, t: Tie, ya: f64, yb: f64) -> Vec<(f64, f64)> {
+    let (a, b): (view Card, view Card) = (g.cards[t.from], g.cards[t.to])
+    let starts: [f64; 2] = [a.x + a.w + SIDE, a.x - SIDE]
+    let stops: [f64; 2] = [b.x - SIDE, b.x + b.w + SIDE]
+    let (xs, ys): (Vec<f64>, Vec<f64>) = ([starts[0], starts[1], stops[0], stops[1]], [ya, yb])
+    for i in near { let c: view Card = g.cards[i]; xs.push(c.x - KEEP); xs.push(c.x + c.w + KEEP); ys.push(c.y - KEEP); ys.push(c.y + c.h + KEEP) }
+    xs.sort(); xs.dedup(); ys.sort(); ys.dedup()
+    let (w, h) = (xs.len(), ys.len())
+    if w * h > 90_000 { return [] }
+    // Which stretches from one crossing to the next are covered: bit 1 to the right, bit 2 downwards, bit 4 the crossing itself.
+    let shut: Vec<u8> = Vec.filled(w * h, 0)
+    for i in near {
+        let c: view Card = g.cards[i]
+        let (x0, x1, y0, y1) = (c.x - 8.0, c.x + c.w + 8.0, c.y - 8.0, c.y + c.h + 8.0)
+        let (left, top) = (spot_in(xs, x0), spot_in(ys, y0))
+        for iy in (if top > 0 { top - 1 } else { 0 })..h {
+            if ys[iy] >= y1 { break }
+            for ix in (if left > 0 { left - 1 } else { 0 })..w {
+                if xs[ix] >= x1 { break }
+                let (in_x, in_y) = (xs[ix] > x0, ys[iy] > y0)
+                if in_y && ix + 1 < w && xs[ix + 1] > x0 { shut[iy * w + ix] |= 1 }
+                if in_x && iy + 1 < h && ys[iy + 1] > y0 { shut[iy * w + ix] |= 2 }
+                if in_x && in_y { shut[iy * w + ix] |= 4 }
+            }
+        }
+    }
+    let (sy, ty) = (spot_in(ys, ya), spot_in(ys, yb))
+    let far = std.u64.MAX
+    // Two places for every crossing: come to sideways, and come to from above or below.
+    let (cost, back): (Vec<u64>, Vec<u64>) = (Vec.filled(w * h * 2, far), Vec.filled(w * h * 2, far))
+    let next = std.BinaryHeap.new<(u64, u64)>()
+    let done: Vec<bool> = Vec.filled(w * h * 2, false)
+    let goal: [u64; 2] = [ty * w + spot_in(xs, stops[0]), ty * w + spot_in(xs, stops[1])]
+    // What leads away from the end is looked at last. Counted double, that finds a good way soon in place of the best one late.
+    let ahead: Vec<u64> = []
+    for y in ys { for x in xs { ahead.push((((x - stops[0]).abs().min((x - stops[1]).abs()) + (y - yb).abs()) * 16.0).to_u64()) } }
+    for x in starts { let k = (sy * w + spot_in(xs, x)) * 2; if shut[k / 2] & 4 == 0 { cost[k] = 0; next.push((far - ahead[k / 2], k)) } }
+    let end = far
+    while next.pop() is .Some(top) {
+        let k = top.1
+        let cell = k / 2
+        let c = cost[k]
+        if done[k] { continue }
+        done[k] = true
+        if cell == goal[0] || cell == goal[1] { end = k; break }
+        let (ix, iy, down) = (cell % w, cell / w, k % 2)
+        for dir in 0..4u64 {
+            let (to, long, open): (u64, f64, bool) = match dir {
+                0 => if ix + 1 < w { (cell + 1, xs[ix + 1] - xs[ix], shut[cell] & 1 == 0) } else { continue }
+                1 => if ix > 0 { (cell - 1, xs[ix] - xs[ix - 1], shut[cell - 1] & 1 == 0) } else { continue }
+                2 => if iy + 1 < h { (cell + w, ys[iy + 1] - ys[iy], shut[cell] & 2 == 0) } else { continue }
+                _ => if iy > 0 { (cell - w, ys[iy] - ys[iy - 1], shut[cell - w] & 2 == 0) } else { continue }
+            }
+            if !open { continue }
+            let way = dir / 2
+            let more = c + ((long + (if way != down { CORNER } else { 0.0 })) * 8.0).to_u64() + 1
+            let q = to * 2 + way
+            if !done[q] && more < cost[q] { cost[q] = more; back[q] = k; next.push((far - more - ahead[to], q)) }
+        }
+    }
+    if end == far { return [] }
+    let line: Vec<(f64, f64)> = []
+    let k = end
+    while k != far { line.push((xs[k / 2 % w], ys[k / 2 / w])); k = back[k] }
+    line.reverse()
+    let first = line[0].0
+    let last = line[line.len() - 1].0
+    let out: Vec<(f64, f64)> = []
+    turn(mut out, 0, if first == starts[0] { a.x + a.w } else { a.x }, ya)
+    for p in line { turn(mut out, 0, p.0, p.1) }
+    turn(mut out, 0, if last == stops[0] { b.x } else { b.x + b.w }, yb)
+    out
+}
+
+priv fn Graph.fits(g: Graph, i: u64, x: f64, y: f64) -> bool {
+    let c: view Card = g.cards[i]
+    for k in 0..g.cards.len() { let o: view Card = g.cards[k]; if k != i && x < o.x + o.w + KEEP && x + c.w + KEEP > o.x && y < o.y + o.h + KEEP && y + c.h + KEEP > o.y { return false } }
+    true
+}
+
+/// The nearest place to where a card is that covers no other.
+pub fn free_place(g: Graph, i: u64) -> (f64, f64) {
+    let c: view Card = g.cards[i]
+    if g.fits(i, c.x, c.y) { return (c.x, c.y) }
+    // Beside, above or below whichever is in the way.
+    let best: Option<(f64, f64, f64)> = .None
+    let (xs, ys): (Vec<f64>, Vec<f64>) = ([c.x], [c.y])
+    for k in 0..g.cards.len() {
+        let o: view Card = g.cards[k]
+        if k == i || (o.x - c.x).abs() > 1500.0 || (o.y - c.y).abs() > 1500.0 { continue }
+        xs.push(o.x + o.w + CARD_GAP); xs.push(o.x - c.w - CARD_GAP); ys.push(o.y + o.h + CARD_GAP); ys.push(o.y - c.h - CARD_GAP)
+    }
+    let tries: Vec<(f64, f64, f64)> = []
+    for x in xs { for y in ys { tries.push(((x - c.x).hypot(y - c.y), x, y)) } }
+    tries.sort()
+    for t in tries { if g.fits(i, t.1, t.2) { best = .Some(t); break } }
+    if best is .Some(t) { (t.1, t.2) } else { (c.x, c.y) }
+}

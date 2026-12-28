@@ -23,6 +23,8 @@ Shapes from every database become one type, `Geo` in `core/geo.blood`. `core/ear
 
 Suggestions start with `core/scope.blood`, which reads a half-written statement into queries and what each of them reads from. `core/suggest.blood` then offers what the place of the caret can name. A list that opened by itself is `quiet`: nothing in it is chosen, so Return, Tab and Escape mean what they always do. Columns are fetched when a table is first named, and the functions of a database once, after the first columns.
 
+A diagram starts with three questions to the catalogue (`db/plan.blood`) instead of a few for each table. `core/arrange.blood` gathers linked tables into groups and decides who stands beside whom, `core/route.blood` leads every link through the gutters between cards and never under one, and `core/board_note.blood` remembers the outcome by the names of tables, so a diagram looks the same the next time. The window draws each card once and then moves it. From far away only names are drawn, and from farther only blocks.
+
 Each connection has two lanes, so a slow query never blocks browsing.
 
 ## How it looks
@@ -56,6 +58,19 @@ A release build on an Apple M6, December 2026:
 | Suggestions for one key, with 5,000 tables of up to 1,000 columns | up to 1 ms, 1.4 ms at the end of a long script |
 | Exporting 1,000,000 rows of 10 columns to Excel | 5 s, 71 MB, 550 MB of memory at its peak |
 | The app on disk | 9.4 MB, 0.5 MB of it coast. The download is 5.5 MB |
+
+A diagram, with the time of a whole picture from input to the screen buffer, in a window of 1180×760. The database is a SQLite file from `scripts/made_up_schema`, and `scripts/play` times it with its steps `opening`, `glide`, `swell` and `haul`:
+
+| | 20 tables | 640 tables | 2,000 tables |
+| --- | --- | --- | --- |
+| Open, once the tables are known | 2.9 ms | 8.3 ms | 12.1 ms |
+| Open, with reading every column and key | 17 ms | 22 ms | 41 ms |
+| Pan, 99th percentile | 2.2 ms | 4.3 ms | 5.5 ms |
+| Zoom, 99th percentile | 2.3 ms | 1.7 ms | 2.4 ms |
+| Pan and zoom with a table picked, 99th percentile | 2.7 ms | 3.4 ms | 4.4 ms |
+| Drag the table with the most links, 99th percentile | | 4.1 ms, 11 links | 4.5 to 8.4 ms, 55 links |
+
+In a window of 1720×1080 with 2,000 tables the slowest of these is 7.7 ms.
 
 ## Safety
 

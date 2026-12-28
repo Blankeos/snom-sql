@@ -33,6 +33,7 @@ Or [download the app](https://github.com/Blankeos/snom-sql/releases/latest/downl
 - **Maps.** Shapes from PostGIS, MySQL, GeoPackage, MongoDB and [others](docs/databases.md#shapes) on a map that works offline. Colour them by a column, find a row by its shape, edit as WKT or GeoJSON, export `.geojson`.
 - **Values.** JSON folds, vectors draw, pictures show, enums offer their words, and no number loses a digit.
 - **Structure.** Columns, indexes, keys both ways, and changes with the SQL in view.
+- **Diagram.** Every table and the keys between them, laid out for you, for a database or one schema. Drag cards, show only what is near a table, export PNG, SVG or Mermaid. [2,000 tables stay smooth](docs/design.md#speed).
 - **Files.** Import CSV, JSON and SQL. Export CSV, [Excel](docs/databases.md#excel), JSON and SQL.
 - **Backups.** Back up and restore whole databases with their own tools, like `pg_dump` and `mongodump`. [Which, and how](docs/databases.md#backing-up-and-restoring).
 - **Careful.** Read-only connections, production marked and confirmed, a question before anything is dropped or emptied.

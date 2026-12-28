@@ -31,7 +31,7 @@ pub const GUTTER: f32 = 50.0
 // ---- Tabs
 
 @derive(Copy, Eq, Show)
-pub enum TabKind { Query, Table }
+pub enum TabKind { Query, Table, Diagram }
 
 @derive(Copy, Eq, Show)
 pub enum Side { Data, Map, Structure, Sql }
@@ -95,6 +95,8 @@ pub struct Tab {
     /// Rows are being fetched to go below the ones already here.
     adding: bool = false
     chart: Chart = Chart {}
+    // A diagram
+    board: Board = Board {}
 }
 
 pub fn Tab.rows(t: Tab) -> Option<view Rows> { if t.at < t.results.len() { .Some(t.results[t.at].rows) } else { .None } }
@@ -129,6 +131,10 @@ pub struct Session {
     calls: Vec<Call> = []
     called: bool = false
     asked: Set<str> = Set.new()
+    /// Every table with its columns and keys, for diagrams, whether that is so, and how often it was read.
+    plan: Vec<Shape> = []
+    planned: bool = false
+    plan_rev: u64 = 0
     tabs: Vec<Tab> = []
     tab: u64 = 0
 }
@@ -159,7 +165,7 @@ pub struct Form {
 pub enum Blank { Url, Name, Host, Port, User, Password, Database, Path, Options, SshHost, SshPort, SshUser, SshKey, SshPassword }
 
 @derive(Copy, Eq, Show)
-pub enum Hunt { Commands, Tables, History, Themes }
+pub enum Hunt { Commands, Tables, History, Themes, Board }
 
 pub struct Palette { hunt: Hunt = .Commands, text: str = "", at: u64 = 0, sy: f64 = 0.0 }
 
@@ -171,6 +177,7 @@ pub struct Offer { name: str, note: str = "", keys: str = "", act: Act, also: st
 pub enum Act {
     None, NewQuery, NewConnection, Home, Settings, Keys, History, Tables, Export, Import, Backup, Restore, Reload, SideBar, Details, Vim, Shade, System, Themes, NewTheme, Newest, AddRow, Filter, Show { side: Side }, CloseTab, Disconnect, Run, RunAll, Save, Format, Ask, Helper
     Look { id: str }, Open { ix: u64 }, Structure { ix: u64 }, Past { ix: u64 }, Kept { id: u64 }, Connect { id: u64 }, Session { ix: u64 }, Database { name: str }
+    Diagram, DiagramOf { name: str }, InDiagram { ix: u64 }, BoardGo { key: str }
 }
 
 @derive(Copy, Eq, Show)
@@ -203,7 +210,7 @@ pub enum Sheet {
 }
 
 @derive(Eq, Show)
-pub enum Menu { None, More, Column { filter: u64, x: f32, y: f32 }, Op { filter: u64, x: f32, y: f32 }, Session, Database, Engine, Thing { ix: u64, x: f32, y: f32 }, Cell { x: f32, y: f32 }, Tint { x: f32, y: f32 }, Choice { x: f32, y: f32, at: u64 }, MapTo { col: u64, x: f32, y: f32 } }
+pub enum Menu { None, Board { x: f32, y: f32 }, BoardFile, BoardOf, More, Column { filter: u64, x: f32, y: f32 }, Op { filter: u64, x: f32, y: f32 }, Session, Database, Engine, Thing { ix: u64, x: f32, y: f32 }, Cell { x: f32, y: f32 }, Tint { x: f32, y: f32 }, Choice { x: f32, y: f32, at: u64 }, MapTo { col: u64, x: f32, y: f32 } }
 
 @derive(Copy, Eq, Show)
 pub enum PasteTo { Editor, Grid }
@@ -213,7 +220,7 @@ pub enum PasteTo { Editor, Grid }
 pub enum Need {
     Copy { text: str }, Paste
     Job { lane: u64, job: u64 }, Stop { lane: u64 }
-    SaveSettings, SaveProfiles, SaveKept, SavePast, SaveDesks, SaveMade
+    SaveSettings, SaveProfiles, SaveKept, SavePast, SaveDesks, SaveMade, SaveBoards
     /// Starts the copy that waits, with the password of its connection.
     Copying { sure: bool }
     /// A text that turned out to be no backup, and a file to look at.
@@ -230,7 +237,7 @@ pub enum Flag { Show, ReadOnly, Tunnel, More, Asks }
 pub enum Msg {
     None
     // Raw input for the parts that draw themselves
-    GridIn(ui.InputEvent), EditIn(ui.InputEvent), SideIn(ui.InputEvent), ValueIn(ui.InputEvent), MapIn(ui.InputEvent), OnMap(MapMsg)
+    GridIn(ui.InputEvent), EditIn(ui.InputEvent), SideIn(ui.InputEvent), ValueIn(ui.InputEvent), MapIn(ui.InputEvent), OnMap(MapMsg), BoardIn(ui.InputEvent), OnBoard(BoardDo), BoardOf(Option<str>)
     Split(f32), SideDrag(f32), Hold(Option<f32>), PalAt(u64)
     // Everywhere
     Do(Act), Ask(AskMsg), Back(CopyMsg), Newer(NewerMsg), BackUp(u64), OpenPage(str), Fix, Escape, Enter, CloseMenu, Zoom, SaveKey, FindKey, Tab(i64), Url(str)
@@ -311,4 +318,6 @@ pub struct App {
     near: Near = Near {}
     /// The cell whose bytes go to the file that is being chosen.
     keeping: Option<(u64, u64)> = .None
+    /// The diagram goes to the file that is being chosen, as this.
+    boarding: Option<BoardDo> = .None
 }

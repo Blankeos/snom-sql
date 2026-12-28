@@ -25,6 +25,7 @@ pub fn App.frame(a: App) -> Frame {
     let f = Frame { side, x: side, y: TOP, w: std.num.max<f32>(a.w - side, 200.0), h: std.num.max<f32>(a.h - TOP, 160.0), detail: 0.0, edit: 0.0, text: 0.0, filters: 0.0, grid: 0.0 }
     if !a.has_tab() { return f }
     let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
+    if t.kind is .Diagram { f.grid = std.num.max<f32>(f.h - FOOT, 40.0); return f }
     let rows = t.at < t.results.len() && t.width() > 0
     if a.details && rows && f.w > 620.0 && !(t.kind is .Table && !(t.side is .Data | .Map)) { f.detail = DETAIL }
     if t.kind is .Table {
@@ -68,6 +69,7 @@ pub fn App.settle(mut a: App) {
     if a.proposing() { a.ask_change { mut x => x.view.ew = f.w; x.view.eh = f.text; x.view.limit_edit(size, letter) } }
     if a.sessions[s].tabs[i].kind is .Query { a.sessions[s].tabs[i].refresh(e); a.sessions[s].tabs[i].limit_edit(size, letter) }
     a.map_tick()
+    a.board_tick()
 }
 
 /// A sheet or a menu is in front, so the rest keeps still.
@@ -86,7 +88,7 @@ pub fn App.refocus(mut a: App) {
     if !a.has_tab() { return }
     let k = a.sessions[a.here].tabs[a.sessions[a.here].tab].kind
     if a.sessions[a.here].tabs[a.sessions[a.here].tab].on_map() { a.focus = .Some(map_id(k)); return }
-    a.focus = .Some(if k is .Table { grid_id(.Table) } else { editor_id() })
+    a.focus = .Some(match k { .Table => grid_id(.Table), .Diagram => board_id(), .Query => editor_id() })
 }
 
 impl ui.App<Msg> for App {
@@ -111,6 +113,9 @@ pub fn App.hear_msg(mut a: App, msg: Msg) {
         .SideIn(e) => if e.kind is .Wheel { dy, .. } && a.working() { a.sessions[s].sy = std.num.clamp<f64>(a.sessions[s].sy + dy.to_f64(), 0.0, a.side_most()) }
         .MapIn(e) => a.map_in(e)
         .OnMap(m) => a.map_msg(m)
+        .BoardIn(e) => a.board_in(e)
+        .OnBoard(m) => { a.menu = .None; a.board_do(m) }
+        .BoardOf(x) => { a.menu = .None; a.open_board(x, "") }
         .ValueIn(_) => {}
         .Split(y) => if has { let f = a.frame(); a.sessions[s].tabs[i].split = std.num.clamp<f32>((y - f.y) / (f.h - BAR - FOOT), 0.12, 0.88) }
         .Hold(at) => a.look.hand.at = at
@@ -124,7 +129,7 @@ pub fn App.hear_msg(mut a: App, msg: Msg) {
         .Escape => a.escape()
         .Enter => a.enter()
         .SaveKey => if has { if a.sheet is .Value { .. } { a.hear_msg(.SaveValue) } else if !(a.sheet is .None) { a.enter() } else if a.sessions[s].tabs[i].kind is .Table { a.review() } else { a.act(.Save) } }
-        .FindKey => if has { if a.sessions[s].tabs[i].kind is .Table { a.hear_msg(.Filters) } else { a.open_find() } }
+        .FindKey => if has { match a.sessions[s].tabs[i].kind { .Table => a.hear_msg(.Filters), .Diagram => a.board_do(.Find), .Query => a.open_find() } }
         .Tab(by) => if a.working() && !a.sessions[s].tabs.is_empty() { let n = a.sessions[s].tabs.len().to_i64(); a.pick_tab(((i.to_i64() + by + n) % n).to_u64()) }
         .CloseMenu => { a.menu = .None; if a.pal is .Some(_) { a.pal = .None }; a.refocus() }
         .Zoom => {}
@@ -210,6 +215,7 @@ pub fn App.hear_msg(mut a: App, msg: Msg) {
             a.sessions[s].calls = []
             a.sessions[s].called = false
             a.sessions[s].asked = Set.new()
+            a.sessions[s].planned = false
             a.sessions[s].tabs.retain { t => t.kind is .Query }
             a.sessions[s].tab = 0
             a.reopen(s)
@@ -517,6 +523,7 @@ pub fn App.escape(mut a: App) {
     let s = a.here
     let i = a.sessions[s].tab
     if a.asking_here() { a.ask_drop(); return }
+    if a.sessions[s].tabs[i].kind is .Diagram && a.board_escape() { return }
     a.sessions[s].tabs[i].hoping = 0
     if a.sessions[s].tabs[i].hints is .Some(_) { a.sessions[s].tabs[i].hints = .None; return }
     if a.sessions[s].tabs[i].grid.typing is .Some(_) { a.end_cell(false, 0, 0); return }
@@ -547,7 +554,7 @@ pub fn App.enter(mut a: App) {
         .Alter { .. } => a.alter_do()
         .Settings | .Keys | .AskSent => a.sheet = .None
         .Helper { .. } => a.ask_msg(.Done)
-        .None => if a.proposing() { a.ask_take(false) } else if a.has_tab() { if a.sessions[a.here].tabs[a.sessions[a.here].tab].kind is .Query { a.run_here() } else if a.sessions[a.here].tabs[a.sessions[a.here].tab].grid.typing is .Some(_) { a.end_cell(true, 0, 0) } else { a.review() } }
+        .None => if a.proposing() { a.ask_take(false) } else if a.has_tab() { if a.sessions[a.here].tabs[a.sessions[a.here].tab].kind is .Query { a.run_here() } else if a.sessions[a.here].tabs[a.sessions[a.here].tab].kind is .Diagram { a.board_do(.Rows) } else if a.sessions[a.here].tabs[a.sessions[a.here].tab].grid.typing is .Some(_) { a.end_cell(true, 0, 0) } else { a.review() } }
     }
 }
 
@@ -941,6 +948,7 @@ pub fn App.import_go(mut a: App) {
 /// The person chose where an export goes.
 pub fn App.save_to(mut a: App, path: str) {
     if a.sheet is .Copy { a.copy_to(path); return }
+    if a.boarding is .Some(how) && a.has_tab() { a.boarding = .None; a.board_save(how, path); return }
     if a.keeping is .Some(at) && a.has_tab() {
         a.keeping = .None
         let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
