@@ -72,7 +72,8 @@ static void tall_title(NSWindow *w) {
     w.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
     NSNotificationCenter *c = NSNotificationCenter.defaultCenter;
     [c addObserverForName:NSWindowWillEnterFullScreenNotification object:w queue:nil usingBlock:^(NSNotification *n) { (void)n; bar.visible = NO; }];
-    [c addObserverForName:NSWindowWillExitFullScreenNotification object:w queue:nil usingBlock:^(NSNotification *n) { (void)n; bar.visible = YES; }];
+    // Shown any sooner, it stays hidden, and the buttons sit too high.
+    [c addObserverForName:NSWindowDidExitFullScreenNotification object:w queue:nil usingBlock:^(NSNotification *n) { (void)n; bar.visible = YES; }];
     [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMagnify handler:^NSEvent *(NSEvent *e) { pinched *= 1 + e.magnification; pinch_x = e.locationInWindow.x; pinch_y = e.window.contentView.frame.size.height - e.locationInWindow.y; return e; }];
     [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMouseMoved | NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskLeftMouseDragged handler:^NSEvent *(NSEvent *e) { return title_click(e); }];
 }
