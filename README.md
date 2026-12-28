@@ -4,7 +4,7 @@
 
 A small, quick database app for the Mac. One window for 24 databases, usable without a mouse, free and offline: no account, no telemetry, no paid tier. Written in [Blood](https://github.com/anomalyco/blood), window and wire protocols included.
 
-![Logos of 23 databases, districts on a map coloured by a column, a JSON value folded open, a query rewritten by an AI for you to accept (Claude Code, Codex, OpenCode or any ACP agent), six themes, a 5.5 MB download, free](docs/pictures/features.webp)
+![Logos of 24 databases, a diagram of a shop's tables with the links of one of them picked out, districts on a map coloured by a column, a JSON value folded open, a query rewritten by an AI for you to accept (Claude Code, Codex, OpenCode or any ACP agent), six themes, a 5.9 MB download, free](docs/pictures/features.webp)
 
 **Works with 24 databases:** PostgreSQL, MySQL, SQLite, MongoDB, SQL Server, MariaDB, Redis, ClickHouse, DuckDB, Oracle, Snowflake, BigQuery, DynamoDB, Amazon Redshift, Cassandra, Turso (libSQL), Cloudflare D1, CockroachDB, ScyllaDB, Trino, TiDB, SurrealDB, Firebird, Greengage. [How well each was tried](docs/databases.md).
 
@@ -28,7 +28,7 @@ Or [download the app](https://github.com/Blankeos/snom-sql/releases/latest/downl
 
 - **Connections.** Paste a URL. TLS, SSH tunnels through your own `ssh`, passwords in the Keychain.
 - **Rows.** Sort, filter, follow foreign keys, edit in place. Changes wait until you have read the SQL, then run in one transaction where the database has them.
-- **Large results.** 1,000,000 rows by 100 columns, or 1,000 rows by 10,000, scroll in under 4 ms a picture on an Apple M6 with 16 GB. Memory gives out first: from about 200 million cells, or 3 GB, scrolling can stutter. [How it was measured](docs/design.md#speed).
+- **Fast.** 1,000,000 rows by 100 columns, or 1,000 rows by 10,000, scroll in under 4 ms a frame on an Apple M6. Memory gives out first: from about 200 million cells, or 3 GB, scrolling can stutter. [Measured](docs/design.md#speed).
 - **Queries.** Highlighting, completion that knows your keys, values and functions, tabs that come back, history, saved queries, several results, stop.
 - **Ask.** Say what you want and get a change to accept or discard, from a coding agent you already use or any OpenAI-compatible API. It never runs anything. [What is sent, and what is not](docs/asking.md).
 - **Maps.** Shapes from PostGIS, MySQL, GeoPackage, MongoDB and [others](docs/databases.md#shapes) on a map that works offline. Colour them by a column, find a row by its shape, edit as WKT or GeoJSON, export `.geojson`.

@@ -60,7 +60,7 @@ A release build on a Mac mini with an Apple M6 and 16 GB, December 2026:
 | Finding a column for one key, with 200,000 of them in 5,000 tables | under 1 ms, 6 ms at worst when no two names are alike |
 | Fetching those columns | 0.2 s from PostgreSQL, 0.3 s from MySQL, 40 MB of memory |
 | Exporting 1,000,000 rows of 10 columns to Excel | 5 s, 71 MB, 550 MB of memory at its peak |
-| The app on disk | 9.4 MB, 0.5 MB of it coast. The download is 5.5 MB |
+| The app on disk | 10.5 MB, 0.5 MB of it coast. The download is 5.9 MB |
 
 A diagram, with the time of a whole picture from input to the screen buffer, in a window of 1180×760. The database is a SQLite file from `scripts/made_up_schema`, and `scripts/play` times it with its steps `opening`, `glide`, `swell` and `haul`:
 
