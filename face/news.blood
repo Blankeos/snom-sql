@@ -213,7 +213,7 @@ pub fn by_schema(things: Vec<Thing>) -> Vec<Thing> {
     let order: Vec<(u64, u64)> = []
     for i in 0..things.len() {
         let s = things[i].schema.clone()
-        let n: u64 = if s.len() == 0 { 1 << 40 } else if place.get_view(s) is .Some(x) { x.to_owned() } else { place.len() }
+        let n: u64 = if s.len() == 0 { 1 << 40 } else if place.get_view(s) is .Some(x) { x } else { place.len() }
         if s.len() > 0 { place.insert(s, n) }
         order.push((n, i))
     }

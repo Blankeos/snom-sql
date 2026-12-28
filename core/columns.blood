@@ -63,8 +63,8 @@ pub struct Gather {
 pub fn Gather.add(mut g: Gather, schema: str, table: str, name: str, type_name: str) {
     let n = g.homes.len()
     if n == 0 || g.homes[n - 1].name != table || g.homes[n - 1].schema != schema { g.homes.push(Home { schema: schema.clone(), name: table.clone() }) }
-    let sort: u64 = if g.by_sort.get_view(type_name) is .Some(x) { x.to_owned() } else { let k = g.sorts.len(); g.sorts.push(type_name.clone()); let _ = g.by_sort.insert(type_name.clone(), k); k }
-    let id: u64 = if g.by_name.get_view(name) is .Some(x) { x.to_owned() } else { let k = g.names.len(); g.names.push(name.clone()); let _ = g.by_name.insert(name.clone(), k); k }
+    let sort: u64 = if g.by_sort.get_view(type_name) is .Some(x) { x } else { let k = g.sorts.len(); g.sorts.push(type_name.clone()); let _ = g.by_sort.insert(type_name.clone(), k); k }
+    let id: u64 = if g.by_name.get_view(name) is .Some(x) { x } else { let k = g.names.len(); g.names.push(name.clone()); let _ = g.by_name.insert(name.clone(), k); k }
     g.name_of.push(id.to_u32())
     g.spots.push(Berth { home: (g.homes.len() - 1).to_u32(), sort: sort.to_u32(), turn: g.spots.len().to_u32() })
 }
