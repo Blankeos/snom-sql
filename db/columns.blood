@@ -1,0 +1,54 @@
+/// Asks each database for the columns of every table at once.
+namespace snom
+
+/// More than anybody has, and few enough to hold.
+priv const COLUMNS_MOST: u64 = 500000
+
+/// Whether one question gives all columns. Snowflake and BigQuery would bill for it, and the others keep no list.
+pub fn Engine.lists_columns(e: Engine) -> bool { !(e.traits().speech is .Snow | .Big | .Dynamo | .Surreal | .Mongo | .Redis) }
+
+/// The columns of the tables that `things` gives, table by table and in their order there.
+pub fn Db.columns(mut d: Db) -> Columns needs { Line } fails { Fault } {
+    let most = "LIMIT ${COLUMNS_MOST}"
+    match d.engine.traits().speech {
+        .Pg => Columns.of(d.run("SELECT n.nspname, c.relname, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod) FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','v','m','f','p') AND a.attnum > 0 AND NOT a.attisdropped AND ${PG_OURS} ORDER BY n.nspname, c.relname, a.attnum ${most}", [], 0)?.rows)
+        .MySql => {
+            // Naming one database spares the server from opening the tables of all others.
+            let (schema, where) = if d.home.len() > 0 { ("''", "table_schema = database()") } else { ("table_schema", "table_schema NOT IN ('mysql', 'sys', 'information_schema', 'performance_schema', 'INFORMATION_SCHEMA', 'PERFORMANCE_SCHEMA', 'METRICS_SCHEMA')") }
+            Columns.of(d.run("SELECT ${schema}, table_name, column_name, column_type FROM information_schema.columns WHERE ${where} ORDER BY table_schema, table_name, ordinal_position ${most}", [], 0)?.rows)
+        }
+        .Tds => {
+            let r = d.run("SELECT TOP ${COLUMNS_MOST} s.name, o.name, c.name, ty.name, c.max_length, c.precision, c.scale, ty.is_user_defined FROM sys.columns c JOIN sys.objects o ON o.object_id = c.object_id JOIN sys.schemas s ON s.schema_id = o.schema_id JOIN sys.types ty ON ty.user_type_id = c.user_type_id WHERE o.type IN ('U', 'V') AND o.is_ms_shipped = 0 ORDER BY s.name, o.name, c.column_id", [], 0)?.rows
+            let g = Gather {}
+            for i in 0..r.count() { g.add(r.cell(i, 0), r.cell(i, 1), r.cell(i, 2), tds_type(r.cell(i, 3), r.cell(i, 4), r.cell(i, 5), r.cell(i, 6), r.cell(i, 7) == "true")) }
+            g.done()
+        }
+        .Cql => {
+            let where = if d.home.len() > 0 { " WHERE keyspace_name = ${d.engine.literal(d.home)}" } else { "" }
+            let r = d.run("SELECT keyspace_name, table_name, column_name, type FROM system_schema.columns${where}", [], 0)?.rows
+            let g = Gather {}
+            for i in 0..r.count() { let home = r.cell(i, 0); if d.home.len() > 0 || !cql_system(home) { g.add(if d.home.len() > 0 { "" } else { home }, r.cell(i, 1), r.cell(i, 2), r.cell(i, 3)) } }
+            g.done()
+        }
+        .Fire => {
+            let r = d.run("SELECT trim(r.rdb$$relation_name), trim(r.rdb$$field_name), ${FIRE_TYPE} FROM rdb$$relation_fields r JOIN rdb$$fields f ON f.rdb$$field_name = r.rdb$$field_source JOIN rdb$$relations t ON t.rdb$$relation_name = r.rdb$$relation_name WHERE coalesce(t.rdb$$system_flag, 0) = 0 ORDER BY 1, r.rdb$$field_position", [], COLUMNS_MOST)?.rows
+            let g = Gather {}
+            for i in 0..r.count() { g.add("", r.cell(i, 0), r.cell(i, 1), r.cell(i, 2).trim()) }
+            g.done()
+        }
+        .Oracle => Columns.of(d.run("SELECT c.owner, c.table_name, c.column_name, ${ORA_TYPE} FROM all_tab_cols c WHERE c.hidden_column = 'NO' AND (c.owner, c.table_name) IN (SELECT o.owner, o.object_name FROM all_objects o WHERE o.object_type IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW') AND o.oracle_maintained = 'N' AND o.generated = 'N' AND o.secondary = 'N' AND o.object_name NOT LIKE 'BIN$$%') ORDER BY c.owner, c.table_name, c.column_id", [], COLUMNS_MOST)?.rows)
+        .Sqlite | .Hrana | .D1 => d.lite_columns()?
+        .Duck => Columns.of(d.run("SELECT schema_name, table_name, column_name, data_type FROM duckdb_columns() WHERE NOT internal AND database_name = current_database() ORDER BY schema_name, table_name, column_index ${most}", [], 0)?.rows)
+        .Click => Columns.of(d.run("SELECT '', table, name, type FROM system.columns WHERE database = currentDatabase() AND table NOT LIKE '.inner%' ORDER BY table, position ${most}", [], 0)?.rows)
+        .Trino => if d.trino[0].catalog.len() == 0 { (Gather {}).done() } else { Columns.of(d.run("SELECT table_schema, table_name, column_name, data_type FROM information_schema.columns WHERE table_schema <> 'information_schema' ORDER BY table_schema, table_name, ordinal_position ${most}", [], 0)?.rows) }
+        .Snow | .Big | .Dynamo | .Surreal | .Mongo | .Redis => (Gather {}).done()
+    }
+}
+
+/// A view that no longer works, or a table of an extension that is not here, makes SQLite refuse them all. Then only the plain tables are asked.
+priv fn Db.lite_columns(mut d: Db) -> Columns needs { Line } fails { Fault } {
+    let sql = "SELECT '', m.name, p.name, p.type FROM sqlite_master m, pragma_table_xinfo(m.name) p WHERE p.hidden <> 1 AND ${lite_own()} AND"
+    let rest = "ORDER BY m.name COLLATE NOCASE, p.cid LIMIT ${COLUMNS_MOST}"
+    try { Columns.of(d.run("${sql} m.type IN ('table','view') ${rest}", [], 0)?.rows) }
+    catch { f => { if f.gone { fail f }; Columns.of(d.run("${sql} m.type = 'table' AND m.sql NOT LIKE 'CREATE VIRTUAL%' ${rest}", [], 0)?.rows) } }
+}

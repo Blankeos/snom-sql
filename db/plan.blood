@@ -29,8 +29,8 @@ priv fn Db.plan_words(d: Db) -> Option<(str, str, str)> {
                 "SELECT ${home}, table_name, constraint_name, column_name, CASE WHEN referenced_table_schema = database() THEN '' ELSE referenced_table_schema END, referenced_table_name, referenced_column_name FROM information_schema.key_column_usage WHERE referenced_table_name IS NOT NULL AND ${own} ORDER BY table_schema, table_name, constraint_name, ordinal_position"
             ))
         }
-        .Sqlite | .Hrana => {
-            let own = "sqlite_master m WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' AND m.name NOT LIKE 'libsql_%' AND m.name NOT LIKE '_litestream_%'"
+        .Sqlite | .Hrana | .D1 => {
+            let own = "sqlite_master m WHERE m.type = 'table' AND ${lite_own()}"
             .Some((
                 "SELECT '', m.name, c.name, c.type, CASE WHEN c.\"notnull\" = 0 AND c.pk = 0 THEN 1 ELSE 0 END FROM ${own.replace(" m WHERE", " m, pragma_table_xinfo(m.name) c WHERE")} AND c.hidden <> 1 ORDER BY m.name, c.cid",
                 // The key of the row's own number has no index, so keys are asked of the columns.

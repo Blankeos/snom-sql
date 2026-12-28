@@ -1,0 +1,151 @@
+namespace snom
+
+priv fn shop_app(engine: Engine) -> App {
+    let a = App.new(Store { folder: "/none", settings: Settings {} }, false, 0.6)
+    let s = Session { lanes: 0, profile: Profile { id: 7, name: "Shop", engine }, link: .Up, listed: true }
+    for t in ["orders", "emails", "remailed", "e_mail_log", "users"] { s.things.push(Thing { schema: "public", name: t.clone() }) }
+    let th = s.things[0].clone()
+    s.shapes.insert(shape_key(th), Shape { thing: th, fields: [Field { name: "email", type_name: "text" }] })
+    a.sessions.push(s)
+    a.home = false
+    a.query_tab("select ", "")
+    a.jobs = []
+    a.needs = []
+    a
+}
+
+priv fn all_columns() -> Columns {
+    let g = Gather {}
+    for r in [("orders", "id", "bigint"), ("orders", "email", "text"), ("users", "id", "bigint"), ("users", "email", "text"), ("users", "user_email", "text"), ("users", "Unit Price", "money")] { g.add("public", r.0, r.1, r.2) }
+    for i in 0..20u64 { g.add("public", "t$i", "sku", "text") }
+    g.done()
+}
+
+priv fn hear_columns(mut a: App, turn: u64, move c: Option<Columns>, again: bool) { a.hear_note(Note { lane: 0, news: .Columns { turn, columns: c, again } }) }
+
+priv fn lines_of(a: App) -> Vec<str> { a.offers().map { o => "${o.name} (${o.note})" } }
+
+test "columns stand after what matches better and before what matches worse" {
+    let a = shop_app(.Postgres)
+    a.hear_msg(.Pal(.Some(.Commands)))
+    hear_columns(mut a, 0, .Some(all_columns()), false)
+    a.hear_msg(.PalText("email"))
+    let l = lines_of(a)
+    assert l[0] == "emails (public)" && l[1] == "email (orders)" && l[2] == "email (users)" && l[3] == "remailed (public)" && l[4] == "user_email (users)" && l[5] == "e_mail_log (public)"
+    a.hear_msg(.PalText("new query"))
+    assert lines_of(a)[0] == "New query ()"
+}
+
+test "many tables named alike do not hide the column of just that name" {
+    let a = shop_app(.Postgres)
+    for i in 0..300u64 { a.sessions[0].things.push(Thing { schema: "public", name: "email_$i" }) }
+    a.sessions[0].columns = all_columns()
+    a.sessions[0].reach = .Here
+    a.hear_msg(.Pal(.Some(.Commands)))
+    a.hear_msg(.PalText("email"))
+    let l = lines_of(a)
+    assert l[0].starts_with("email") && l[7].starts_with("email_") && l[8] == "email (orders)" && l[9] == "email (users)" && l[10].starts_with("email_")
+    assert l.count { x => x == "email (users)" } == 1
+}
+
+test "all columns are asked for once, when the palette opens, and again after the tables changed" {
+    let a = shop_app(.Postgres)
+    a.hear_msg(.Pal(.Some(.Tables)))
+    assert a.jobs.is_empty()
+    a.hear_msg(.Pal(.Some(.Commands)))
+    a.hear_msg(.PalText("em"))
+    a.hear_msg(.Pal(.Some(.Commands)))
+    assert a.jobs.len() == 1 && a.jobs[0] is .Columns { turn: 0 }
+    // Until they are here, those of the tables that were looked at.
+    a.hear_msg(.PalText("email"))
+    assert lines_of(a).contains("email (orders)") && !lines_of(a).contains("email (users)")
+    a.act(.Reload)
+    // The answer from before the reload no longer counts.
+    hear_columns(mut a, 0, .Some(all_columns()), false)
+    assert a.sessions[0].reach is .Not
+    a.hear_msg(.Pal(.Some(.Commands)))
+    assert a.jobs.count { j => j is .Columns { .. } } == 2
+    hear_columns(mut a, 1, .Some(all_columns()), false)
+    assert a.sessions[0].reach is .Here
+}
+
+test "the line somebody went to stays theirs when columns arrive" {
+    let a = shop_app(.Postgres)
+    a.hear_msg(.Pal(.Some(.Commands)))
+    a.hear_msg(.PalText("email"))
+    let n = a.offers().len()
+    for i in 0..n { if a.pal is .Some(p) && a.offers()[p.at].name != "remailed" { a.hear_msg(.PalMove(1)) } }
+    hear_columns(mut a, 0, .Some(all_columns()), false)
+    assert a.pal is .Some(p) && a.offers()[p.at].name == "remailed" && p.at == 3
+}
+
+test "a name in many tables opens the list of them" {
+    let a = shop_app(.Postgres)
+    a.hear_msg(.Pal(.Some(.Commands)))
+    hear_columns(mut a, 0, .Some(all_columns()), false)
+    a.hear_msg(.PalText("sku"))
+    assert lines_of(a)[0] == "sku (20 tables)"
+    a.hear_msg(.PalPick(0))
+    assert a.pal is .Some(p) && p.hunt is .Places && p.of == "sku" && a.offers().len() == 20
+    a.hear_msg(.PalText("t7"))
+    assert lines_of(a)[0] == "t7 (text)"
+    a.hear_msg(.PalPick(0))
+    assert a.pal is .None && a.sessions[0].tabs[1].thing.name == "t7" && a.sessions[0].tabs[1].seek == "sku"
+}
+
+test "a name goes into the query, in quotes when it needs them" {
+    let a = shop_app(.Postgres)
+    a.hear_msg(.Pal(.Some(.Commands)))
+    hear_columns(mut a, 0, .Some(all_columns()), false)
+    a.hear_msg(.PalText("unit"))
+    a.hear_msg(.PalInsert(0))
+    assert a.sessions[0].tabs[0].script.text == "select \"Unit Price\"" && a.pal is .None
+    // On a line that is no column, and where no query is in front, it is Return.
+    a.hear_msg(.Pal(.Some(.Commands)))
+    a.hear_msg(.PalText("orders"))
+    a.hear_msg(.PalInsert(0))
+    assert a.sessions[0].tabs[1].thing.name == "orders"
+    a.hear_msg(.Pal(.Some(.Commands)))
+    a.hear_msg(.PalText("users.email"))
+    assert lines_of(a) == ["email (users)", "user_email (users)"]
+    a.hear_msg(.PalInsert(0))
+    assert a.sessions[0].tabs[2].thing.name == "users" && a.sessions[0].tabs[2].seek == "email"
+}
+
+test "going to a table finds tables only" {
+    let a = shop_app(.Postgres)
+    a.sessions[0].columns = all_columns()
+    a.sessions[0].reach = .Here
+    a.hear_msg(.Pal(.Some(.Tables)))
+    assert a.offers().len() == 5
+    a.hear_msg(.PalText("email"))
+    assert lines_of(a) == ["emails (public)", "remailed (public)", "e_mail_log (public)"]
+}
+
+test "what cannot be had is said only when nothing is found" {
+    let a = shop_app(.Mongo)
+    a.hear_msg(.Pal(.Some(.Commands)))
+    assert a.jobs.is_empty() && a.sessions[0].reach is .Never
+    a.hear_msg(.PalText("email"))
+    assert lines_of(a).contains("email (orders)")
+    a.hear_msg(.PalText("zzzz"))
+    assert a.offers().is_empty() && a.pal is .Some(p) && a.pal_empty(p).contains("Only tables you opened")
+    let b = shop_app(.Postgres)
+    b.hear_msg(.Pal(.Some(.Commands)))
+    b.hear_msg(.PalText("zzzz"))
+    assert b.pal is .Some(p) && b.pal_empty(p) == "Reading columns…"
+    hear_columns(mut b, 0, .None, false)
+    assert b.sessions[0].reach is .Never && b.toast == ""
+    // A question that was stopped may be asked again.
+    let c = shop_app(.Postgres)
+    c.hear_msg(.Pal(.Some(.Commands)))
+    c.pal = .None
+    hear_columns(mut c, 0, .None, true)
+    assert c.sessions[0].reach is .Not
+}
+
+test "a column is heard with its type and its table" {
+    let o = Offer { name: "email", soft: "text", note: "users", act: .Column { home: Home { schema: "public", name: "users" }, name: "email" } }
+    assert o.spoken() == "email, text, column of users"
+    assert Offer { name: "id", note: "40 tables", act: .Places { name: "id" } }.spoken() == "id, column of 40 tables"
+}

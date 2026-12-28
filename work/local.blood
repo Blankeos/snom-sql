@@ -1,7 +1,7 @@
 /// Finds the databases Wrangler keeps in a project on this Mac.
 namespace snom
 
-priv struct Found { bases: Vec<BaseAt>, named: Vec<str>, folders: u64 = 0 }
+priv struct Projects { bases: Vec<BaseAt>, named: Vec<str>, folders: u64 = 0 }
 
 /// How deep below the chosen folder a project is looked for, and in how many folders at most.
 priv const LEVELS: u64 = 4
@@ -15,7 +15,7 @@ pub fn find_local(chosen: str) -> Vec<BaseAt> needs { std.sys.Fs, Embedded } fai
     if cut_at(path, "/.wrangler") is .Some((before, _)) { path = before.clone() }
     else if is_wrangler(std.path.file_name(path) ?? "") { path = (std.path.parent(path) ?? "/").clone() }
     if !is_folder(path) { fail Fault { text: "There is no folder there", hint: path.clone() } }
-    let f = Found { bases: [], named: [] }
+    let f = Projects { bases: [], named: [] }
     f.look(path, 0)
     if !f.bases.is_empty() { return f.bases }
     if !f.named.is_empty() { fail Fault { text: "${f.named[0]} has not been made on this Mac yet", hint: "Run wrangler dev and use the database once, then look again." } }
@@ -26,7 +26,7 @@ pub fn is_wrangler(name: str) -> bool { name == "wrangler.toml" || name == "wran
 
 pub fn is_folder(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false } }
 
-priv fn Found.look(mut f: Found, dir: str, deep: u64) needs { std.sys.Fs } {
+priv fn Projects.look(mut f: Projects, dir: str, deep: u64) needs { std.sys.Fs } {
     if f.folders >= FOLDERS { return }
     f.folders += 1
     let all = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }

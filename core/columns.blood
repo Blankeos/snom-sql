@@ -1,0 +1,227 @@
+/// Every column of a database, kept so that one is found by its name at once, however many there are.
+///
+/// Names are kept once each, with the tables that have them, because the same few come back in every table.
+namespace snom
+
+/// A table with columns, as the list of tables names it.
+@derive(Eq, Show)
+pub struct Home { schema: str, name: str }
+
+/// One column: which table, which type, and its place among all columns as they came.
+@derive(Copy, Eq, Show)
+priv struct Berth { home: u32, sort: u32, turn: u32 }
+
+pub struct Columns {
+    priv homes: Vec<Home> = []
+    /// The names of types.
+    priv sorts: Vec<str> = []
+    priv names: Vec<str> = []
+    /// Which letters each name has, so most names are passed over without being read.
+    priv letters: Vec<u32> = []
+    /// Where the spots of each name begin. One longer than `names`.
+    priv from: Vec<u64> = [0]
+    priv spots: Vec<Berth> = []
+}
+
+/// What was found: a column of one table, or a name that many tables have.
+@derive(Eq, Show)
+pub enum Found { One { name: str, type_name: str, home: Home }, Many { name: str, count: u64 } }
+
+/// What was found, in three helpings: the very name, names that hold what was typed at the start of a word, and the rest.
+@derive(Eq, Show)
+pub struct Finds { exact: Vec<Found> = [], good: Vec<Found> = [], loose: Vec<Found> = [] }
+
+/// A name in more tables than this is one line with a count, when it is the very name and when it is only like it.
+pub const FEW_EXACT: u64 = 12
+pub const FEW_LIKE: u64 = 3
+/// Names that are only like what was typed. Whoever wants more of them types on.
+priv const LIKE_MOST: u64 = 30
+/// Names that only have the letters are weighed until there are this many. More of them say nothing.
+priv const LOOSE_MOST: u64 = 5000
+/// Columns listed for one table, or tables listed for one name.
+priv const LIST_MOST: u64 = 500
+
+/// A letter as one bit. All that is neither a letter, a digit nor `_` shares one.
+priv fn letter_bit(c: u8) -> u32 {
+    let x = std.text.ascii_lower(c)
+    if x >= 'a' && x <= 'z' { 1u32 << (x - 'a').to_u32() } else if x >= '0' && x <= '9' { 1u32 << 26 } else if x == '_' { 1u32 << 27 } else { 1u32 << 28 }
+}
+
+priv fn letter_bits(text: str) -> u32 { let out: u32 = 0; let b: [u8] = text; for c in b { out |= letter_bit(c) }; out }
+
+/// Gathers columns that arrive table after table, in the order the tables have them.
+pub struct Gather {
+    priv homes: Vec<Home> = []
+    priv sorts: Vec<str> = []
+    priv names: Vec<str> = []
+    priv by_sort: Map<str, u64> = Map.new()
+    priv by_name: Map<str, u64> = Map.new()
+    priv name_of: Vec<u32> = []
+    priv spots: Vec<Berth> = []
+}
+
+pub fn Gather.add(mut g: Gather, schema: str, table: str, name: str, type_name: str) {
+    let n = g.homes.len()
+    if n == 0 || g.homes[n - 1].name != table || g.homes[n - 1].schema != schema { g.homes.push(Home { schema: schema.clone(), name: table.clone() }) }
+    let sort: u64 = if g.by_sort.get_view(type_name) is .Some(x) { x.to_owned() } else { let k = g.sorts.len(); g.sorts.push(type_name.clone()); let _ = g.by_sort.insert(type_name.clone(), k); k }
+    let id: u64 = if g.by_name.get_view(name) is .Some(x) { x.to_owned() } else { let k = g.names.len(); g.names.push(name.clone()); let _ = g.by_name.insert(name.clone(), k); k }
+    g.name_of.push(id.to_u32())
+    g.spots.push(Berth { home: (g.homes.len() - 1).to_u32(), sort: sort.to_u32(), turn: g.spots.len().to_u32() })
+}
+
+/// Puts the spots of each name together, tables in the order they came.
+pub fn Gather.done(move g: Gather) -> Columns {
+    let n = g.names.len()
+    let from: Vec<u64> = []
+    for i in 0..n + 1 { from.push(0) }
+    for x in g.name_of { from[x.to_u64() + 1] += 1 }
+    for i in 0..n { from[i + 1] += from[i] }
+    let next = from.clone()
+    let spots: Vec<Berth> = []
+    for i in 0..g.spots.len() { spots.push(Berth { home: 0, sort: 0, turn: 0 }) }
+    for i in 0..g.spots.len() { let k = g.name_of[i].to_u64(); spots[next[k]] = g.spots[i]; next[k] += 1 }
+    let letters: Vec<u32> = []
+    for x in g.names { letters.push(letter_bits(x)) }
+    Columns { homes: g.homes, sorts: g.sorts, names: g.names, letters, from, spots }
+}
+
+/// From rows of schema, table, column and type.
+pub fn Columns.of(r: Rows) -> Columns {
+    let g = Gather {}
+    for i in 0..r.count() { g.add(r.cell(i, 0), r.cell(i, 1), r.cell(i, 2), r.cell(i, 3)) }
+    g.done()
+}
+
+/// From the tables that were looked at, for databases that have no list of columns.
+pub fn Columns.known(things: Vec<Thing>, shapes: Map<str, Shape>) -> Columns {
+    let g = Gather {}
+    if shapes.len() == 0 { return g.done() }
+    for t in things { if shapes.get_view(shape_key(t)) is .Some(s) { for f in s.fields { g.add(t.schema, t.name, f.name, f.type_name) } } }
+    g.done()
+}
+
+pub fn Columns.count(c: Columns) -> u64 { c.spots.len() }
+
+/// How a name holds what was typed, in small letters: 5 is it, 4 begins with it, 3 has it at the start of a word, 2 has it
+/// anywhere, 1 only has its letters in order, 0 not at all.
+pub fn how_held(name: str, typed: str) -> u64 {
+    let w: [u8] = name
+    let t: [u8] = typed
+    if t.len == 0 { return 1 }
+    if t.len > w.len { return 0 }
+    let best: u64 = 0
+    for i in 0..w.len - t.len + 1 {
+        if std.text.ascii_lower(w[i]) != t[0] { continue }
+        let k: u64 = 1
+        while k < t.len && std.text.ascii_lower(w[i + k]) == t[k] { k += 1 }
+        if k < t.len { continue }
+        if i == 0 { return if t.len == w.len { 5 } else { 4 } }
+        let start = !letter_or_digit(w[i - 1]) || w[i] >= 'A' && w[i] <= 'Z' && w[i - 1] >= 'a' && w[i - 1] <= 'z'
+        if start { return 3 }
+        best = 2
+    }
+    if best > 0 { return best }
+    let at: u64 = 0
+    for c in w { if at < t.len && std.text.ascii_lower(c) == t[at] { at += 1 } }
+    if at == t.len { 1 } else { 0 }
+}
+
+priv fn letter_or_digit(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c >= 0x80 }
+
+/// What somebody typed without the quotes they may have put around a name.
+priv fn without_quotes(text: str) -> str { text.replace("\"", "").replace("`", "").replace("[", "").replace("]", "") }
+
+/// The columns that answer what was typed. `users.email` looks only in the tables that fit `users`.
+pub fn Columns.find(c: Columns, typed: str) -> Finds {
+    let text = std.text.ascii_lower_str(typed.trim()).clone()
+    if text.len() == 0 || c.names.is_empty() { return Finds {} }
+    let out = c.by_name(text, typed.trim())
+    let bare = without_quotes(text)
+    if bare != text && out.exact.is_empty() && bare.len() > 0 { out = c.by_name(bare, without_quotes(typed.trim())) }
+    if cut_last(bare, ".") is .Some((table, col)) && table.len() > 0 { for x in c.of_table(table, col) { out.exact.push(x.clone()) } }
+    out
+}
+
+/// `typed` is as it was written, so the name in the same letters goes before the same name in others.
+priv fn Columns.by_name(c: Columns, low: str, typed: str) -> Finds {
+    let out = Finds {}
+    let need = letter_bits(low)
+    // One letter is in nearly every name, and two in any order nearly so.
+    let least: u64 = if low.len() == 1 { 5 } else if low.len() == 2 { 3 } else { 1 }
+    let same: Vec<u64> = []
+    // The best of the rest, best first.
+    let like: Vec<(u64, u64)> = []
+    let loose: u64 = 0
+    for i in 0..c.names.len() {
+        if c.letters[i] & need != need { continue }
+        let how = how_held(c.names[i], low)
+        if how < least || how == 0 { continue }
+        if how == 5 { if c.names[i] == typed { same.insert(0, i) ?? () } else { same.push(i) }; continue }
+        if how == 1 { loose += 1; if loose > LOOSE_MOST { continue } }
+        let score = how * 100000 + (if how == 1 { match_score(c.names[i], low) * 10 } else { 0 }) + 1000 - std.num.min<u64>(c.names[i].len(), 1000)
+        let n = like.len()
+        if n == LIKE_MOST && !(score > like[n - 1].0) { continue }
+        let at = n
+        while at > 0 && (like[at - 1].0 < score || like[at - 1].0 == score && c.names[like[at - 1].1] > c.names[i]) { at -= 1 }
+        like.insert(at, (score, i)) ?? ()
+        if like.len() > LIKE_MOST { like.truncate(LIKE_MOST) }
+    }
+    for i in same { c.tell(i, FEW_EXACT, mut out.exact) }
+    for x in like { if x.0 >= 300000 { c.tell(x.1, FEW_LIKE, mut out.good) } else { c.tell(x.1, FEW_LIKE, mut out.loose) } }
+    out
+}
+
+priv fn Columns.tell(c: Columns, i: u64, few: u64, mut out: Vec<Found>) {
+    let n = c.from[i + 1] - c.from[i]
+    if n > few { out.push(.Many { name: c.names[i].clone(), count: n }); return }
+    for k in c.from[i]..c.from[i + 1] { out.push(c.one(i, c.spots[k])) }
+}
+
+priv fn Columns.one(c: Columns, i: u64, s: Berth) -> Found { .One { name: c.names[i].clone(), type_name: c.sorts[s.sort.to_u64()].clone(), home: c.homes[s.home.to_u64()].clone() } }
+
+/// The columns of the tables that fit best, those that fit best first, and in the table's own order when none was named.
+priv fn Columns.of_table(c: Columns, table: str, col: str) -> Vec<Found> {
+    let best: u64 = 0
+    let fits: Vec<u64> = []
+    for h in c.homes {
+        let how = how_held(h.name, table)
+        if h.schema.len() > 0 && how < 5 { how = std.num.max<u64>(how, how_held("${h.schema}.${h.name}", table)) }
+        fits.push(how)
+        if how > best { best = how }
+    }
+    if best == 0 { return [] }
+    let need = letter_bits(col)
+    let hits: Vec<(u64, u32, u64, Berth)> = []
+    for i in 0..c.names.len() {
+        if c.letters[i] & need != need { continue }
+        let how = how_held(c.names[i], col)
+        if how == 0 { continue }
+        for k in c.from[i]..c.from[i + 1] { let s = c.spots[k]; if fits[s.home.to_u64()] == best { hits.push((how, s.turn, i, s)) } }
+    }
+    hits.sort_by { a, b => if a.0 != b.0 { if a.0 > b.0 { .Less } else { .Greater } } else if a.1 < b.1 { .Less } else { .Greater } }
+    let out: Vec<Found> = []
+    for h in hits { if out.len() >= LIST_MOST { break }; out.push(c.one(h.2, h.3)) }
+    out
+}
+
+/// The tables that have a column of just this name, those that fit what was typed.
+pub fn Columns.homes_of(c: Columns, name: str, typed: str) -> Vec<Found> {
+    let low = std.text.ascii_lower_str(typed.trim()).clone()
+    let hits: Vec<(u64, u32, u64, Berth)> = []
+    for i in 0..c.names.len() {
+        if c.names[i] != name { continue }
+        for k in c.from[i]..c.from[i + 1] {
+            let s = c.spots[k]
+            let h: view Home = c.homes[s.home.to_u64()]
+            let how = std.num.max<u64>(how_held(h.name, low), if h.schema.len() > 0 { how_held("${h.schema}.${h.name}", low) } else { 0 })
+            if how > 0 { hits.push((how, s.turn, i, s)) }
+        }
+    }
+    hits.sort_by { a, b => if a.0 != b.0 { if a.0 > b.0 { .Less } else { .Greater } } else if a.1 < b.1 { .Less } else { .Greater } }
+    let out: Vec<Found> = []
+    for h in hits { if out.len() >= LIST_MOST { break }; out.push(c.one(h.2, h.3)) }
+    out
+}
+
+/// A table as it is told apart: its schema is only said when it is not the usual one.
+pub fn Home.word(h: Home) -> str { if at_home(h.schema) { h.name.clone() } else { "${h.schema}.${h.name}" } }

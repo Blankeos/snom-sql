@@ -444,7 +444,7 @@ pub fn draw_palette(mut v: ui.View<Msg>, a: App, p: Palette) {
             v.col("panel", ui.Box { w: .Fixed { pt: w }, style: v.style(st) }) { mut v =>
                 v.row("ask", ui.Box { h: .Fixed { pt: 48.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(S4, 0.0) }) { mut v =>
                     glyph(mut v, "sign", if p.hunt is .History { "clock.arrow.circlepath" } else { "magnifyingglass" }, 13.0, l.faint)
-                    let hint = match p.hunt { .Themes => "Choose a theme", .Commands => "Do something", .Tables => "Go to table", .History => "Search what was run", .Board => "Find in the diagram" }
+                    let hint = match p.hunt { .Themes => "Choose a theme", .Commands => if a.working() { "Find a command, table or column" } else { "Do something" }, .Tables => "Go to table", .Places => "Tables with ${p.of}", .History => "Search what was run", .Board => "Find in the diagram" }
                     v.field("text", hint, p.text, ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: v.style(bare_style(l, p.text, 15.0)) }) { move t => .PalText(t) }
                     v.on_key(.Down, ui.Mods {}, .PalMove(1))
                     v.on_key(.Up, ui.Mods {}, .PalMove(-1))
@@ -453,28 +453,38 @@ pub fn draw_palette(mut v: ui.View<Msg>, a: App, p: Palette) {
                     v.on_key(.Char { ch: 106 }, ui.Mods { ctrl: true }, .PalMove(1))
                     v.on_key(.Char { ch: 107 }, ui.Mods { ctrl: true }, .PalMove(-1))
                     v.on_key(.Enter, ui.Mods {}, .PalPick(p.at))
+                    v.on_key(.Enter, ui.Mods { opt: true }, .PalInsert(p.at))
+                    if p.at < all.len() && all[p.at].act is .Column { .. } | .Places { .. } && a.takes_names() { words(mut v, "insert", "⌥↩ insert", 12.0, ui.FACE_REGULAR, l.faint) }
                 }
                 let shown = std.num.min<u64>(all.len(), 11)
                 let from = std.num.min<u64>((p.sy / 32.0).round().to_u64(), all.len() - shown)
                 v.col("list", ui.Box { pad: ui.Insets { left: 6.0, top: 0.0, right: 6.0, bottom: 6.0 } }) { mut v =>
                     let list = "${v.scope_id()}"
-                    if all.is_empty() { v.col("none", ui.Box { pad: ui.Insets.xy(10.0, 8.0) }) { mut v => words(mut v, "text", if p.hunt is .History { "Nothing was run here yet" } else { "Nothing found" }, BODY, ui.FACE_REGULAR, l.faint) } }
+                    if all.is_empty() { v.col("none", ui.Box { pad: ui.Insets.xy(10.0, 8.0) }) { mut v => words(mut v, "text", a.pal_empty(p), BODY, ui.FACE_REGULAR, l.faint) } }
                     for i in from..from + shown {
                         let o: view Offer = all[i]
                         let on = i == p.at
                         v.stack_ix(i, ui.Box { h: .Fixed { pt: 32.0 } }) { mut v =>
                             let id = v.scope_id().child("item")
                             under(mut v, l, list, on, p.hunt is .Themes && v.is_hovered(id), std.num.max<f32>(l.r3 - 6.0, 0.0), ui.Insets.zero())
-                            v.button_box("item", o.name, .Fill, .Fill, v.style(ui.Style { radius: std.num.max<f32>(l.r3 - 6.0, 0.0), focus_for: id, ..unworn() }), .PalPick(i))
+                            v.button_box("item", o.spoken(), .Fill, .Fill, v.style(ui.Style { radius: std.num.max<f32>(l.r3 - 6.0, 0.0), focus_for: id, ..unworn() }), .PalPick(i))
                             v.row("over", ui.Box { h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
                                 v.decorative()
                                 let right = if o.keys.len() > 0 { o.keys.clone() } else { o.note.clone() }
                                 let mono_name = p.hunt is .History
                                 let f = if mono_name { mono(12.0) } else { face(BODY, ui.FACE_REGULAR) }
-                                let name = if mono_name { let most = ((w - 150.0) / (12.0 * a.cell)).to_u64(); if o.name.len() > most { "${o.name[0..o.name.floor_char_boundary(most)]}…" } else { o.name.clone() } } else { fit(mut v, o.name, f, w - 170.0) }
+                                let column = o.act is .Column { .. } | .Places { .. }
+                                let note = fit(mut v, right, face(12.0, ui.FACE_REGULAR), if column { 220.0 } else { 120.0 })
+                                // A column's name goes before its type when there is no room for both.
+                                let room = if column { w - 52.0 - v.measure_text(note, face(12.0, ui.FACE_REGULAR)) } else { w - 170.0 }
+                                let name = if mono_name { let most = ((w - 150.0) / (12.0 * a.cell)).to_u64(); if o.name.len() > most { "${o.name[0..o.name.floor_char_boundary(most)]}…" } else { o.name.clone() } } else { fit(mut v, o.name, f, room) }
                                 if o.act is .Look { id } { let t = theme_of(a.wardrobe.own, id); v.row("swatch", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 16.0 }, style: v.style(ui.Style { radius: l.r1, border_w: 1.0, border: .Some(l.line), clip_children: true }) }) { mut v => dot(mut v, "day", t.wear(false)); dot(mut v, "night", t.wear(true)) } }
-                                v.text_box("name", name, .Fill, .Hug, v.style(ui.Style { font: f, color: .Some(l.ink) }))
-                                words(mut v, "note", fit(mut v, right, face(12.0, ui.FACE_REGULAR), 120.0), 12.0, ui.FACE_REGULAR, l.faint)
+                                v.text_box("name", name, if o.soft.len() > 0 { .Hug } else { .Fill }, .Hug, v.style(ui.Style { font: f, color: .Some(l.ink) }))
+                                if o.soft.len() > 0 {
+                                    let left = room - 10.0 - v.measure_text(name, f)
+                                    words_fill(mut v, "soft", if left > 40.0 { fit(mut v, o.soft, face(12.0, ui.FACE_REGULAR), left) } else { "" }, 12.0, ui.FACE_REGULAR, l.faint)
+                                }
+                                words(mut v, "note", note, 12.0, ui.FACE_REGULAR, if column { l.dim } else { l.faint })
                             }
                         }
                         // A hand that moves takes the mark along, so there is one for it and the keys. A theme is put on by it, so there the keys keep it.

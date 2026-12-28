@@ -25,6 +25,8 @@ Suggestions start with `core/scope.blood`, which reads a half-written statement 
 
 A diagram starts with three questions to the catalogue (`db/plan.blood`) instead of a few for each table. `core/arrange.blood` gathers linked tables into groups and decides who stands beside whom, `core/route.blood` leads every link through the gutters between cards and never under one, and `core/board_note.blood` remembers the outcome by the names of tables, so a diagram looks the same the next time. The window draws each card once and then moves it. From far away only names are drawn, and from farther only blocks.
 
+The palette finds columns too. The first time it opens, `db/columns.blood` asks for the columns of all tables with one question, and `core/columns.blood` keeps each name once with the tables that have it. Snowflake and BigQuery would bill for that question, and DynamoDB, SurrealDB, MongoDB and Redis have no list to ask for, so there it knows the columns of the tables you opened. The list is asked for again after a reload or a change of structure.
+
 Each connection has two lanes, so a slow query never blocks browsing.
 
 ## How it looks
@@ -56,6 +58,8 @@ A release build on an Apple M6, December 2026:
 | Scrolling a result of 1,000,000 rows | 1.6 ms a picture, 3.7 ms at the 99th percentile |
 | Memory with those rows held | 320 MB |
 | Suggestions for one key, with 5,000 tables of up to 1,000 columns | up to 1 ms, 1.4 ms at the end of a long script |
+| Finding a column for one key, with 200,000 of them in 5,000 tables | under 1 ms, 6 ms at worst when no two names are alike |
+| Fetching those columns | 0.2 s from PostgreSQL, 0.3 s from MySQL, 40 MB of memory |
 | Exporting 1,000,000 rows of 10 columns to Excel | 5 s, 71 MB, 550 MB of memory at its peak |
 | The app on disk | 9.4 MB, 0.5 MB of it coast. The download is 5.5 MB |
 

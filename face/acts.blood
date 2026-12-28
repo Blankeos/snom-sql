@@ -27,6 +27,7 @@ pub fn App.act(mut a: App, x: Act) {
             a.sessions[s].called = false
             a.sessions[s].asked = Set.new()
             a.sessions[s].planned = false
+            a.sessions[s].stale_columns()
             a.job(a.sessions[s].lanes, .Things)
         }
         .SideBar => a.side = !a.side
@@ -82,6 +83,8 @@ pub fn App.act(mut a: App, x: Act) {
         .DiagramOf { name } => a.open_board(.Some(name.clone()), "")
         .InDiagram { ix } => if a.working() && ix < a.sessions[s].things.len() { a.open_board(.None, shape_key(a.sessions[s].things[ix])) }
         .BoardGo { key } => a.board_go(key)
+        .Column { home, name } => a.open_column(home, name)
+        .Places { name } => a.show_palette(Palette { hunt: .Places, of: name.clone() })
     }
 }
 
@@ -107,9 +110,11 @@ pub fn App.offers(a: App) -> Vec<Offer> {
         return all
     }
     if p.hunt is .Board && on { for o in a.board_offers() { all.push(o.clone()) } }
-    if on && !(p.hunt is .Board) && (p.hunt is .Tables || find.len() > 0) {
-        for i in 0..a.sessions[a.here].things.len() { let t: view Thing = a.sessions[a.here].things[i]; all.push(Offer { name: t.name.clone(), note: if t.schema.len() > 0 { t.schema.clone() } else { t.sort.word() }, act: .Open { ix: i } }) }
+    if p.hunt is .Places { return p.finds.exact.map { f => column_offer(f, true) } }
+    if on {
+        for i in p.tables { if i < a.sessions[a.here].things.len() { let t: view Thing = a.sessions[a.here].things[i]; all.push(Offer { name: t.name.clone(), note: if t.schema.len() > 0 { t.schema.clone() } else { t.sort.word() }, act: .Open { ix: i } }) } }
     }
+    if p.hunt is .Tables { return all }
     if p.hunt is .Commands {
         if on {
             let t = a.has_tab()
@@ -161,12 +166,38 @@ pub fn App.offers(a: App) -> Vec<Offer> {
         all.push(Offer { name: "Keyboard shortcuts", keys: "⌘/", act: .Keys })
     }
     if find.len() == 0 { return all }
-    let found: Vec<(u64, u64)> = []
-    for i in 0..all.len() { let m = std.num.max<u64>(match_score(all[i].name, find), if all[i].also.len() > 0 { match_score(all[i].also, find) } else { 0 }); if m > 0 { found.push((m, i)) } }
-    found.sort_by { x, y => if x.0 > y.0 { .Less } else if x.0 < y.0 { .Greater } else if x.1 < y.1 { .Less } else { .Greater } }
+    // Whatever holds what was typed at the start of a word goes first, then the columns of just that name. After those what holds
+    // it elsewhere, and what only has its letters, each with the columns that fit no better behind it.
+    let low = std.text.ascii_lower_str(find).clone()
+    let found: Vec<(u64, u64, u64)> = []
+    for i in 0..all.len() {
+        let o: view Offer = all[i]
+        let m = std.num.max<u64>(match_score(o.name, find), if o.also.len() > 0 { match_score(o.also, find) } else { 0 })
+        if m > 0 { found.push((std.num.min<u64>(std.num.max<u64>(how_held(o.name, low), if o.also.len() > 0 { how_held(o.also, low) } else { 0 }), 3), m, i)) }
+    }
+    found.sort_by { x, y => if x.0 != y.0 { if x.0 > y.0 { .Less } else { .Greater } } else if x.1 > y.1 { .Less } else if x.1 < y.1 { .Greater } else if x.2 < y.2 { .Less } else { .Greater } }
     let out: Vec<Offer> = []
-    for f in found { if out.len() >= 200 { break }; out.push(all[f.1].clone()) }
+    for how in [3u64, 2, 1] {
+        // Where hundreds of tables are named alike, the column of just that name still shows without scrolling.
+        let first: u64 = if how == 3 { FIRST_BEST } else { 200 }
+        let n: u64 = 0
+        for f in found { if f.0 == how && n < 200 { if n == first { for x in p.finds.exact { out.push(column_offer(x, false)) } }; out.push(all[f.2].clone()); n += 1 } }
+        if how == 3 && n > first { continue }
+        let more: view Vec<Found> = if how == 3 { p.finds.exact } else if how == 2 { p.finds.good } else { p.finds.loose }
+        for f in more { out.push(column_offer(f, false)) }
+    }
     out
+}
+
+/// Lines that match well and stand before the columns, however many there are.
+const FIRST_BEST: u64 = 8
+
+/// `named` when the column is known and the tables are what is looked for.
+priv fn column_offer(f: Found, named: bool) -> Offer {
+    match f {
+        .One { name, type_name, home } => if named { Offer { name: home.word(), note: type_name.clone(), act: .Column { home: home.clone(), name: name.clone() } } } else { Offer { name: name.clone(), soft: type_name.clone(), note: home.word(), act: .Column { home: home.clone(), name: name.clone() } } }
+        .Many { name, count } => Offer { name: name.clone(), note: "${grouped(count)} tables", act: .Places { name: name.clone() } }
+    }
 }
 
 /// The themes that came with the app, then those somebody made.

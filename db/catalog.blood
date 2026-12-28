@@ -136,9 +136,11 @@ pub fn Shape.make_ddl(s: Shape, e: Engine) -> str {
     out
 }
 
+/// The schemas that are not PostgreSQL's own, or those of its kin.
+pub const PG_OURS: str = "n.nspname NOT IN ('pg_catalog','information_schema','pg_toast','crdb_internal','pg_extension','gp_toolkit','pg_internal') AND n.nspname NOT LIKE 'pg_temp%' AND n.nspname NOT LIKE 'pg_toast_temp%'"
+
 priv fn Db.pg_things(mut d: Db) -> Vec<Thing> needs { Line } fails { Fault } {
-    let system = "n.nspname NOT IN ('pg_catalog','information_schema','pg_toast','crdb_internal','pg_extension','gp_toolkit','pg_internal') AND n.nspname NOT LIKE 'pg_temp%' AND n.nspname NOT LIKE 'pg_toast_temp%'"
-    let r = d.run("SELECT n.nspname, c.relname, c.relkind::text, c.reltuples::bigint FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','v','m','f','p') AND ${system} ORDER BY n.nspname, c.relname", [], 0)?
+    let r = d.run("SELECT n.nspname, c.relname, c.relkind::text, c.reltuples::bigint FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','v','m','f','p') AND ${PG_OURS} ORDER BY n.nspname, c.relname", [], 0)?
     let out: Vec<Thing> = []
     for i in 0..r.rows.count() {
         let sort: Sort = match r.rows.cell(i, 2) { "v" => .View, "m" => .Stored, "f" => .Foreign, _ => .Table }

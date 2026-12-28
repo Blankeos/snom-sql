@@ -1,0 +1,117 @@
+/// Looking for tables and columns in the palette, and going to a column.
+namespace snom
+
+pub fn App.show_palette(mut a: App, move p: Palette) {
+    if a.working() && p.hunt is .Commands { a.gather_columns() }
+    a.look_up(p)
+    a.focus = .Some(ui.key("root").child("palette").child("frame").child("panel").child("ask").child("text"))
+}
+
+/// Asks for all columns the first time somebody could look for one, and makes do with those known until they are here.
+priv fn App.gather_columns(mut a: App) {
+    let s = a.here
+    if a.sessions[s].reach is .Not && !a.engine().lists_columns() { a.sessions[s].reach = .Never }
+    if a.sessions[s].reach is .Not && a.sessions[s].link is .Up {
+        a.sessions[s].reach = .Asked
+        a.job(a.sessions[s].lanes, .Columns { turn: a.sessions[s].reach_turn })
+        if a.sessions[s].columns.count() == 0 { a.sessions[s].columns = Columns.known(a.sessions[s].things, a.sessions[s].shapes) }
+    } else if a.sessions[s].reach is .Never { a.sessions[s].columns = Columns.known(a.sessions[s].things, a.sessions[s].shapes) }
+}
+
+/// The tables changed, so the columns are asked for again the next time. Those from before are better than none until then.
+pub fn Session.stale_columns(mut s: Session) { s.reach = .Not; s.reach_turn += 1 }
+
+/// Puts up the palette with the tables and columns that fit its text.
+pub fn App.look_up(mut a: App, move p: Palette) {
+    p.tables = []
+    p.finds = Finds {}
+    if a.working() {
+        let s: view Session = a.sessions[a.here]
+        if p.hunt is .Tables || p.hunt is .Commands && p.text.trim().len() > 0 { p.tables = tables_like(s.things, p.text.trim()) }
+        if p.hunt is .Commands { p.finds = s.columns.find(p.text) }
+        if p.hunt is .Places { p.finds.exact = s.columns.homes_of(p.of, p.text) }
+    }
+    a.pal = .Some(p)
+}
+
+/// More is known now. The line somebody went to stays theirs, wherever it is.
+pub fn App.look_again(mut a: App) {
+    let .Some(p) = a.pal else { return }
+    if !(p.hunt is .Commands | .Tables | .Places) || !a.working() { return }
+    let old = a.offers()
+    let was = p.clone()
+    a.gather_columns()
+    a.look_up(was)
+    let .Some(q) = a.pal else { return }
+    if q.at == 0 || q.at >= old.len() { return }
+    let new = a.offers()
+    for k in 0..new.len() { if new[k] == old[q.at] { a.pal_to(k); return } }
+    a.pal_to(0)
+}
+
+/// Moves the mark of the palette, and the list as far as it takes to see it.
+pub fn App.pal_to(mut a: App, at: u64) {
+    let .Some(p) = a.pal else { return }
+    let q = p.clone()
+    q.at = at
+    let y = at.to_f64() * 32.0
+    if y < q.sy { q.sy = y } else if y + 32.0 > q.sy + 352.0 { q.sy = y + 32.0 - 352.0 }
+    a.pal = .Some(q)
+}
+
+/// The places of the tables whose names answer what was typed, best first. All of them for nothing typed.
+priv fn tables_like(things: Vec<Thing>, typed: str) -> Vec<u64> {
+    if typed.len() == 0 { let all: Vec<u64> = []; for i in 0..things.len() { all.push(i) }; return all }
+    let low = std.text.ascii_lower_str(typed).clone()
+    let hits: Vec<(u64, u64, u64)> = []
+    for i in 0..things.len() { let m = match_score(things[i].name, typed); if m > 0 { hits.push((std.num.min<u64>(how_held(things[i].name, low), 3), m, i)) } }
+    hits.sort_by { x, y => if x.0 != y.0 { if x.0 > y.0 { .Less } else { .Greater } } else if x.1 != y.1 { if x.1 > y.1 { .Less } else { .Greater } } else if x.2 < y.2 { .Less } else { .Greater } }
+    let out: Vec<u64> = []
+    for h in hits { if out.len() == 200 { break }; out.push(h.2) }
+    out
+}
+
+/// A line of the palette in words, for those who hear it.
+pub fn Offer.spoken(o: Offer) -> str {
+    match o.act {
+        .Column { home, name } => "${name}, ${if o.soft.len() > 0 { o.soft.clone() } else { o.note.clone() }}, column of ${home.word()}"
+        .Places { name } => "${name}, column of ${o.note}"
+        _ => o.name.clone()
+    }
+}
+
+/// What the palette says when it has no line to show.
+pub fn App.pal_empty(a: App, p: Palette) -> str {
+    if p.hunt is .History { return "Nothing was run here yet" }
+    if !(p.hunt is .Commands) || !a.working() { return "Nothing found" }
+    match a.sessions[a.here].reach { .Asked => "Reading columns…", .Never => "Nothing found. Only tables you opened are searched for columns.", _ => "Nothing found" }
+}
+
+/// Whether a query is in front that a name can be put into.
+pub fn App.takes_names(a: App) -> bool { a.has_tab() && a.sessions[a.here].tabs[a.sessions[a.here].tab].kind is .Query && !a.proposing() }
+
+/// Opens the rows of a table at one of its columns.
+pub fn App.open_column(mut a: App, home: Home, name: str) {
+    if !a.working() { return }
+    let s = a.here
+    let th = Thing { schema: home.schema.clone(), name: home.name.clone() }
+    for t in a.sessions[s].things { if t.name == home.name && t.schema == home.schema { th = t.clone(); break } }
+    a.open_thing(th, [], .Data)
+    if a.sessions[s].tabs[a.sessions[s].tab].grid.typing is .Some(_) { a.end_cell(true, 0, 0) }
+    let i = a.sessions[s].tab
+    a.sessions[s].tabs[i].seek = name.clone()
+    if a.sessions[s].tabs[i].loaded && !a.sessions[s].tabs[i].running { a.go_to_sought(s, i) }
+}
+
+/// Goes to the column that was looked for, now that the rows are here.
+pub fn App.go_to_sought(mut a: App, at: u64, i: u64) {
+    let name = std.mem.replace(mut a.sessions[at].tabs[i].seek, "")
+    if name.len() == 0 || a.sessions[at].tabs[i].results.is_empty() { return }
+    let .Some(c) = a.sessions[at].tabs[i].results[0].rows.column(name) else { a.tell("${a.sessions[at].tabs[i].title} has no column ${name} now", true); return }
+    let n = a.sessions[at].tabs[i].count()
+    if n > 0 { let row = a.sessions[at].tabs[i].grid.row.to_i64(); a.sessions[at].tabs[i].grid.go(row, c.to_i64(), false, n); return }
+    // No row to stand on, so only the column is brought into view.
+    a.sessions[at].tabs[i].grid.col = c
+    a.sessions[at].tabs[i].grid.to_col = c
+    a.sessions[at].tabs[i].grid.reveal(0)
+}

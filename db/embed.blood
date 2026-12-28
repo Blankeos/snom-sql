@@ -139,6 +139,9 @@ priv fn unpack(b: [u8], mut rows: Rows) {
 /// Cloudflare keeps notes in `_cf_KV` and its like, and refuses to show them.
 pub const LITE_OWN: str = "name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT LIKE 'libsql\\_%' ESCAPE '\\' AND name NOT LIKE '\\_litestream\\_%' ESCAPE '\\' AND name NOT LIKE '\\_cf\\_%' ESCAPE '\\'"
 
+/// The same where the table that lists them goes by `m`, beside others that have names too.
+pub fn lite_own() -> str { LITE_OWN.replace("name NOT", "m.name NOT") }
+
 /// The columns, indexes and keys of a SQLite table. libSQL and D1 answer the same questions.
 pub fn Db.lite_things(mut d: Db) -> Vec<Thing> needs { Line } fails { Fault } {
     let r = d.run("SELECT name, type FROM sqlite_master WHERE type IN ('table','view') AND ${LITE_OWN} ORDER BY name COLLATE NOCASE", [], 0)?

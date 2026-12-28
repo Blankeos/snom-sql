@@ -18,6 +18,7 @@ pub fn App.hear_note(mut a: App, move n: Note) {
             a.sessions[at].greeting = greeting
             a.sessions[at].databases = databases
             a.sessions[at].fault = .None
+            a.sessions[at].stale_columns()
             a.job(n.lane, .Things)
             // It was opened to be backed up.
             let wish = a.wish
@@ -33,15 +34,22 @@ pub fn App.hear_note(mut a: App, move n: Note) {
                 for t in a.sessions[at].things { if t.schema.len() > 0 { let _ = a.sessions[at].shut.insert(t.schema.clone()) } }
             }
             a.sessions[at].listed = true
+            if at == a.here { a.look_again() }
         }
         .Shape { shape } => {
             let k = shape_key(shape.thing)
             a.sessions[at].shapes.insert(k, shape)
             // The hints were waiting for these columns.
-            if at == a.here { a.renew_hints() }
+            if at == a.here { a.renew_hints(); if !(a.sessions[at].reach is .Here) { a.look_again() } }
         }
         .Plan { shapes } => a.board_hear(at, move shapes)
         .Calls { calls } => a.sessions[at].calls = calls
+        // Nobody asked for them by name, so failing is told only where they are missed.
+        .Columns { turn, columns, again } => if turn == a.sessions[at].reach_turn {
+            a.sessions[at].reach = if again { .Not } else if columns is .Some(_) { .Here } else { .Never }
+            if columns is .Some(c) { a.sessions[at].columns = c }
+            if at == a.here { a.look_again() }
+        }
         .Page { to, ask, got, shape, count } => a.hear_page(at, to, ask, move got, move shape, count)
         .Ran { to, got } => {
             let .Some(i) = a.tab_of(at, to) else { return }
@@ -61,7 +69,7 @@ pub fn App.hear_note(mut a: App, move n: Note) {
                 let l = a.letter()
                 a.sessions[at].tabs[i].measure(l)
             }
-            if changes && makes_things(a.sessions[at].tabs[i].results[n].sql) { a.job(a.sessions[at].lanes, .Things); a.sessions[at].shapes = Map.new(); a.sessions[at].called = false; a.sessions[at].asked = Set.new(); a.sessions[at].planned = false }
+            if changes && makes_things(a.sessions[at].tabs[i].results[n].sql) { a.job(a.sessions[at].lanes, .Things); a.sessions[at].shapes = Map.new(); a.sessions[at].called = false; a.sessions[at].asked = Set.new(); a.sessions[at].planned = false; a.sessions[at].stale_columns() }
         }
         .Finished { to, fault, sql, took_ns } => {
             let .Some(i) = a.tab_of(at, to) else { return }
@@ -80,7 +88,7 @@ pub fn App.hear_note(mut a: App, move n: Note) {
             }
         }
         .Applied { to, changed } => {
-            if to.tab == 0 { a.sessions[at].planned = false; a.job(a.sessions[at].lanes, .Things); a.tell("Done", false); return }
+            if to.tab == 0 { a.sessions[at].planned = false; a.sessions[at].stale_columns(); a.job(a.sessions[at].lanes, .Things); a.tell("Done", false); return }
             let .Some(i) = a.tab_of(at, to) else { return }
             let altered = a.sessions[at].tabs[i].altering
             a.sessions[at].tabs[i].altering = false
@@ -91,6 +99,7 @@ pub fn App.hear_note(mut a: App, move n: Note) {
                 a.sessions[at].called = false
                 a.sessions[at].asked = Set.new()
                 a.sessions[at].planned = false
+                a.sessions[at].stale_columns()
                 a.job(a.sessions[at].lanes, .Things)
             }
             a.tell(if altered { "Structure changed" } else if changed == 1 { "1 row saved" } else if changed == 0 { "Saved" } else { "${grouped(changed)} rows saved" }, false)
@@ -197,6 +206,7 @@ priv fn App.hear_page(mut a: App, at: u64, to: Ticket, ask: Ask, move got: Outco
     a.sessions[at].tabs[i].grid.limit(n)
     if n > 0 && a.sessions[at].tabs[i].grid.row >= n { a.sessions[at].tabs[i].grid.go(n.to_i64() - 1, a.sessions[at].tabs[i].grid.col.to_i64(), false, n) }
     if n == 0 { a.sessions[at].tabs[i].grid.row = 0; a.sessions[at].tabs[i].grid.to_row = 0 }
+    a.go_to_sought(at, i)
 }
 
 /// What belongs together stands together, in the order the schemas first came. What belongs nowhere comes last.
