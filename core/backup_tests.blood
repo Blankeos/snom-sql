@@ -73,7 +73,7 @@ test "versions are read from what each program says" {
 priv fn picked(name: str, versions: Vec<u64>, server: str) -> u64 {
     let all: Vec<Tool> = []
     for v in versions { all.push(Tool { path: "/${v}", version: "${v}.1", major: v, minor: 1 }) }
-    try { pick_tool(name, all, server)?.major } catch { f => if f.code == "old" { 1 } else { 0 } }
+    try { pick_tool(name, all, server, .Brew)?.major } catch { f => if f.code == "old" { 1 } else { 0 } }
 }
 
 test "the closest program that is not older than the server is taken" {
@@ -108,10 +108,10 @@ test "steps and reasons are found in what programs print" {
     assert step_of("2026-01-01T00:00:00.000+0000\tdone dumping shop.orders (12 documents)") == "shop.orders"
     assert step_of("Processing Table '[dbo].[Orders]'.") == "dbo.Orders"
     assert step_of("pg_dump: saving encoding = UTF8") == ""
-    let f = tool_fault("pg_dump", "pg_dump: last built-in OID is 16383\npg_dump: error: connection to server failed: FATAL:  password authentication failed for user \"x\"\n", 257)
+    let f = tool_fault("pg_dump", "pg_dump: last built-in OID is 16383\npg_dump: error: connection to server failed: FATAL:  password authentication failed for user \"x\"\n", 257, .Brew)
     assert f.text.starts_with("connection to server failed") && f.hint.len() > 0
-    assert tool_fault("pg_dump", "pg_dump: error: could not write to file: No space left on device", 257).text == "The disk is full"
-    assert tool_fault("x", "", 521).text == "x was ended by the system"
+    assert tool_fault("pg_dump", "pg_dump: error: could not write to file: No space left on device", 257, .Brew).text == "The disk is full"
+    assert tool_fault("x", "", 521, .Brew).text == "x was ended by the system"
 }
 
 test "names for files and new databases" {
@@ -151,4 +151,12 @@ test "Redis files hold nothing but RESTORE" {
     assert resp_whole("${one}${one}*5\r\n$$7\r\nRES")? == (one.len() * 2, 2)
     let refused = try { let _ = resp_whole("*1\r\n$$8\r\nFLUSHALL\r\n")?; false } catch { Fault { .. } => true }
     assert refused
+}
+
+test "every system is told its own way to get a program" {
+    assert tool_from("pg_dump", .Brew).0 == "brew install libpq"
+    assert tool_from("pg_dump", .Apt).0 == "sudo apt install postgresql-client"
+    assert tool_from("sqlite3", .Pacman).0 == "sudo pacman -S sqlite"
+    assert tool_from("mongodump", .Dnf).1.starts_with("https://")
+    assert tool_from("pg_dump", .Other).0 == "" && tool_from("pg_dump", .Other).1.starts_with("https://")
 }

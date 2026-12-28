@@ -51,7 +51,7 @@ priv fn point_of(text: str) -> (f32, f32) {
 }
 
 /// Things that have to reach the disk soon.
-priv struct Dirty { settings: bool = false, profiles: bool = false, kept: bool = false, past: bool = false, desks: bool = false, boards: bool = false, since: u64 = 0 }
+priv struct Dirty { settings: bool = false, profiles: bool = false, kept: bool = false, past: bool = false, desks: bool = false, boards: bool = false, since: u64 = 0, asked: Option<Need> = .None }
 
 priv fn Dirty.any(d: Dirty) -> bool { d.settings || d.profiles || d.kept || d.past || d.desks || d.boards }
 
@@ -62,14 +62,21 @@ priv fn save_all(a: App, mut d: Dirty) needs { std.sys.Fs } {
     if d.past { a.store.save_past() }
     if d.desks { a.store.save_desks() }
     if d.boards { a.store.save_boards() }
-    d = Dirty {}
+    let asked = d.asked.clone()
+    d = Dirty { asked }
 }
 
-/// Passwords for a scripted run live here and nowhere else, so trying things out never touches the Keychain.
+/// Passwords for a scripted run live here and nowhere else, so trying things out never touches the Keychain. So do
+/// those that the system would not keep, until the app quits.
 priv struct Vault { real: bool, items: Map<str, str> = Map.new(), board: str = "" }
 
-priv fn Vault.get(v: Vault, name: str) -> str needs { Shell } { if v.real { read_secret(name) } else if v.items.get_view(name) is .Some(s) { s.to_owned() } else { "" } }
-priv fn Vault.put(mut v: Vault, name: str, text: str) -> bool needs { Shell } { if v.real { return Shell.secret_set(name, text) != 0 }; v.items.insert(name.clone(), text.clone()); true }
+priv fn Vault.get(v: Vault, name: str) -> str needs { Shell } { let kept = if v.real { read_secret(name) } else { "" }; if kept.len() > 0 { kept } else if v.items.get_view(name) is .Some(s) { s.to_owned() } else { "" } }
+priv fn Vault.put(mut v: Vault, name: str, text: str) -> bool needs { Shell } {
+    if v.real && Shell.secret_set(name, text) != 0 { let _ = v.items.remove(name); return true }
+    v.items.insert(name.clone(), text.clone())
+    // Nothing was lost where there was nothing to keep.
+    !v.real || text.len() == 0
+}
 
 priv const READ_MOST: u64 = 256 * 1024 * 1024
 
@@ -110,6 +117,23 @@ priv fn new_theme(mut a: App, watching: bool) needs { Shell, std.sys.Fs } {
     if !watching { Shell.open_text(path) }
 }
 
+/// Hands the file from a dialog to what asked for it.
+priv fn hand_over(mut a: App, mut d: Dirty) needs { Shell, std.sys.Fs } {
+    let .Some(why) = d.asked.clone() else { return }
+    let got = take_picked()
+    if got is .Waiting { return }
+    d.asked = .None
+    if got is .Missing { a.tell("This desktop has no file dialogs. Install xdg-desktop-portal-gtk, or the one for your desktop.", true) }
+    let .File(p) = got else { return }
+    match why {
+        .DatabaseFile => a.hear_msg(.GotFile(p))
+        .PickFile => a.need(.Peek { path: p, chosen: true })
+        .ExportFile { .. } => a.hear_msg(.SaveTo(p))
+        .ProjectFolder => a.project(p)
+        _ => take_file(mut a, p)
+    }
+}
+
 /// Does what the app asked for. False when it asked to quit.
 priv fn serve(mut a: App, mut sh: ui.Window, mut d: Dirty, mut vault: Vault, lanes: Vec<std.sync.Channel<Job>>, watching: bool) -> bool needs { ui.WindowHost, Shell, Embedded, std.sys.Fs } {
     let go_on = true
@@ -137,7 +161,7 @@ priv fn serve(mut a: App, mut sh: ui.Window, mut d: Dirty, mut vault: Vault, lan
                 .Copying { sure } => { let secret = if a.copying is .Some(c) { if c.profile.id > 0 { vault.get(secret_name(c.profile.id)) } else { "" } } else { "" }; a.copy_send(sure, secret) }
                 .OpenText { path } => open_text(mut a, path)
                 .Peek { path, chosen } => { a.peeking = true; a.job(COPY_LANE, .Peek { path: path.clone(), chosen }) }
-                .Secret { name, text } => if !vault.put(name, text) { a.tell("The Keychain did not take the password, so it is only known until you quit", true) }
+                .Secret { name, text } => if !vault.put(name, text) { a.tell(if name.starts_with("ssh-") { "An SSH password only works from the ${SAFE}, which did not take it. A key works without." } else { "The ${SAFE} did not take the password, so it is only known until you quit" }, true) }
                 .Connect { id } => { let secret = vault.get(secret_name(id)); if a.profile(id) is .Some(p) { a.connect(p, secret) } }
                 .Test => {
                     let f: Form = match a.sheet { .Form { form } => form.clone(), _ => continue }
@@ -153,7 +177,7 @@ priv fn serve(mut a: App, mut sh: ui.Window, mut d: Dirty, mut vault: Vault, lan
                     let f: Form = match a.sheet { .Form { form } => form.clone(), _ => continue }
                     a.bases_with(if f.keep { vault.get(secret_name(f.profile.id)) } else { f.password.clone() })
                 }
-                .ProjectFolder => { let p = choose_folder(); if p.len() > 0 { a.project(p) } }
+                .ProjectFolder => if d.asked is .None { d.asked = .Some(n.clone()); Shell.pick_folder(); hand_over(mut a, mut d) }
                 .LocalBases => {
                     let f: Form = match a.sheet { .Form { form } => form.clone(), _ => continue }
                     let (found, fault): (Vec<BaseAt>, Option<Fault>) = try { (find_local(f.folder)?, .None) } catch { x => ([], .Some(x)) }
@@ -165,13 +189,11 @@ priv fn serve(mut a: App, mut sh: ui.Window, mut d: Dirty, mut vault: Vault, lan
                     let name = if h.kind is .Api { helper_key_name(h.base) } else { "" }
                     a.errand_with(if name.len() > 0 { vault.get(name) } else { "" })
                 }
-                .Title { text } => if !watching { Shell.window_title(if text == "snom-sql" { text.clone() } else { "${text} · snom-sql" }) }
+                .Title { text } => { let _ = sh.set_title(if text == "snom-sql" { text.clone() } else { "${text} · snom-sql" }) }
                 .Shade => { a.dress(); let _ = sh.set_theme(if a.look.dark { .Dark } else { .Light }) }
                 .NewTheme => new_theme(mut a, watching)
-                .DatabaseFile => { let p = choose_file(); if p.len() > 0 { a.hear_msg(.GotFile(p)) } }
-                .PickFile => { let p = choose_file(); if p.len() > 0 { a.need(.Peek { path: p, chosen: true }) } }
-                .ImportFile => { let p = choose_file(); if p.len() > 0 { take_file(mut a, p) } }
-                .ExportFile { name } => { let p = if watching { std.path.join(a.store.folder, name) } else { choose_place(name) }; if p.len() > 0 { a.hear_msg(.SaveTo(p)) } }
+                .DatabaseFile | .PickFile | .ImportFile => if d.asked is .None { d.asked = .Some(n.clone()); Shell.pick_file(); hand_over(mut a, mut d) }
+                .ExportFile { name } => if watching { a.hear_msg(.SaveTo(std.path.join(a.store.folder, name))) } else if d.asked is .None { d.asked = .Some(n.clone()); Shell.save_file(name); hand_over(mut a, mut d) }
                 .OpenUrl { url } => Shell.open_url(url)
                 .Reveal { path } => Shell.reveal(path)
                 .Plate => for x in move std.mem.take(mut a.maps.fresh) {
@@ -304,7 +326,7 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
     let film: u64 = 0
     let ahead: u64 = 0
     loop {
-        let wait: u64 = if film > 0 { 0 } else if shot.len() > 0 { 4 } else if first || again || cue < start.script.len() || glide > 0 { 0 } else if scene.wants_frame() { if watching { 4 } else { 50 } } else if a.map_moving() || a.map_awaits() { 4 } else if a.awaits() { 12 } else { 250 }
+        let wait: u64 = if film > 0 { 0 } else if shot.len() > 0 { 4 } else if first || again || cue < start.script.len() || glide > 0 { 0 } else if scene.wants_frame() { if watching { 4 } else { 50 } } else if a.map_moving() || a.map_awaits() { 4 } else if a.awaits() { 12 } else if d.asked is .Some(_) { 40 } else { 250 }
         let n = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 64)
             sh.poll_window(wait, mut into, mut scene, text)
@@ -319,6 +341,8 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
         let open = true
         for i in 0..n {
             let e = events.get(i)
+            // Where closing is only an event, it may still cost something that is not saved.
+            if e.kind == ui.engine.EV_QUIT && !on_mac() { a.ask_quit(); continue }
             if !sh.route_event(e, mut scene, mut a) { open = false }
             if e.kind == ui.engine.EV_DOWN { a.look.hand = Hand { down: scene.hovered() } }
             if e.kind == ui.engine.EV_UP { a.look.hand = Hand {} }
@@ -411,6 +435,7 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
             if chosen > 0 { a.hear_msg(menu_msg(chosen)); a.settle(); touched = true }
             let spread = Shell.pinch(0)
             if spread != 1.0 && a.board_pinch(spread, Shell.pinch(1), Shell.pinch(2)) { touched = true }
+            if d.asked is .Some(_) { hand_over(mut a, mut d); if d.asked is .None { touched = true } }
             let path = take_drop()
             if path.len() > 0 { take_file(mut a, path); touched = true }
         }

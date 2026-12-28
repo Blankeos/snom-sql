@@ -13,6 +13,9 @@ binary = os.environ.get("SNOM_BIN", str(root / "build/dev"))
 top = pathlib.Path(tempfile.mkdtemp(prefix="snom-e2e."))
 sample = (root / "scripts/sample.sql").read_text()
 
+# What goes with Tab to turn to another tab. Where there is no ⌘, Ctrl is known by its name.
+TURN = "ctrl" if sys.platform == "darwin" else "cmd"
+
 
 class Desk:
     """A database, a settings folder and what the app said, for one case."""
@@ -510,7 +513,7 @@ def diagram_opens():
     assert "picked=products" in said[1] and "picked=" not in said[2] and "picked=" in said[3], said
     assert "tab=Diagram" not in said[4] and "total=" in said[4], said[4]
     x, y = at["orders"]
-    said = d.play(*DIAGRAM, f"right {x},{y}", "wait 40", f"click {x + 60},{y + 45}", "idle", "say", "key ctrl+tab", "wait 40", "say")
+    said = d.play(*DIAGRAM, f"right {x},{y}", "wait 40", f"click {x + 60},{y + 45}", "idle", "say", f"key {TURN}+tab", "wait 40", "say")
     assert "tab=orders" in said[0] and "tab=Diagram" in said[1], said
 
 
@@ -587,7 +590,7 @@ def diagram_leaves():
 
 def diagram_follows():
     """A table that is made or dropped shows up, or goes, without opening the diagram again."""
-    said = Desk("diagram-new").play(*DIAGRAM, "say", *run("create table notes (id integer primary key, order_id integer references orders(id))"), "key ctrl+shift+tab", "idle", "wait 60", "say")
+    said = Desk("diagram-new").play(*DIAGRAM, "say", *run("create table notes (id integer primary key, order_id integer references orders(id))"), f"key {TURN}+shift+tab", "idle", "wait 60", "say")
     assert "tables=4 links=3" in said[0], said
     assert any("tables=5 links=4" in s for s in said[1:]), said
 
@@ -708,7 +711,7 @@ def d1_tools():
 
 def tabs_turn():
     """⌃Tab goes to the next tab from the rows of a table too, and Tab alone to the next cell."""
-    said = Desk("tabs").play(*table("orders"), *table("customers"), "say", *keys("tab"), "say", *keys("ctrl+shift+tab"), "wait 40", "say", *keys("ctrl+tab"), "wait 40", "say")
+    said = Desk("tabs").play(*table("orders"), *table("customers"), "say", *keys("tab"), "say", *keys(f"{TURN}+shift+tab"), "wait 40", "say", *keys(f"{TURN}+tab"), "wait 40", "say")
     assert ["tab=" + x.split("tab=")[1].split()[0] for x in said] == ["tab=customers", "tab=customers", "tab=orders", "tab=customers"] and "at=0,1" in said[1] and "at=0,1" in said[3], said
 
 
@@ -717,7 +720,7 @@ def d1_draws_and_finds():
     s = cloud()
     d = Desk("d1_together")
     before = len(s.calls)
-    said = d.play(*DIAGRAM, "say", "key cmd+f", "type orders", "key enter", "idle", "say", "key cmd+k", "wait 80", "type customer_id", "idle", "say", "key esc", "key esc", "key cmd+k", "type customers", "key enter", "idle", "say", "key ctrl+shift+tab", "wait 40", "say", open=[s.url()])
+    said = d.play(*DIAGRAM, "say", "key cmd+f", "type orders", "key enter", "idle", "say", "key cmd+k", "wait 80", "type customer_id", "idle", "say", "key esc", "key esc", "key cmd+k", "type customers", "key enter", "idle", "say", f"key {TURN}+shift+tab", "wait 40", "say", open=[s.url()])
     assert "tables=4 links=3" in said[0] and "picked=orders" in said[1], said
     assert "customer_id" in said[2], said[2]
     assert "tab=customers" in said[3] and "tab=Diagram" in said[4], said

@@ -18,7 +18,7 @@ pub fn find_local(chosen: str) -> Vec<BaseAt> needs { std.sys.Fs, Embedded } fai
     let f = Projects { bases: [], named: [] }
     f.look(path, 0)
     if !f.bases.is_empty() { return f.bases }
-    if !f.named.is_empty() { fail Fault { text: "${f.named[0]} has not been made on this Mac yet", hint: "Run wrangler dev and use the database once, then look again." } }
+    if !f.named.is_empty() { fail Fault { text: "${f.named[0]} has not been made on this ${MACHINE} yet", hint: "Run wrangler dev and use the database once, then look again." } }
     fail Fault { text: "No D1 database in this folder", hint: "Choose the one with wrangler.toml or wrangler.json in it." }
 }
 

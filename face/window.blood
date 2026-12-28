@@ -9,6 +9,8 @@ pub fn draw_window(mut v: ui.View<Msg>, a: App) {
     window_keys(mut v, a)
     v.stack("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(if a.home || !a.working() { l.paper } else { l.card }), clip_children: true }) }) { mut v =>
         if a.home || !a.working() { draw_home(mut v, a) } else { draw_work(mut v, a) }
+        // The Mac has a menu bar for this.
+        if !on_mac() { v.row("own", ui.Box { h: .Fixed { pt: TOP }, align: .Center, pad: ui.Insets { left: S2, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => knob(mut v, l, "menu", "Menu", "line.3.horizontal", CONTROL, a.menu is .App, .ShowMenu(.App)) } }
         draw_copy_corner(mut v, a)
         draw_newer(mut v, a)
         draw_sheets(mut v, a)
@@ -24,8 +26,9 @@ priv fn window_keys(mut v: ui.View<Msg>, a: App) {
     v.key(.Escape, ui.Mods {}, .Escape)
     v.key(.Enter, mod_cmd(), .Enter)
     v.key(.Enter, mod_both(), .RunAll)
-    v.key(.Tab, ui.Mods { ctrl: true }, .Tab(1))
-    v.key(.Tab, ui.Mods { ctrl: true, shift: true }, .Tab(-1))
+    let turn = if on_mac() { ui.Mods { ctrl: true } } else { mod_cmd() }
+    v.key(.Tab, turn, .Tab(1))
+    v.key(.Tab, ui.Mods { shift: true, ..turn }, .Tab(-1))
     for i in 0..9u64 { v.key(.Char { ch: 49 + i.to_u32() }, mod_cmd(), .Pick(i)) }
     key_do(mut v, 't', mod_cmd(), .NewQuery)
     key_do(mut v, 'n', mod_cmd(), .NewConnection)
@@ -38,6 +41,7 @@ priv fn window_keys(mut v: ui.View<Msg>, a: App) {
     key_do(mut v, 'e', mod_both(), .Export)
     key_do(mut v, 'f', mod_both(), .Format)
     key_do(mut v, 'j', mod_cmd(), .Ask)
+    if !on_mac() { key_do(mut v, 'q', mod_cmd(), .Quit) }
     key_do(mut v, ',', mod_cmd(), .Settings)
     key_do(mut v, '/', mod_cmd(), .Keys)
     v.key(.Char { ch: 107 }, mod_cmd(), .Pal(.Some(.Commands)))
@@ -59,8 +63,8 @@ pub fn mark(mut v: ui.View<Msg>, l: Look, key: str, text: str, color: ui.Color) 
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center, style: v.style(ui.Style { bg: .Some(ui.Color.over_srgb(l.card, color, 0.10)), radius: l.r1, pad: ui.Insets.xy(7.0, 0.0) }) }) { mut v => words(mut v, "word", text, SMALL, ui.FACE_MEDIUM, color) }
 }
 
-/// Room for the window's own three buttons when nothing else is to their right.
-priv const OWN_BUTTONS: f32 = 86.0
+/// Room for the Mac's own three buttons when nothing else is to their right, and elsewhere for the one with the menu.
+priv const OWN_BUTTONS: f32 = if std.os.macos() { 86.0 } else { S2 + CONTROL + 2.0 }
 
 priv fn draw_work(mut v: ui.View<Msg>, a: App) {
     let l: view Look = a.look
@@ -151,7 +155,7 @@ priv fn draw_nothing(mut v: ui.View<Msg>, a: App, s: Session) {
             for x in [("Go to table", "⌘P"), ("New query", "⌘T"), ("Everything else", "⌘K")] {
                 v.row(x.0, ui.Box { w: .Fixed { pt: 184.0 } }) { mut v =>
                     words_fill(mut v, "what", x.0, BODY, ui.FACE_REGULAR, l.dim)
-                    words(mut v, "keys", x.1, BODY, ui.FACE_REGULAR, l.faint)
+                    words(mut v, "keys", keys_here(x.1), BODY, ui.FACE_REGULAR, l.faint)
                 }
             }
         }
@@ -168,7 +172,7 @@ priv fn draw_toast(mut v: ui.View<Msg>, a: App) {
             v.text_box("text", a.toast, .Hug, .Hug, v.style(ui.Style { font: face(BODY, ui.FACE_MEDIUM), color: .Some(l.on_toast) }))
             if a.toast_path.len() > 0 {
                 let id = v.scope_id().child("show")
-                v.button_box("show", "Show in Finder", .Hug, .Hug, v.style(ui.Style { font: face(BODY, ui.FACE_MEDIUM), color: .Some(ui.Color.with_alpha(l.on_toast, 0.7)), hover_color: .Some(l.on_toast), bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(2.0, 0.0), focus_for: id }), .Toasted)
+                v.button_box("show", SHOW_FILE, .Hug, .Hug, v.style(ui.Style { font: face(BODY, ui.FACE_MEDIUM), color: .Some(ui.Color.with_alpha(l.on_toast, 0.7)), hover_color: .Some(l.on_toast), bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(2.0, 0.0), focus_for: id }), .Toasted)
             }
         }
     }

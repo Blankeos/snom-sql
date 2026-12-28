@@ -106,9 +106,7 @@ uint64_t snom_agent_start(const uint8_t *words, size_t n) {
     posix_spawnattr_setsigmask(&at, &none);
     posix_spawnattr_setsigdefault(&at, &all);
     short how = POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
-#ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
-    how |= POSIX_SPAWN_CLOEXEC_DEFAULT;
-#endif
+    only_those(&fa, &how);
     posix_spawnattr_setflags(&at, how);
     int bad = posix_spawn(&a->pid, path, &fa, &at, argv, env);
     posix_spawn_file_actions_destroy(&fa);

@@ -8,6 +8,7 @@ Your whole schema in one picture, Cloudflare D1, and big results that stay smoot
 - **Cloudflare D1.** Database number 24. Paste an account and token, or drop a Wrangler project to open its local database
 - **Find columns.** `⌘K` finds any column, says which tables have it, and takes you there
 - **Large results.** 1,000,000 rows by 100 columns scroll in under 4 ms a frame on an Apple M6
+- **Linux, in beta.** For x86_64 and arm64. Passwords go to your keyring, dialogs and dark mode follow your desktop
 
 Fixed:
 
@@ -15,6 +16,7 @@ Fixed:
 
 Good to know:
 
+- Linux was tried in containers that draw in software, not yet on a real desktop. [What it needs](https://github.com/Blankeos/snom-sql/blob/main/docs/platforms.md)
 - D1 was tried with Cloudflare's own local engine and a stand-in for its API, not yet with the hosted service
 - Memory is the limit for large results: from about 200 million cells, or 3 GB, scrolling can stutter. [All the numbers](https://github.com/Blankeos/snom-sql/blob/main/docs/design.md#speed)
 - [What was tried, database by database](https://github.com/Blankeos/snom-sql/blob/main/docs/databases.md)

@@ -7,16 +7,23 @@ Package {
     ffi: Ffi {
         symbols: ["snom_*"]
         macos: Link {
-            c_sources: ["mac/shell.m", "mac/tls.m", "mac/embed.c", "mac/sqlite.c", "mac/duck.c", "mac/agent.c", "mac/picture.c", "mac/tool.c", "mac/press.c", "mac/diagram.c"]
+            c_sources: ["mac/shell.m", "mac/tls.m", "unix/embed.c", "unix/sqlite.c", "unix/duck.c", "unix/agent.c", "mac/picture.c", "mac/diagram.c", "unix/tool.c", "unix/press.c", "unix/ssh.c"]
             c_flags: ["-fobjc-arc", "-Wall", "-Wextra", "-Werror"]
             libs: ["sqlite3", "z"]
             frameworks: ["AppKit", "Security", "ImageIO", "CoreText"]
+        }
+        linux: Link {
+            c_sources: ["linux/shell.c", "linux/bus.c", "linux/secrets.c", "linux/tls.c", "linux/fonts.c", "linux/diagram.c", "unix/embed.c", "unix/sqlite.c", "unix/duck.c", "unix/agent.c", "unix/tool.c", "unix/press.c", "unix/ssh.c"]
+            include_dirs: ["linux"]
+            c_flags: ["-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror", "-I/usr/include/dbus-1.0", "-I/usr/include/freetype2"]
+            libs: ["sqlite3", "z", "ssl", "crypto", "dbus-1", "wayland-client", "fontconfig", "freetype", "m"]
         }
     }
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.tokens", source: .Blood }
         Dep { name: "motion", source: .Blood }
+        Dep { name: "image", source: .Blood }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
         Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }

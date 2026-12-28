@@ -20,7 +20,7 @@ priv fn copy_into(a: App) -> str { if a.copying is .Some(c) { c.into.clone() } e
 priv fn copy_fault(a: App) -> str { if a.copying is .Some(c) { if c.fault is .Some(f) { "${f.text}. ${f.hint}" } else { "" } } else { "" } }
 priv fn sent_copy(a: App) -> bool { a.needs.any { n => n is .Copying { .. } } }
 priv fn dump_head() -> FileHead { FileHead { kind: .PgDump, base: "shop" } }
-priv fn found_tool(mut a: App, name: str) { let _ = a.hear_copy(.Tools { found: [(name.clone(), [Tool { path: "/x/${name}", version: "18.1", major: 18, minor: 1 }])] }) }
+priv fn found_tool(mut a: App, name: str) { let _ = a.hear_copy(.Tools { found: [(name.clone(), [Tool { path: "/x/${name}", version: "18.1", major: 18, minor: 1 }])], packs: .Brew }) }
 
 test "every database can be backed up or says why it cannot" {
     for e in engines() {
@@ -85,7 +85,7 @@ test "no tables chosen means nothing to do" {
 test "a missing program is named, with how to get it" {
     let a = copy_app(.Postgres, .None, false)
     a.back_up()
-    let _ = a.hear_copy(.Tools { found: [("pg_dump", [])] })
+    let _ = a.hear_copy(.Tools { found: [("pg_dump", [])], packs: .Brew })
     assert copy_fault(a).contains("pg_dump")
     assert copy_fault(a).contains("brew install")
 }

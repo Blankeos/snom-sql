@@ -27,7 +27,7 @@ pub fn Fault.odd(what: str) -> Fault { Fault { text: "The server sent something 
 pub fn Fault.from_io(e: std.sys.IoError) -> Fault {
     let text = match e.kind {
         .TimedOut => "The server did not answer in time"
-        .Denied => "macOS did not allow it"
+        .Denied => "${SYSTEM} did not allow it"
         .NotFound => "Not found: ${e.path}"
         .BrokenPipe => "The server closed the connection"
         .Other { code } => if code == std.os.ECONNREFUSED { "Nothing is listening at that address" }

@@ -82,7 +82,7 @@ pub fn ssh_fault(said: str, t: Tunnel) -> Fault {
     if said.contains("Host key verification failed") {
         let port = if t.port == 22 { "" } else { "-p ${t.port} " }
         let user = if t.user.len() > 0 { "${t.user}@" } else { "" }
-        return Fault { text: "This Mac does not know that SSH host yet", hint: "Check its key once in a terminal: ssh ${port}${user}${t.host}", gone: true }
+        return Fault { text: "This ${MACHINE} does not know that SSH host yet", hint: "Check its key once in a terminal: ssh ${port}${user}${t.host}", gone: true }
     }
     Fault { text: "The SSH tunnel did not open", hint: ssh_reason(said), gone: true }
 }

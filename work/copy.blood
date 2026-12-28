@@ -13,6 +13,8 @@ pub shareable extern service Programs {
     fn peek(path: [u8], mut out: [u8]) -> u64 = "snom_tool_peek"
     fn room(mut out: [u8]) -> u64 = "snom_tool_room"
     fn clear(path: [u8]) = "snom_tool_clear"
+    /// Where programs come from here: see `Packs`.
+    fn packs() -> u64 = "snom_tool_packs"
 }
 
 /// How far a copy is.
@@ -159,7 +161,7 @@ priv fn run_tool(r: Run, name: str, room: str, watch: str, out: std.sync.Channel
             t.tell(out, true)
             if code == 256 { return }
             let n = { let into: [u8] = b.slice_mut(0, 65536); Programs.log(h, mut into) }
-            fail tool_fault(name, text_from(n, b), code)
+            fail tool_fault(name, text_from(n, b), code, Packs.of(Programs.packs()))
         }
         if Stop.asked() { fail Fault { text: "Stopped" } }
         t.tell(out, false)
@@ -202,9 +204,9 @@ pub fn Seat.carry(mut s: Seat, id: u64, ask: CopyAsk, tool: str, sure: bool, out
     send_news(out, id, .Copied { end })
 }
 
-pub fn Seat.door(s: Seat) -> Door fails { Fault } {
+pub fn Seat.door(s: Seat) -> Door needs { Programs } fails { Fault } {
     let .Some(p) = s.profile else { fail Fault.lost("Not connected") }
-    Door { profile: p.clone(), password: s.password.clone(), hop: if s.hop.is_empty() { 0 } else { s.hop[0].port } }
+    Door { profile: p.clone(), password: s.password.clone(), hop: if s.hop.is_empty() { 0 } else { s.hop[0].port }, packs: Packs.of(Programs.packs()) }
 }
 
 pub fn Seat.backup(mut s: Seat, ask: CopyAsk, tool: str, room: str, out: std.sync.Channel<Note>, mut t: Teller, mut end: CopyEnd) needs { Tools, Stop } fails { Fault } {
@@ -550,7 +552,7 @@ priv fn pg_text_ok(ask: CopyAsk, out: std.sync.Channel<Note>, mut t: Teller) nee
         else if !blank { bad = true }
         !bad
     }?
-    if bad { fail Fault { text: "This file could run programs on this Mac", hint: "It has something outside the part that pg_dump locks. Look at it before you do anything with it." } }
+    if bad { fail Fault { text: "This file could run programs on this ${MACHINE}", hint: "It has something outside the part that pg_dump locks. Look at it before you do anything with it." } }
 }
 
 /// A file made with `--databases` goes to the databases it names, whatever was chosen here.

@@ -3,9 +3,12 @@
 #include <sqlite3.h>
 #include <stdio.h>
 
+// Newer than some systems: 3.38.
+extern int sqlite3_error_offset(sqlite3 *db) __attribute__((weak));
+
 static void fail(Embed *e) {
     snprintf(e->error, sizeof e->error, "%s", sqlite3_errmsg(e->db));
-    e->error_at = sqlite3_error_offset(e->db);
+    e->error_at = sqlite3_error_offset ? sqlite3_error_offset(e->db) : -1;
 }
 
 // Digits of `n`, written so that they end at `end`. Gives where they begin.

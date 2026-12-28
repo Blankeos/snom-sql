@@ -104,7 +104,7 @@ priv fn draw_first(mut v: ui.View<Msg>, a: App) {
             v.col("head", ui.Box { gap: S2, pad: ui.Insets.xy(S2, 0.0) }) { mut v =>
                 v.text_box("title", "Open a database", .Fill, .Hug, v.style(ui.Style { font: face(TITLE, ui.FACE_SEMIBOLD), color: .Some(l.ink) }))
                 v.describe_heading()
-                v.field("url", "Paste a URL, or drop a file here", a.home_text, ui.FieldSpec { h: .Fixed { pt: 36.0 }, style: v.style(ui.Style { pad: ui.Insets.xy(0.0, 7.5), ..bare_style(l, a.home_text, 16.0) }) }) { move t => if t.contains("://") { .Url(t) } else { .HomeText(t) } }
+                v.field("url", if on_mac() { "Paste a URL, or drop a file here" } else { "Paste a connection URL" }, a.home_text, ui.FieldSpec { h: .Fixed { pt: 36.0 }, style: v.style(ui.Style { pad: ui.Insets.xy(0.0, 7.5), ..bare_style(l, a.home_text, 16.0) }) }) { move t => if t.contains("://") { .Url(t) } else { .HomeText(t) } }
             }
             engine_grid(mut v, l, if a.w - side * 2.0 > 620.0 { 4 } else { 3 }, |e| -> Msg { .Fresh(e) })
         }
@@ -227,7 +227,7 @@ pub fn draw_form(mut v: ui.View<Msg>, a: App, f: Form) {
 /// D1 has an account and a token where others have a server, or a project's folder on this Mac.
 priv fn draw_d1(mut v: ui.View<Msg>, l: Look, a: App, f: Form) {
     let p: view Profile = f.profile
-    labelled(mut v, l, "where", "Where") { mut v => choices(mut v, l, "pick", ["Cloudflare", "This Mac"], if f.local { 1 } else { 0 }) { i => .FormLocal(i == 1) } }
+    labelled(mut v, l, "where", "Where") { mut v => choices(mut v, l, "pick", ["Cloudflare", "This ${MACHINE}"], if f.local { 1 } else { 0 }) { i => .FormLocal(i == 1) } }
     if f.local {
         labelled(mut v, l, "folder", "Project") { mut v =>
             input(mut v, l, "text", "The folder with wrangler.toml or .json", home_short(f.folder), |move s| -> Msg { .Fill(.Folder, s) })
@@ -239,7 +239,7 @@ priv fn draw_d1(mut v: ui.View<Msg>, l: Look, a: App, f: Form) {
     if p.host.len() > 0 { labelled(mut v, l, "host", "Server") { mut v => input(mut v, l, "text", "api.cloudflare.com", p.host, |move s| -> Msg { .Fill(.Host, s) }) } }
     labelled(mut v, l, "user", "Account ID") { mut v => input(mut v, l, "text", "32 letters and digits, from the dashboard's address", p.user, |move s| -> Msg { .Fill(.User, s) }) }
     labelled(mut v, l, "password", "API token") { mut v =>
-        secret_field(mut v, l, if f.keep { "Unchanged" } else { "Kept in the Keychain" }, f.password, f.show, .Password)
+        secret_field(mut v, l, if f.keep { "Unchanged" } else { "Kept in the ${SAFE}" }, f.password, f.show, .Password)
         knob(mut v, l, "show", if f.show { "Hide the token" } else { "Show the token" }, if f.show { "eye.slash" } else { "eye" }, CONTROL, false, .FormFlag(.Show))
     }
     labelled(mut v, l, "token", "") { mut v =>

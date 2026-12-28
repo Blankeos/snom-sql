@@ -166,18 +166,92 @@ priv fn look_at(turn: u64, engine: Engine, type_name: str, kind: u8, raw: Vec<u8
     } else { send_drawn(out, id, .Looked { turn, view: canvas.view, facts }) }
 }
 
-/// Reads a picture with the Mac's own readers, which know every kind and check it.
+/// Reads a picture, no larger than `most` pixels each way. The Mac has readers that know every kind; everywhere else
+/// Blood reads the usual ones.
 priv fn photo(turn: u64, raw: Vec<u8>, most: u64, id: u64, out: std.sync.Channel<Note>) needs { Embedded } {
     let b = from_hex(raw.view_of()) ?? raw
+    let p = if on_mac() { photo_by_mac(b, most) } else { photo_by_blood(b.view_of(), most) }
+    let (did, full_w, full_h) = (p.did, p.full_w, p.full_h)
+    if did == 1 { send_drawn(out, id, .Painted { plate: PLATE_VALUE, key: ChartKey { tab: 0, at: 0, col: 0 }, turn, view: MapView {}, w: p.w, h: p.h, rgba: p.rgba }) }
+    send_drawn(out, id, .Photographed { turn, w: full_w, h: full_h, did })
+}
+
+/// `did` is 1 when it was read, 2 when it is too large, 0 when it cannot be read.
+struct Photo { did: u64 = 0, w: u64 = 0, h: u64 = 0, full_w: u64 = 0, full_h: u64 = 0, rgba: Vec<u8> = [] }
+
+priv fn photo_by_mac(b: Vec<u8>, most: u64) -> Photo needs { Embedded } {
     let rgba: Vec<u8> = Vec.filled(most * most * 4, 0u8)
     let size: Vec<u8> = Vec.filled(16, 0u8)
     let did = { let into: [u8] = rgba.slice_mut(0, most * most * 4); let facts: [u8] = size.slice_mut(0, 16); Embedded.picture(b.view_of(), most, mut into, mut facts) }
-    let (w, h, full_w, full_h) = (size_fact(size, 0), size_fact(size, 1), size_fact(size, 2), size_fact(size, 3))
-    if did == 1 {
-        rgba.truncate(w * h * 4)
-        send_drawn(out, id, .Painted { plate: PLATE_VALUE, key: ChartKey { tab: 0, at: 0, col: 0 }, turn, view: MapView {}, w, h, rgba })
+    let (w, h) = (size_fact(size, 0), size_fact(size, 1))
+    if did == 1 { rgba.truncate(w * h * 4) } else { rgba = [] }
+    Photo { did, w, h, full_w: size_fact(size, 2), full_h: size_fact(size, 3), rgba }
+}
+
+/// A tiny file can claim to be enormous. This is a quarter of a gigabyte once it is unpacked.
+priv const PIXELS_MOST: u64 = 64_000_000
+
+pub fn photo_by_blood(b: [u8], most: u64) -> Photo {
+    let caps = image.Caps { max_pixels: PIXELS_MOST }
+    let head = try { image.inspect(b, caps)? } catch {
+        image.Error.PixelLimit { w, h } => return Photo { did: 2, full_w: w.to_u64(), full_h: h.to_u64() }
+        _ => return Photo {}
     }
-    send_drawn(out, id, .Photographed { turn, w: full_w, h: full_h, did })
+    let turned = if head.format is .Jpeg { exif_turn(b) } else { 1u8 }
+    let (full_w, full_h) = (head.w.to_u64(), head.h.to_u64())
+    let all = try { image.decode(b, caps)? } catch { _ => return Photo {} }
+    let long = std.num.max<u64>(full_w, full_h)
+    let small = if long <= most { all } else {
+        try { image.resample(all, scaled(full_w, most, long), scaled(full_h, most, long), .Lanczos)? } catch { _ => return Photo {} }
+    }
+    let (w, h) = (small.w.to_u64(), small.h.to_u64())
+    if turned == 1 { return Photo { did: 1, w, h, full_w, full_h, rgba: small.pixels } }
+    let rgba = turn_pixels(small.pixels, w, h, turned)
+    if turned >= 5 { Photo { did: 1, w: h, h: w, full_w: full_h, full_h: full_w, rgba } } else { Photo { did: 1, w, h, full_w, full_h, rgba } }
+}
+
+priv fn scaled(x: u64, most: u64, long: u64) -> u32 { std.num.max<u64>((x * most + long / 2) / long, 1).to_u32() }
+
+/// Two bytes as a number, in either order. 0 past the end.
+priv fn exif_two(b: [u8], p: u64, end: u64, little: bool) -> u64 { if p + 2 > end { 0 } else if little { b[p].to_u64() | b[p + 1].to_u64() << 8 } else { b[p].to_u64() << 8 | b[p + 1].to_u64() } }
+
+/// Which way up a camera held a JPEG, as EXIF numbers it: 1 is as it should be, 5 to 8 lie on their side.
+pub fn exif_turn(b: [u8]) -> u8 {
+    let at: u64 = 2
+    while at + 4 <= b.len() && b[at] == 0xff {
+        let kind = b[at + 1]
+        let size = b[at + 2].to_u64() << 8 | b[at + 3].to_u64()
+        if kind == 0xda || size < 2 { return 1 }
+        let t = at + 10
+        if kind == 0xe1 && size >= 22 && at + 2 + size <= b.len() && b[at + 4] == 'E' && b[at + 5] == 'x' && b[at + 6] == 'i' && b[at + 7] == 'f' {
+            let end = at + 2 + size
+            let little = b[t] == 'I'
+            let first = if little { exif_two(b, t + 4, end, little) | exif_two(b, t + 6, end, little) << 16 } else { exif_two(b, t + 4, end, little) << 16 | exif_two(b, t + 6, end, little) }
+            if first > size { return 1 }
+            for i in 0..exif_two(b, t + first, end, little) {
+                let entry = t + first + 2 + i * 12
+                if entry + 12 > end { return 1 }
+                if exif_two(b, entry, end, little) == 0x0112 { let n = exif_two(b, entry + 8, end, little); return if n >= 1 && n <= 8 { n.to_u8() } else { 1 } }
+            }
+            return 1
+        }
+        at += 2 + size
+    }
+    1
+}
+
+/// The same pixels, turned and mirrored so that the picture stands up.
+pub fn turn_pixels(from: Vec<u8>, w: u64, h: u64, how: u8) -> Vec<u8> {
+    let (nw, nh) = if how >= 5 { (h, w) } else { (w, h) }
+    let out: Vec<u8> = Vec.filled(nw * nh * 4, 0u8)
+    for y in 0..nh {
+        for x in 0..nw {
+            let (sx, sy) = match how { 2 => (w - 1 - x, y), 3 => (w - 1 - x, h - 1 - y), 4 => (x, h - 1 - y), 5 => (y, x), 6 => (y, h - 1 - x), 7 => (w - 1 - y, h - 1 - x), 8 => (w - 1 - y, x), _ => (x, y) }
+            let (a, z) = ((sy * w + sx) * 4, (y * nw + x) * 4)
+            for k in 0..4u64 { out[z + k] = from[a + k] }
+        }
+    }
+    out
 }
 
 priv fn size_fact(b: Vec<u8>, k: u64) -> u64 { b[k * 4].to_u64() | b[k * 4 + 1].to_u64() << 8 | b[k * 4 + 2].to_u64() << 16 | b[k * 4 + 3].to_u64() << 24 }

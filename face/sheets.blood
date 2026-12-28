@@ -224,7 +224,7 @@ priv fn draw_settings(mut v: ui.View<Msg>, a: App) {
             v.col("switches", ui.Box { gap: S3 }) { mut v =>
                 switch_row(mut v, l, "vim", "Vim keys", "", s.vim, .Pref(.Vim))
                 switch_row(mut v, l, "guard", "Ask before every write in production", "", s.guard, .Pref(.Guard))
-                switch_row(mut v, l, "past", "Remember what was run", "On this Mac only, never with a password in it", s.history, .Pref(.History))
+                switch_row(mut v, l, "past", "Remember what was run", "On this ${MACHINE} only, never with a password in it", s.history, .Pref(.History))
                 switch_row(mut v, l, "newer", "Tell me about new versions", "Asks GitHub once a day which one is the latest", s.newer, .Pref(.Newer))
             }
             if !a.store.past.is_empty() { v.row("clear", ui.Box { justify: .End }) { mut v => press(mut v, l, "go", "Clear history", .Bare, .Pref(.ClearHistory)) } }
@@ -304,7 +304,7 @@ priv fn draw_keys(mut v: ui.View<Msg>, a: App) {
                 for k in 0..2u64 {
                     let list: view Vec<(str, str)> = if k == 0 { left } else { right }
                     v.col_ix(k, ui.Box { gap: 0.0 }) { mut v =>
-                        for i in 0..list.len() { v.row_ix(i, ui.Box { h: .Fixed { pt: 25.0 }, align: .Center }) { mut v => words_fill(mut v, "what", list[i].0, BODY, ui.FACE_REGULAR, l.ink); words(mut v, "keys", list[i].1, BODY, ui.FACE_REGULAR, l.dim) } }
+                        for i in 0..list.len() { v.row_ix(i, ui.Box { h: .Fixed { pt: 25.0 }, align: .Center }) { mut v => words_fill(mut v, "what", list[i].0, BODY, ui.FACE_REGULAR, l.ink); words(mut v, "keys", keys_here(list[i].1), BODY, ui.FACE_REGULAR, l.dim) } }
                     }
                 }
             }
@@ -314,12 +314,40 @@ priv fn draw_keys(mut v: ui.View<Msg>, a: App) {
 
 // ---- Lists that float
 
+/// What the menu bar of a Mac has, in the parts it is in.
+pub fn app_menu(work: bool, exports: bool) -> Vec<Vec<(str, str, Msg)>> {
+    let first: Vec<(str, str, Msg)> = [("New connection…", "⌘N", .Do(.NewConnection))]
+    let see: Vec<(str, str, Msg)> = [("Command palette", "⌘K", .Pal(.Some(.Commands)))]
+    let files: Vec<(str, str, Msg)> = []
+    if work {
+        first.insert(0, ("New query", "⌘T", .Do(.NewQuery))) ?? ()
+        first.push(("Disconnect", "", .Do(.Disconnect)))
+        see.push(("Go to table", "⌘P", .Pal(.Some(.Tables))))
+        see.push(("History", "⌘Y", .Do(.History)))
+        see.push(("Sidebar", "⌘B", .Do(.SideBar)))
+        files.push(("Import…", "", .Do(.Import)))
+        if exports { files.push(("Export…", "⇧⌘E", .Do(.Export))) }
+        files.push(("Back up…", "", .Do(.Backup)))
+    }
+    see.push(("Light or dark", "⇧⌘L", .Do(.Shade)))
+    files.push(("Restore…", "", .Do(.Restore)))
+    [first, files, see, [("Settings…", "⌘,", .Do(.Settings)), ("Keyboard shortcuts", "⌘/", .Do(.Keys)), ("Check for updates…", "", .Do(.Newest)), ("Quit", "⌘Q", .Do(.Quit))]]
+}
+
 pub fn draw_menus(mut v: ui.View<Msg>, a: App) {
     let l: view Look = a.look
     let close: Msg = .ShowMenu(.None)
     match a.menu {
         .None | .Engine => {}
         .Board { .. } | .BoardFile | .BoardOf => draw_board_menu(mut v, a, move close)
+        .App => popup(mut v, l, "menu", S2, TOP - 2.0, 230.0, a.h - TOP - S2, move close) { mut v =>
+            let work = a.working()
+            let i: u64 = 0
+            for part in app_menu(work, a.can_export()) {
+                if i > 0 { menu_rule(mut v, l, "rule-${i}") }
+                for x in part { menu_item(mut v, l, i, x.0, x.1, false, x.2.clone()); i += 1 }
+            }
+        }
         .More => if a.has_tab() {
             let t: view Tab = a.sessions[a.here].tabs[a.sessions[a.here].tab]
             let f = a.frame()
@@ -454,7 +482,7 @@ pub fn draw_palette(mut v: ui.View<Msg>, a: App, p: Palette) {
                     v.on_key(.Char { ch: 107 }, ui.Mods { ctrl: true }, .PalMove(-1))
                     v.on_key(.Enter, ui.Mods {}, .PalPick(p.at))
                     v.on_key(.Enter, ui.Mods { opt: true }, .PalInsert(p.at))
-                    if p.at < all.len() && all[p.at].act is .Column { .. } | .Places { .. } && a.takes_names() { words(mut v, "insert", "⌥↩ insert", 12.0, ui.FACE_REGULAR, l.faint) }
+                    if p.at < all.len() && all[p.at].act is .Column { .. } | .Places { .. } && a.takes_names() { words(mut v, "insert", keys_here("⌥↩ insert"), 12.0, ui.FACE_REGULAR, l.faint) }
                 }
                 let shown = std.num.min<u64>(all.len(), 11)
                 let from = std.num.min<u64>((p.sy / 32.0).round().to_u64(), all.len() - shown)
@@ -470,7 +498,7 @@ pub fn draw_palette(mut v: ui.View<Msg>, a: App, p: Palette) {
                             v.button_box("item", o.spoken(), .Fill, .Fill, v.style(ui.Style { radius: std.num.max<f32>(l.r3 - 6.0, 0.0), focus_for: id, ..unworn() }), .PalPick(i))
                             v.row("over", ui.Box { h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
                                 v.decorative()
-                                let right = if o.keys.len() > 0 { o.keys.clone() } else { o.note.clone() }
+                                let right = if o.keys.len() > 0 { keys_here(o.keys) } else { o.note.clone() }
                                 let mono_name = p.hunt is .History
                                 let f = if mono_name { mono(12.0) } else { face(BODY, ui.FACE_REGULAR) }
                                 let column = o.act is .Column { .. } | .Places { .. }

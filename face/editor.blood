@@ -134,6 +134,7 @@ priv fn Tab.vim_step(mut t: Tab, key: str, now: u64, size: f32, letter: f32) -> 
 }
 
 priv fn Tab.edit_key(mut t: Tab, key: ui.KeyIn, m: ui.Mods, vim: bool, normal: bool, engine: Engine, size: f32, letter: f32, now: u64) -> EditWish {
+    let (key, m) = meant(key, m)
     let s_caret = t.script.caret
     let hinting = t.hints is .Some(_)
     if hinting {
@@ -151,7 +152,7 @@ priv fn Tab.edit_key(mut t: Tab, key: ui.KeyIn, m: ui.Mods, vim: bool, normal: b
         }
     }
     if vim && key is .Escape { t.hints = .None; return t.vim_step("<esc>", now, size, letter) }
-    if normal && m.ctrl && key is .Char { ch } {
+    if normal && (m.ctrl || m.cmd && !on_mac()) && key is .Char { ch } {
         if is_char(ch, 'r') { return t.vim_step("<c-r>", now, size, letter) }
         if is_char(ch, 'd') { return t.vim_step("<c-d>", now, size, letter) }
         if is_char(ch, 'u') { return t.vim_step("<c-u>", now, size, letter) }
@@ -245,12 +246,14 @@ pub fn Tab.take_hint(mut t: Tab, at: u64, now: u64) {
 }
 
 /// Keys the editor leaves to the rest of the window.
-priv fn editor_leaves(key: ui.KeyIn, m: ui.Mods, hinting: bool, vim: bool) -> bool {
+priv fn editor_leaves(key: ui.KeyIn, m: ui.Mods, hinting: bool, vim: bool, normal: bool) -> bool {
     match key {
+        // Redo and half a page in Vim, where Ctrl is not already ⌘.
+        .Char { ch } if normal && m.cmd && !on_mac() && (is_char(ch, 'r') || is_char(ch, 'd') || is_char(ch, 'u')) => false
+        .Tab => m.cmd || m.ctrl
         .F { .. } | .Hotkey { .. } => true
         .Escape => !(hinting || vim)
         .Enter => m.cmd
-        .Tab => m.ctrl
         .Char { ch } => if m.cmd { !(is_char(ch, 'a') || is_char(ch, 'c') || is_char(ch, 'x') || is_char(ch, 'v') || is_char(ch, 'z') || is_char(ch, '/') || is_char(ch, 'f') || is_char(ch, 'g')) } else { !m.ctrl }
         _ => false
     }
@@ -390,14 +393,14 @@ pub fn draw_editor(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, h: f32) {
             }
         }
         if s.text.len() == 0 && t.composing.len() == 0 {
-            v.col("empty", ui.Box { h: .Fill, pad: ui.Insets { left: EDIT_GUTTER + 6.0, top: 8.0 + pad, right: 0.0, bottom: 0.0 } }) { mut v => v.decorative(); words(mut v, "hint", if a.engine().traits().sql { "Write a statement, then ⌘↩" } else { "Write a command, then ⌘↩" }, size, ui.FACE_REGULAR, l.faint) }
+            v.col("empty", ui.Box { h: .Fill, pad: ui.Insets { left: EDIT_GUTTER + 6.0, top: 8.0 + pad, right: 0.0, bottom: 0.0 } }) { mut v => v.decorative(); words(mut v, "hint", keys_here(if a.engine().traits().sql { "Write a statement, then ⌘↩" } else { "Write a command, then ⌘↩" }), size, ui.FACE_REGULAR, l.faint) }
         }
     }
     v.on_input { move e =>
         match e.kind {
             .Focus | .Blur | .Leave | .Mods | .KeyUp { .. } => .Pass
             .Move => if t.dragging { .Send(.EditIn(e)) } else { .Pass }
-            .Key { key, .. } => if editor_leaves(key, e.mods, hinting, vim) { .Pass } else { .Send(.EditIn(e)) }
+            .Key { key, .. } => if editor_leaves(key, e.mods, hinting, vim, vim && !(t.vim.mode is .Insert)) { .Pass } else { .Send(.EditIn(e)) }
             _ => .Send(.EditIn(e))
         }
     }
@@ -448,7 +451,7 @@ pub fn draw_hints(mut v: ui.View<Msg>, a: App, t: Tab, x: f32, y: f32) {
                 v.row_ix(i, ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 8.0, style: v.style(ui.Style { pad: ui.Insets.xy(7.0, 0.0), radius: l.r2, bg: .Some(if on { l.pick } else { ui.Color.clear() }), hover_bg: .Some(l.hush) }) }) { mut v =>
                     v.on_click(.Hint(i))
                     let (sym, c) = match it.kind { .Column => ("circle.fill", l.number), .Table => ("tablecells", l.accent), .Schema => ("folder", l.time), .Alias => ("link", l.dim), .Word => ("textformat", l.word), .Call => ("function", l.string), .Join => ("link", l.accent), .Value => ("tag", l.string) }
-                    v.system_symbol("what", sym, 14.0, if it.kind is .Column { 6.0 } else { 10.5 }, ui.FACE_MEDIUM, ui.IconTint.Color { color: c })
+                    symbol_at(mut v, "what", sym, 14.0, if it.kind is .Column { 6.0 } else { 10.5 }, c)
                     let word = fit(mut v, it.word, mono(12.0), if it.note.len() == 0 { wide - 50.0 } else { wide - 140.0 })
                     let left = wide - 66.0 - v.measure_text(word, mono(12.0))
                     v.text_box("word", word, .Hug, .Hug, v.style(ui.Style { font: mono(12.0), color: .Some(l.ink) }))

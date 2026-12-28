@@ -1030,7 +1030,7 @@ pub fn App.got_file(mut a: App, path: str) {
         a.connect(p, "")
         return
     }
-    a.tell("Drop a database file, or a CSV, JSON or SQL file on an open connection", false)
+    a.tell("${if on_mac() { "Drop" } else { "Choose" }} a database file, or a CSV, JSON or SQL file on an open connection", false)
 }
 
 /// Text from a file, to run or to import.
@@ -1084,7 +1084,7 @@ pub fn App.save_to(mut a: App, path: str) {
     let j: Job = .Export { ask, sql, shape, format: f, path: path.clone(), table }
     a.job(a.sessions[a.here].lanes, move j)
     a.sessions[a.here].exporting = true
-    a.tell("Exporting… ⌘. stops it", false)
+    a.tell(keys_here("Exporting… ⌘. stops it"), false)
     a.toast_until = a.now + 600_000_000_000
 }
 

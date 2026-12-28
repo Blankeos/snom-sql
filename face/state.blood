@@ -202,7 +202,7 @@ pub struct Offer { name: str, note: str = "", keys: str = "", act: Act, also: st
 
 @derive(Eq, Show)
 pub enum Act {
-    None, NewQuery, NewConnection, Home, Settings, Keys, History, Tables, Export, Import, Backup, Restore, Reload, SideBar, Details, Vim, Shade, System, Themes, NewTheme, Newest, AddRow, Filter, Show { side: Side }, CloseTab, Disconnect, Run, RunAll, Save, Format, Ask, Helper
+    None, NewQuery, NewConnection, Home, Settings, Keys, History, Tables, Export, Import, Backup, Restore, Reload, SideBar, Details, Vim, Shade, System, Themes, NewTheme, Newest, Quit, AddRow, Filter, Show { side: Side }, CloseTab, Disconnect, Run, RunAll, Save, Format, Ask, Helper
     Look { id: str }, Open { ix: u64 }, Structure { ix: u64 }, Past { ix: u64 }, Kept { id: u64 }, Connect { id: u64 }, Session { ix: u64 }, Database { name: str }
     Diagram, DiagramOf { name: str }, InDiagram { ix: u64 }, BoardGo { key: str }
     /// A column of one table, and the tables that have a column of this name.
@@ -239,12 +239,12 @@ pub enum Sheet {
 }
 
 @derive(Eq, Show)
-pub enum Menu { None, Board { x: f32, y: f32 }, BoardFile, BoardOf, More, Column { filter: u64, x: f32, y: f32 }, Op { filter: u64, x: f32, y: f32 }, Session, Database, Engine, Thing { ix: u64, x: f32, y: f32 }, Cell { x: f32, y: f32 }, Tint { x: f32, y: f32 }, Choice { x: f32, y: f32, at: u64 }, MapTo { col: u64, x: f32, y: f32 } }
+pub enum Menu { None, App, Board { x: f32, y: f32 }, BoardFile, BoardOf, More, Column { filter: u64, x: f32, y: f32 }, Op { filter: u64, x: f32, y: f32 }, Session, Database, Engine, Thing { ix: u64, x: f32, y: f32 }, Cell { x: f32, y: f32 }, Tint { x: f32, y: f32 }, Choice { x: f32, y: f32, at: u64 }, MapTo { col: u64, x: f32, y: f32 } }
 
 @derive(Copy, Eq, Show)
 pub enum PasteTo { Editor, Grid }
 
-/// Things only the Mac can do, asked for by the state and done by the window's loop.
+/// Things only the window can do, asked for by the state and done by the window's loop.
 @derive(Eq, Show)
 pub enum Need {
     Copy { text: str }, Paste

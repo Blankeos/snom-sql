@@ -6,9 +6,9 @@
 | --- | --- |
 | Can `ui` scroll a million rows? | Yes. A frame takes about 0.5 ms when only the visible cells are declared. |
 | Can it do a code editor? | The built-in one has one colour. Ours draws runs of text on a character grid and handles keys itself. |
-| TLS? | Blood's TLS is 1.3 only and unaudited. It is tried first when certificates are checked. The Mac's own TLS does the rest. |
+| TLS? | Blood's TLS is 1.3 only and unaudited. It is tried first when certificates are checked. The Mac's own TLS does the rest, or OpenSSL on Linux. Both check against the system's certificates. |
 | Postgres? | Yes: SCRAM and MD5 logins, TLS, parameters, stopping a query without losing the connection. |
-| SQLite in Blood (`bsqlite`)? | Not yet: no recursive queries, no `EXPLAIN`, and it refuses to write to many real files. The app uses the copy that comes with macOS. |
+| SQLite in Blood (`bsqlite`)? | Not yet: no recursive queries, no `EXPLAIN`, and it refuses to write to many real files. The app uses the system's copy. |
 
 ## How it fits together
 
@@ -17,7 +17,7 @@
 - `db/` is one file for each protocol, behind `Db`: `open`, `run`, `things`, `shape`, `page`, `count`, `apply`. `Traits` says what an engine can do, and the window only offers that.
 - `work/` runs each connection on its own thread and talks to the window through channels.
 - `face/` is the window.
-- `mac/` is the thin part of macOS that Blood has no door for. Linux or Windows would need their own copy of it. Neither has been built yet.
+- `mac/` and `linux/` are the thin parts of each system that Blood has no door for, with the same functions in both. `unix/` is C they share. `core/place.blood` knows what differs in words and keys: Ctrl for ⌘, where tools are, how to install one. [What was tried where](platforms.md).
 
 Shapes from every database become one type, `Geo` in `core/geo.blood`. `core/earth.blood` knows the systems of coordinates, `core/atlas.blood` gathers the shapes of a result, and `core/paint.blood` draws them into a picture on a thread of its own. The window moves that picture while the next one is made, and nothing is ever fetched. `core/closer.blood` does the same for the other values: it reads the beginning, with limits, away from drawing.
 
@@ -115,10 +115,10 @@ Sorting a table of 1,000,000 rows takes 51 ms, 45 of them in the database. While
 
 ## Safety
 
-- Passwords are in the Keychain. Nothing that is saved or logged holds one.
+- Passwords are in the Keychain, or the Secret Service on Linux. Nothing that is saved or logged holds one.
 - Changes in the grid wait until they are reviewed, then run in one transaction. Each must touch exactly one row.
 - `DROP`, `TRUNCATE`, and `DELETE` or `UPDATE` without `WHERE` ask first. In production, every write does.
 - Tables open one page at a time.
-- Passwords for SSH go to `ssh` through this same program, which reads them from the Keychain. A host key that is not known is never accepted for you.
+- Passwords for SSH go to `ssh` through this same program, which reads them from there. A host key that is not known is never accepted for you.
 - Quitting with unsaved rows asks first.
 - The app contacts the databases and helpers you set up, and once a day GitHub, for the number of the latest version. `work/newer.blood` is all of that, and it can be turned off.

@@ -247,7 +247,7 @@ priv fn Tab.grid_key(mut t: Tab, key: ui.KeyIn, mods: ui.Mods, rows: u64, vim: b
         .Space => return .Open
         .Backspace | .Delete => return if mods.cmd { .Drop } else { .Null }
         .Char { ch } => {
-            if mods.ctrl && (is_char(ch, 'd') || is_char(ch, 'u')) { r += if is_char(ch, 'd') { page / 2 } else { -page / 2 } }
+            if (mods.ctrl || vim && mods.cmd && !on_mac()) && (is_char(ch, 'd') || is_char(ch, 'u')) { r += if is_char(ch, 'd') { page / 2 } else { -page / 2 } }
             else if !mods.cmd { return .None }
             else if is_char(ch, 'c') { return .Copy }
             else if is_char(ch, 'v') { return .Paste }
@@ -425,7 +425,7 @@ pub fn draw_grid(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, h: f32) {
         match e.kind {
             .Focus | .Blur | .Leave | .Mods | .KeyUp { .. } | .Composing { .. } => .Pass
             .Move => if t.grid.hold is .None { .Pass } else { .Send(.GridIn(e)) }
-            .Key { key, .. } => if grid_leaves(key, e.mods) { .Pass } else { .Send(.GridIn(e)) }
+            .Key { key, .. } => if grid_leaves(key, e.mods, a.store.settings.vim) { .Pass } else { .Send(.GridIn(e)) }
             _ => .Send(.GridIn(e))
         }
     }
@@ -435,9 +435,10 @@ pub fn draw_grid(mut v: ui.View<Msg>, a: App, t: Tab, w: f32, h: f32) {
 pub fn is_char(ch: u32, c: u8) -> bool { ch == c.to_u32() }
 
 /// Keys the grid leaves to the rest of the window.
-priv fn grid_leaves(key: ui.KeyIn, m: ui.Mods) -> bool {
+priv fn grid_leaves(key: ui.KeyIn, m: ui.Mods, vim: bool) -> bool {
     match key {
-        .Tab => m.ctrl
+        .Char { ch } if vim && m.cmd && !on_mac() && (is_char(ch, 'd') || is_char(ch, 'u')) => false
+        .Tab => m.cmd || m.ctrl
         .Escape | .F { .. } | .Hotkey { .. } => true
         .Char { ch } => if m.cmd { !(is_char(ch, 'c') || is_char(ch, 'v') || is_char(ch, 'a') || is_char(ch, 'z')) || m.shift } else { !m.ctrl }
         _ => false

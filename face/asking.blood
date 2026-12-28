@@ -40,7 +40,7 @@ pub fn draw_ask(mut v: ui.View<Msg>, a: App, w: f32, h: f32) {
                     press_key(mut v, l, "stop", "Stop", "esc", .Soft, .Escape)
                 } else {
                     let ready = x.at is .Ready
-                    let hint = if ready { "Ask for something else about it" } else if x.old.len() == 0 { "What do you want to see?" } else if x.error.len() > 0 { "↩ to fix it, or say what you want" } else { "Say what to change, or ask for something new" }
+                    let hint = if ready { "Ask for something else about it" } else if x.old.len() == 0 { "What do you want to see?" } else if x.error.len() > 0 { keys_here("↩ to fix it, or say what you want") } else { "Say what to change, or ask for something new" }
                     v.field("text", hint, x.text, ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: v.style(bare_style(l, x.text, BODY)) }, |move t| -> Msg { .Ask(.Text(t)) })
                     v.on_key(.Enter, ui.Mods {}, .Ask(.Go(.Write)))
                     v.on_key(.Escape, ui.Mods {}, .Escape)
@@ -117,7 +117,7 @@ pub fn draw_helper(mut v: ui.View<Msg>, a: App, f: HelperForm) {
             sheet_title(mut v, l, "Who answers when you ask")
             v.row("kinds", ui.Box {}) { mut v => choices(mut v, l, "pick", ["Coding agent", "API"], if h.kind is .Api { 1 } else { 0 }) { i => .Ask(.Kind(if i == 0 { .Agent } else { .Api })) } }
             if h.kind is .Api {
-                words_fill(mut v, "about", "Any address that speaks OpenAI's chat API, on this Mac or elsewhere.", BODY, ui.FACE_REGULAR, l.dim)
+                words_fill(mut v, "about", "Any address that speaks OpenAI's chat API, on this ${MACHINE} or elsewhere.", BODY, ui.FACE_REGULAR, l.dim)
                 let all = apis()
                 let at: u64 = 99
                 let names: Vec<str> = []
@@ -125,14 +125,14 @@ pub fn draw_helper(mut v: ui.View<Msg>, a: App, f: HelperForm) {
                 v.row("known", ui.Box {}) { mut v => choices(mut v, l, "pick", names.view_of(), at) { i => .Ask(.Api(i)) } }
                 labelled(mut v, l, "base", "Address") { mut v => input(mut v, l, "field", "https://example.com/v1", h.base, |move t| -> Msg { .Ask(.Base(t)) }) }
                 labelled(mut v, l, "key", "Key") { mut v =>
-                    input(mut v, l, "field", if f.keep { "In the Keychain, if there is one" } else { "Not needed for a model on this Mac" }, if f.show { f.key } else { masked(f.key) }, |move t| -> Msg { .Ask(.Key(t)) })
+                    input(mut v, l, "field", if f.keep { "In the ${SAFE}, if there is one" } else { "Not needed for a model on this ${MACHINE}" }, if f.show { f.key } else { masked(f.key) }, |move t| -> Msg { .Ask(.Key(t)) })
                     knob(mut v, l, "show", "Show the key", if f.show { "eye.slash" } else { "eye" }, CONTROL, false, .Ask(.Show))
                 }
                 labelled(mut v, l, "model", "Model") { mut v => input(mut v, l, "field", "As the address calls it", h.model, |move t| -> Msg { .Ask(.Model(t)) }) }
             } else {
                 words_fill(mut v, "about", "Any agent that speaks ACP, with the sign-in it already has. It starts in an empty folder and is refused every permission.", BODY, ui.FACE_REGULAR, l.dim)
                 if a.agents is .Some(found) {
-                    if found.is_empty() { words_fill(mut v, "none", "None of the usual ones are on this Mac.", BODY, ui.FACE_REGULAR, l.faint) }
+                    if found.is_empty() { words_fill(mut v, "none", "None of the usual ones are on this ${MACHINE}.", BODY, ui.FACE_REGULAR, l.faint) }
                     let all = agents()
                     v.col("list", ui.Box {}) { mut v => for i in found { menu_item(mut v, l, i, all[i].name, all[i].command, all[i].command == h.command, .Ask(.Agent(i))) } }
                 } else { words_fill(mut v, "none", "Looking for agents…", BODY, ui.FACE_REGULAR, l.faint) }

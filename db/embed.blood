@@ -100,7 +100,7 @@ pub fn embed_rows(h: u64, mut got: Outcome) needs { Line } fails { Fault } {
     let known = false
     let stopped = false
     let part: Vec<u8> = []
-    if Embedded.go(h) == 0 { fail Fault.lost("The Mac could not start a thread") }
+    if Embedded.go(h) == 0 { fail Fault.lost("The ${MACHINE} could not start a thread") }
     while true {
         let s = loop {
             let s = Embedded.wait(h, 40)
@@ -115,7 +115,7 @@ pub fn embed_rows(h: u64, mut got: Outcome) needs { Line } fails { Fault } {
         if size > 0 { let into: [u8] = part.slice_mut(0, size); Embedded.copy(h, 0, mut into) }
         if s == 1 && (stopped || Stop.asked()) { fail Fault { text: "Stopped" } }
         // The database gathers the next rows while these are put away.
-        if s == 1 && Embedded.go(h) == 0 { fail Fault.lost("The Mac could not start a thread") }
+        if s == 1 && Embedded.go(h) == 0 { fail Fault.lost("The ${MACHINE} could not start a thread") }
         if width > 0 { unpack(part.view_of()[0..size], mut got.rows) }
         if s == 2 { break }
     }

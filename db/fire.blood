@@ -303,7 +303,7 @@ pub fn fire_proof(user: str, password: str, salt: Vec<u8>, secret: Vec<u32>, min
 }
 
 priv fn FireDb.login(mut d: FireDb, p: Profile, password: str) needs { Line } fails { Fault } {
-    let raw = try { std.sys.Random.bytes(32)? } catch { _ => fail Fault.lost("The Mac gave no random numbers") }
+    let raw = try { std.sys.Random.bytes(32)? } catch { _ => fail Fault.lost("The ${MACHINE} gave no random numbers") }
     let secret = limbs_of(raw.view_of())
     let mine = limb_pow([2], secret, srp_prime())
     let user = fire_user(p.user)
