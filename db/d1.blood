@@ -12,6 +12,8 @@ pub struct D1Db {
     priv base: str
     /// What the database is called in its account.
     name: str = ""
+    /// Waits when Cloudflare has had too many requests, instead of failing. A copy does, and has a connection of its own.
+    patient: bool = false
 }
 
 /// Where a token for the API is made.
@@ -101,12 +103,19 @@ pub fn D1Db.names(mut d: D1Db) -> Vec<str> needs { Line } fails { Fault } {
 /// One request. `path` comes after the account's databases.
 pub fn D1Db.call(mut d: D1Db, method: str, path: str, body: str) -> std.bytes.Bytes needs { Line } fails { Fault } {
     let fields: Vec<(str, str)> = [("Authorization", "Bearer ${d.token}"), ("Content-Type", "application/json")]
-    let h = d.web.ask(method, "/client/v4/accounts/${d.account}/d1/database${path}", fields, body)?
-    let raw = d.web.all()?
-    let b: [u8] = raw.view_of()
-    let fine = h.status >= 200 && h.status < 300 && (try { skim_word(b, skim(b)?, "success")? == "true" } catch { Fault { .. } => false })
-    if fine { return raw }
-    fail d1_fault(h.status, std.text.from_utf8_lossy(b), h.field("Retry-After"))
+    while true {
+        let h = d.web.ask(method, "/client/v4/accounts/${d.account}/d1/database${path}", fields, body)?
+        let raw = d.web.all()?
+        let b: [u8] = raw.view_of()
+        let fine = h.status >= 200 && h.status < 300 && (try { skim_word(b, skim(b)?, "success")? == "true" } catch { Fault { .. } => false })
+        if fine { return raw }
+        let f = d1_fault(h.status, std.text.from_utf8_lossy(b), h.field("Retry-After"))
+        if !d.patient || f.code != D1_WAIT { fail f }
+        // It was turned away at the door, so asking again does nothing twice.
+        let seconds = whole(h.field("Retry-After").trim()) ?? 60
+        for _ in 0..std.num.max<u64>(std.num.min<u64>(seconds, 600), 1) * 5 { if Stop.asked() { fail Fault { text: "Stopped" } }; std.sys.Clock.sleep(std.time.millis(200)) }
+    }
+    fail Fault.odd("no answer")
 }
 
 /// Sends statements as one transaction and gives back the whole answer.

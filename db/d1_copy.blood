@@ -96,8 +96,11 @@ pub fn D1Db.rows_out(mut d: D1Db, name: str, cols: Vec<str>, keys: Vec<str>, mut
         let reads: Vec<str> = []
         for c in idents { reads.push("CASE typeof(${c}) WHEN 'blob' THEN ${c} WHEN 'text' THEN ${if exact { "'${D1_HEX}' || hex(${c})" } else { c.clone() }} WHEN 'null' THEN NULL ELSE '${D1_MARK}' || quote(${c}) END") }
         let sql = "SELECT ${if row_id.len() > 0 { "'${D1_MARK}' || ${row_id}" } else { "0" }}, ${std.text.join(reads, ", ")} FROM ${e.ident(name)}${if last.len() > 0 { " WHERE (${order}) > (${last})" } else { "" }}${if by.is_empty() { "" } else { " ORDER BY ${order}" }} LIMIT ${take}"
+        // Here there is somebody to tell about a wait.
+        d.patient = false
         let raw = try { d.send([Order { sql }], true)? } catch {
             f => {
+                d.patient = true
                 if f.code == D1_WAIT { d.rest(f, out, mut t)?; continue }
                 if f.gone || f.text == "Stopped" || take == 1 { fail f }
                 // Most likely the rows are long, and fewer of them will do.
@@ -105,6 +108,7 @@ pub fn D1Db.rows_out(mut d: D1Db, name: str, cols: Vec<str>, keys: Vec<str>, mut
                 continue
             }
         }
+        d.patient = true
         let b: [u8] = raw.view_of()
         let all = d1_answers(b)?
         if all.is_empty() { fail Fault.odd("an answer without a result") }
