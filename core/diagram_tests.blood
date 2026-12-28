@@ -223,3 +223,18 @@ test "near tables by the number of steps" {
     let few = g.only(keep)
     assert few.cards.len() == 3 && few.ties.len() == 2
 }
+
+test "an engine without foreign keys says so, by its name" {
+    for e in [Engine.ClickHouse, .Trino, .Redshift, .Mongo] { assert !e.has_bonds() && e.no_bonds().contains("foreign key") }
+    for e in [Engine.Postgres, .MySql, .Sqlite, .SqlServer, .Oracle] { assert e.has_bonds() }
+}
+
+test "a card held over another still shows its links" {
+    let g = graph_of(store_tables(), .None, Set.new())
+    let _ = lay_out(mut g, arrange(g))
+    let t = g.ties[0].clone()
+    g.cards[t.from].x = g.cards[t.to].x + 10.0
+    g.cards[t.from].y = g.cards[t.to].y + 10.0
+    let way = free_way(g, t)
+    assert way.len() >= 2 && plain_way(g, t).len() >= 2
+}
