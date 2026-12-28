@@ -5,8 +5,8 @@ A system counts as working once the real app ran on it. Here is what ran where, 
 | | Mac, Apple silicon | Linux, arm64 | Linux, x86_64 | Windows |
 | --- | --- | --- | --- | --- |
 | Builds | yes | yes | yes | our Blood code compiles, the app does not link yet |
-| Unit tests | 380 of 380 | 380 of 380 | 306 of 306, before 0.3.0 | not run |
-| `scripts/e2e` | 61 of 61 | 61 of 61 | 37 of 37, before 0.3.0, some only one at a time ¹ | not run |
+| Unit tests | 380 of 380 | 380 of 380 | 380 of 380 | not run |
+| `scripts/e2e` | 61 of 61 | 61 of 61 | 61 of 61 ¹ | not run |
 | A real window: drawing, clicks | yes | Wayland and X11 | X11 | no |
 | Typing and running a query | yes | yes | yes | no |
 | A diagram as a PNG | yes | yes | not tried | no |
@@ -17,7 +17,7 @@ A system counts as working once the real app ran on it. Here is what ran where, 
 | DuckDB, `pg_dump` and back | yes | yes | not tried | no |
 | Size of the download | 5.9 MB | 8.5 MB | 8.9 MB | |
 
-¹ An emulated Intel processor that also had to draw in software. Four at once ran out of time, alone they pass.
+¹ An emulated Intel processor that also had to draw in software. They ran two at a time with more time to finish: four at once ran out of it.
 
 Linux ran in containers of Ubuntu 22.04 and Debian 13, with sway, GNOME's window manager and openbox, always **drawing in software**. Not tried: a real graphics card, a whole GNOME or KDE session, KWallet, other distributions.
 
