@@ -502,8 +502,8 @@ priv fn Board.lead(mut b: Board, k: u64) {
         let t: view Tie = b.g.ties[i]
         if t.from != k && t.to != k { continue }
         many += 1
-        // Beyond a few dozen nobody can follow them anyway, and looking for a way takes time.
-        if many <= 48 { out.push((i, free_way(b.g, t))) }
+        // Beyond a few dozen nobody can follow them anyway, and looking for a way around everything takes time.
+        out.push((i, if many <= 32 { free_way(b.g, t) } else { plain_way(b.g, t) }))
     }
     b.loose = out
 }
