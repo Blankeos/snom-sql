@@ -581,7 +581,7 @@ pub fn App.board_in(mut a: App, e: ui.InputEvent) {
         .Leave => a.sessions[s].tabs[i].board.over = .None
         .Text { text } => match text {
             "+" | "=" => a.board_do(.In), "-" | "_" => a.board_do(.Out), "0" => a.board_do(.Fit), "1" => a.board_do(.Steps(1)), "2" => a.board_do(.Steps(2)), "a" => a.board_do(.Steps(0))
-            "/" => a.board_do(.Find), "s" => a.board_do(.Structure), "t" => a.board_do(.Tidy)
+            "/" => a.board_do(.Find), "s" => a.board_do(.Structure)
             "h" => a.board_step(-1.0, 0.0), "l" => a.board_step(1.0, 0.0), "k" => a.board_step(0.0, -1.0), "j" => a.board_step(0.0, 1.0)
             _ => {}
         }

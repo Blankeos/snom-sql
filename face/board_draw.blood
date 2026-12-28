@@ -37,7 +37,7 @@ priv fn patch_of(b: Board, v: MapView, w: f64, h: f64) -> Patch {
     y0 = y0.max((b.box.1 - 60.0).min(v.y))
     x1 = x1.min((b.box.2 + 60.0).max(v.x))
     y1 = y1.min((b.box.3 + 60.0).max(v.y))
-    let step = if v.scale >= BOARD_FULL { 1.0 } else { zoom_step(v.scale, if v.scale >= BOARD_NAMES { 4.0 } else { 2.0 }) }
+    let step = if v.scale >= BOARD_FULL { 1.0 } else { zoom_step(v.scale, if v.scale >= BOARD_NAMES { 2.0 } else { 1.0 }) }
     let p = Patch { x: x0, y: y0, w: (x1 - x0).max(1.0), h: (y1 - y0).max(1.0), step, rev: 0 }
     let m: u64 = 1469598103934665603
     for n in [p.x, p.y, p.w, p.h, step] { m = (m ^ n.to_bits()).wrapping_mul(1099511628211) }
