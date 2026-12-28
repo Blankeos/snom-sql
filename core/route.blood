@@ -466,6 +466,8 @@ pub fn free_way(g: Graph, t: Tie) -> Vec<(f64, f64)> {
     let (a, b): (view Card, view Card) = (g.cards[t.from], g.cards[t.to])
     let (ya, yb) = (port_y(g, t.from, t.cols), port_y(g, t.to, t.to_cols))
     if t.from == t.to { let x = a.x + a.w; return [(x, ya), (x + SIDE + 4.0, ya), (x + SIDE + 4.0, yb), (x, yb)] }
+    // A card that is held over another has no way out, and there is no need to look for one.
+    let out = (g.open_at(a.x + a.w + SIDE, ya) || g.open_at(a.x - SIDE, ya)) && (g.open_at(b.x - SIDE, yb) || g.open_at(b.x + b.w + SIDE, yb))
     let best: Vec<(f64, f64)> = []
     for reach in [260.0f64, 900.0] {
         let near: Vec<u64> = []
@@ -474,27 +476,42 @@ pub fn free_way(g: Graph, t: Tie) -> Vec<(f64, f64)> {
         for i in 0..g.cards.len() { let c: view Card = g.cards[i]; if c.x < x1 && c.x + c.w > x0 && c.y < y1 && c.y + c.h > y0 { near.push(i) } }
         best = straight_way(g, near, t, ya, yb)
         if !best.is_empty() { return best }
+        if !out { break }
         best = found_way(g, near, t, ya, yb)
         if !best.is_empty() { return best }
     }
     // Hemmed in on all sides. It goes straight there, which is still better than not at all.
+    plain_way(g, t)
+}
+
+/// Straight there, whatever is on the way.
+pub fn plain_way(g: Graph, t: Tie) -> Vec<(f64, f64)> {
+    let (a, b): (view Card, view Card) = (g.cards[t.from], g.cards[t.to])
+    let (ya, yb) = (port_y(g, t.from, t.cols), port_y(g, t.to, t.to_cols))
     let x = if a.x + a.w < b.x { (a.x + a.w + b.x) / 2.0 } else { (a.x + a.w).max(b.x + b.w) + SIDE }
     let right = a.x + a.w < b.x
     [(a.x + a.w, ya), (x, ya), (x, yb), (if right { b.x } else { b.x + b.w }, yb)]
 }
 
-priv fn all_clear(g: Graph, near: Vec<u64>, t: Tie, pts: Vec<(f64, f64)>) -> bool {
-    for i in near {
-        let own = i == t.from || i == t.to
-        if !clear_of(pts, g.cards[i], if own { 0.0 - 1.0 } else { 8.0 }) { return false }
-    }
-    true
-}
+priv fn Graph.open_at(g: Graph, x: f64, y: f64) -> bool { !(g.cards.any { c => x > c.x - 8.0 && x < c.x + c.w + 8.0 && y > c.y - 8.0 && y < c.y + c.h + 8.0 }) }
 
 /// With one line up or down, if that is enough.
 priv fn straight_way(g: Graph, near: Vec<u64>, t: Tie, ya: f64, yb: f64) -> Vec<(f64, f64)> {
     let (a, b): (view Card, view Card) = (g.cards[t.from], g.cards[t.to])
-    let tries: Vec<(f64, f64, f64, f64)> = []
+    // Where no line can go up or down from one end to the other, as stretches from left to right.
+    let shut: Vec<(f64, f64)> = []
+    for i in near {
+        let c: view Card = g.cards[i]
+        let pad = if i == t.from || i == t.to { 0.0 - 1.0 } else { 8.0 }
+        if ya.max(yb) > c.y - pad && ya.min(yb) < c.y + c.h + pad { shut.push((c.x - pad, c.x + c.w + pad)) }
+    }
+    shut.sort()
+    let walls: Vec<(f64, f64)> = []
+    for w in shut {
+        let k = walls.len()
+        if k > 0 && w.0 < walls[k - 1].1 { walls[k - 1].1 = walls[k - 1].1.max(w.1) } else { walls.push(w) }
+    }
+    let best: Option<(f64, f64, f64, f64)> = .None
     for right in [true, false] { for left in [true, false] {
         let xa = if right { a.x + a.w } else { a.x }
         let xb = if left { b.x } else { b.x + b.w }
@@ -503,20 +520,39 @@ priv fn straight_way(g: Graph, near: Vec<u64>, t: Tie, ya: f64, yb: f64) -> Vec<
         if right { lo = lo.max(xa + SIDE) } else { hi = hi.min(xa - SIDE) }
         if left { hi = hi.min(xb - SIDE) } else { lo = lo.max(xb + SIDE) }
         if lo > hi { continue }
-        let at: Vec<f64> = if lo.is_finite() && hi.is_finite() { [(lo + hi) / 2.0, lo, hi] } else if lo.is_finite() { [lo] } else { [hi] }
-        for i in near { let c: view Card = g.cards[i]; for x in [c.x - KEEP, c.x + c.w + KEEP] { if x >= lo && x <= hi { at.push(x) } } }
-        for x in at { tries.push(((x - xa).abs() + (x - xb).abs() + (if lo.is_finite() && hi.is_finite() { (x - (lo + hi) / 2.0).abs() * 0.05 } else { 0.0 }), xa, x, xb)) }
+        let both = lo.is_finite() && hi.is_finite()
+        let mid = (lo + hi) / 2.0
+        // How far each end can go sideways before a card is in the way.
+        let (most, least) = (hi, lo)
+        for i in near {
+            let c: view Card = g.cards[i]
+            let pad = if i == t.from || i == t.to { 0.0 - 1.0 } else { 8.0 }
+            for (x, y, on) in [(xa, ya, right), (xb, yb, !left)] {
+                if y <= c.y - pad || y >= c.y + c.h + pad { continue }
+                if on { if c.x + c.w + pad > x { most = most.min(c.x - pad) } } else if c.x - pad < x { least = least.max(c.x + c.w + pad) }
+            }
+        }
+        if least > most { continue }
+        let at: Vec<f64> = if both { [mid, lo, hi] } else if lo.is_finite() { [lo] } else { [hi] }
+        for i in near { let c: view Card = g.cards[i]; at.push(c.x - KEEP); at.push(c.x + c.w + KEEP) }
+        for x in at {
+            if x < least || x > most { continue }
+            let one = ((x - xa).abs() + (x - xb).abs() + (if both { (x - mid).abs() * 0.05 } else { 0.0 }), xa, x, xb)
+            if best is .Some(was) { if !(one < was) { continue } }
+            // The last wall that begins before here must have ended.
+            let (from, end) = (0u64, walls.len())
+            while from < end { let k = (from + end) / 2; if walls[k].0 < x { from = k + 1 } else { end = k } }
+            if from > 0 && x < walls[from - 1].1 { continue }
+            best = .Some(one)
+        }
     } }
-    tries.sort()
-    for s in tries {
-        let pts: Vec<(f64, f64)> = []
-        for p in [(s.1, ya), (s.2, ya), (s.2, yb), (s.3, yb)] { turn(mut pts, 0, p.0, p.1) }
-        if all_clear(g, near, t, pts) { return pts }
-    }
-    []
+    let pts: Vec<(f64, f64)> = []
+    if best is .Some(w) { for p in [(w.1, ya), (w.2, ya), (w.2, yb), (w.3, yb)] { turn(mut pts, 0, p.0, p.1) } }
+    pts
 }
 
-priv fn spot_in(list: Vec<f64>, v: f64) -> u64 { let k: u64 = 0; while list[k] < v { k += 1 }; k }
+/// The first of a sorted list that is not less.
+priv fn spot_in(list: Vec<f64>, v: f64) -> u64 { let (from, end) = (0u64, list.len()); while from < end { let k = (from + end) / 2; if list[k] < v { from = k + 1 } else { end = k } }; from }
 
 /// The shortest way with the fewest corners, along lines that pass beside cards.
 priv fn found_way(g: Graph, near: Vec<u64>, t: Tie, ya: f64, yb: f64) -> Vec<(f64, f64)> {
@@ -533,9 +569,10 @@ priv fn found_way(g: Graph, near: Vec<u64>, t: Tie, ya: f64, yb: f64) -> Vec<(f6
     for i in near {
         let c: view Card = g.cards[i]
         let (x0, x1, y0, y1) = (c.x - 8.0, c.x + c.w + 8.0, c.y - 8.0, c.y + c.h + 8.0)
-        for iy in 0..h {
+        let (left, top) = (spot_in(xs, x0), spot_in(ys, y0))
+        for iy in (if top > 0 { top - 1 } else { 0 })..h {
             if ys[iy] >= y1 { break }
-            for ix in 0..w {
+            for ix in (if left > 0 { left - 1 } else { 0 })..w {
                 if xs[ix] >= x1 { break }
                 let (in_x, in_y) = (xs[ix] > x0, ys[iy] > y0)
                 if in_y && ix + 1 < w && xs[ix + 1] > x0 { shut[iy * w + ix] |= 1 }
@@ -549,14 +586,19 @@ priv fn found_way(g: Graph, near: Vec<u64>, t: Tie, ya: f64, yb: f64) -> Vec<(f6
     // Two places for every crossing: come to sideways, and come to from above or below.
     let (cost, back): (Vec<u64>, Vec<u64>) = (Vec.filled(w * h * 2, far), Vec.filled(w * h * 2, far))
     let next = std.BinaryHeap.new<(u64, u64)>()
-    for x in starts { let k = (sy * w + spot_in(xs, x)) * 2; if shut[k / 2] & 4 == 0 { cost[k] = 0; next.push((far, k)) } }
+    let done: Vec<bool> = Vec.filled(w * h * 2, false)
     let goal: [u64; 2] = [ty * w + spot_in(xs, stops[0]), ty * w + spot_in(xs, stops[1])]
+    // What leads away from the end is looked at last. Counted double, that finds a good way soon in place of the best one late.
+    let ahead: Vec<u64> = []
+    for y in ys { for x in xs { ahead.push((((x - stops[0]).abs().min((x - stops[1]).abs()) + (y - yb).abs()) * 16.0).to_u64()) } }
+    for x in starts { let k = (sy * w + spot_in(xs, x)) * 2; if shut[k / 2] & 4 == 0 { cost[k] = 0; next.push((far - ahead[k / 2], k)) } }
     let end = far
     while next.pop() is .Some(top) {
-        let c = far - top.0
         let k = top.1
-        if c > cost[k] { continue }
         let cell = k / 2
+        let c = cost[k]
+        if done[k] { continue }
+        done[k] = true
         if cell == goal[0] || cell == goal[1] { end = k; break }
         let (ix, iy, down) = (cell % w, cell / w, k % 2)
         for dir in 0..4u64 {
@@ -570,7 +612,7 @@ priv fn found_way(g: Graph, near: Vec<u64>, t: Tie, ya: f64, yb: f64) -> Vec<(f6
             let way = dir / 2
             let more = c + ((long + (if way != down { CORNER } else { 0.0 })) * 8.0).to_u64() + 1
             let q = to * 2 + way
-            if more < cost[q] { cost[q] = more; back[q] = k; next.push((far - more, q)) }
+            if !done[q] && more < cost[q] { cost[q] = more; back[q] = k; next.push((far - more - ahead[to], q)) }
         }
     }
     if end == far { return [] }
