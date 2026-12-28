@@ -248,7 +248,7 @@ priv fn draw_d1(mut v: ui.View<Msg>, l: Look, a: App, f: Form) {
     }
     labelled(mut v, l, "database", "Database") { mut v =>
         input(mut v, l, "text", "Its name or ID", p.database, |move s| -> Msg { .Fill(.Database, s) })
-        press(mut v, l, "choose", if f.bases is .Some(_) { "Close" } else { "Choose…" }, .Soft, .FormBases)
+        press(mut v, l, "choose", "Choose…", .Soft, .FormBases)
     }
     draw_bases(mut v, l, f)
 }
