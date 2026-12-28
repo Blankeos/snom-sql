@@ -4,7 +4,7 @@
 /// off screen and saves pictures, keeping passwords in memory and settings in `--home DIR`.
 namespace snom
 
-pub const APP_VERSION: str = "0.2.0"
+pub const APP_VERSION: str = "0.3.0"
 
 /// What drivers need from outside, when nothing stops them and nothing is in between.
 pub bundle Plain = { MacTls, Embedded, SqliteLib, DuckLib, Stop.Never, Way.Direct }
