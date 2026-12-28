@@ -12,7 +12,6 @@ Your whole schema in one picture, Cloudflare D1, and big results that stay smoot
 Fixed:
 
 - `⌃Tab` changes tabs from the rows of a table too
-- Binary and map cells can be edited where SQLite is older than 3.41
 
 Good to know:
 
