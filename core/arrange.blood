@@ -115,7 +115,7 @@ priv fn groups_of(g: Graph, net: Net, most: f64) -> Vec<Vec<u64>> {
 }
 
 /// A group while its cards are being placed.
-priv struct Block { cols: Vec<Vec<u64>> = [], x: f64 = 0.0, y: f64 = 0.0 }
+priv struct Lump { cols: Vec<Vec<u64>> = [], x: f64 = 0.0, y: f64 = 0.0 }
 
 /// The cards in the order they are met, going from the most linked one outwards.
 priv fn outwards(g: Graph, net: Net, of: Vec<u64>, group: Vec<u64>, me: u64) -> Vec<u64> {
@@ -139,8 +139,8 @@ priv fn outwards(g: Graph, net: Net, of: Vec<u64>, group: Vec<u64>, me: u64) -> 
 }
 
 /// Fills columns from the middle outwards, so that the card with the most links has some on both sides.
-priv fn fill(g: Graph, order: Vec<u64>, count: u64) -> Block {
-    let b = Block {}
+priv fn fill(g: Graph, order: Vec<u64>, count: u64) -> Lump {
+    let b = Lump {}
     for _ in 0..count { b.cols.push([]) }
     let total: f64 = 0.0
     for i in order { total += g.cards[i].h + CARD_GAP }
@@ -176,13 +176,13 @@ priv fn pull_at(net: Net, s: Spots, i: u64, x: f64, y: f64, skip: u64) -> f64 {
     sum
 }
 
-priv fn Block.settle(b: Block, g: Graph, mut s: Spots, c: u64) {
+priv fn Lump.settle(b: Lump, g: Graph, mut s: Spots, c: u64) {
     let y = b.y
     for i in b.cols[c] { s.col[i] = b.x + c.to_f64(); s.y[i] = y + g.cards[i].h / 2.0; y += g.cards[i].h + CARD_GAP }
 }
 
 /// Lets cards of one group change places for as long as that makes its links shorter.
-priv fn Block.improve(mut b: Block, g: Graph, net: Net, mut s: Spots, rounds: u64) {
+priv fn Lump.improve(mut b: Lump, g: Graph, net: Net, mut s: Spots, rounds: u64) {
     for c in 0..b.cols.len() { b.settle(g, mut s, c) }
     for _ in 0..rounds {
         let better = false
@@ -227,7 +227,7 @@ priv fn Block.improve(mut b: Block, g: Graph, net: Net, mut s: Spots, rounds: u6
     }
 }
 
-priv fn Block.tall(b: Block, g: Graph) -> f64 {
+priv fn Lump.tall(b: Lump, g: Graph) -> f64 {
     let most: f64 = 0.0
     for c in b.cols { let h: f64 = 0.0; for i in c { h += g.cards[i].h + CARD_GAP }; most = most.max(h) }
     most
@@ -247,7 +247,7 @@ pub fn arrange(g: Graph) -> Plan {
     for k in groups { for i in k { linked += g.cards[i].h + CARD_GAP } }
     let shelf = (linked * COLUMN / ASPECT).sqrt().min(SHELF).max(320.0)
     let s = Spots { col: Vec.filled(n, 0.0), y: Vec.filled(n, 0.0) }
-    let blocks: Vec<Block> = []
+    let blocks: Vec<Lump> = []
     let columns: u64 = 0
     for k in 0..groups.len() {
         let total: f64 = 0.0
@@ -323,7 +323,7 @@ priv fn Plan.add_loose(mut p: Plan, g: Graph, net: Net, mass: f64) {
 }
 
 /// Puts the groups on shelves so that those that are linked, and those of one schema, are near each other.
-priv fn place_blocks(g: Graph, net: Net, blocks: Vec<Block>, group: Vec<u64>, per: u64) -> Vec<Vec<u64>> {
+priv fn place_blocks(g: Graph, net: Net, blocks: Vec<Lump>, group: Vec<u64>, per: u64) -> Vec<Vec<u64>> {
     let n = blocks.len()
     if n == 1 { return [[0]] }
     let between: Map<(u64, u64), f64> = Map.new()

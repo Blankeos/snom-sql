@@ -181,6 +181,7 @@ pub fn d1_rows(b: [u8], answer: Bit, fields: Vec<Field>, limit: u64, mark: bool,
         for row in skim_list(b, list)? {
             if limit > 0 && got.rows.count() >= limit { got.rows.more = true; break }
             let cells = skim_list(b, row)?
+            let n = got.rows.count()
             for i in 0..width {
                 if i >= cells.len() { got.rows.put_null(); continue }
                 let x = cells[i]
@@ -200,7 +201,7 @@ pub fn d1_rows(b: [u8], answer: Bit, fields: Vec<Field>, limit: u64, mark: bool,
                         if bad && mark { got.rows.put_str(NUMBER, "≈ ${std.text.from_utf8_lossy(digits)}") } else { got.rows.put(NUMBER, digits) }
                     }
                 }
-                let k = got.rows.kinds[got.rows.kinds.len() - 1]
+                let k = got.rows.kind(n, i)
                 if k != NULL { seen[i] = if seen[i] == NULL || seen[i] == k { k } else { TEXT } }
             }
         }

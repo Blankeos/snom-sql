@@ -1,7 +1,8 @@
-/// What a database sends back: rows of cells, kept as text in one long buffer.
+/// What a database sends back: rows of cells, kept as text in long buffers.
 ///
-/// A million rows of ten columns is ten million cells, so a cell costs one kind byte, one offset and its
-/// own text, and nothing else.
+/// A million rows of ten columns is ten million cells, so a cell costs one kind byte, four bytes for where it stops
+/// and its own text, and nothing else. The cells are kept in blocks, so that a result can grow without ever being
+/// copied, or taking twice its size while it does.
 namespace snom
 
 pub const NULL: u8 = 0
@@ -23,13 +24,26 @@ pub struct Column {
     kind: u8 = TEXT
 }
 
+/// Cells that follow each other.
+priv struct Block {
+    /// How many cells come before this block.
+    first: u64 = 0
+    text: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Where each cell's text stops. It starts where the one before it stopped.
+    ends: Vec<u32> = []
+    kinds: Vec<u8> = []
+}
+
+/// Cells in a block, and the text after which no further cell goes in. One cell is always shorter than 4 GB.
+priv const BLOCK_CELLS: u64 = 65536
+priv const BLOCK_TEXT: u64 = 1 << 26
+
 /// A grid of cells, row after row.
 pub struct Rows {
     cols: Vec<Column> = []
-    text: std.bytes.Bytes = std.bytes.Bytes.new()
-    /// Where each cell's text stops. It starts where the one before it stopped.
-    ends: Vec<u64> = []
-    kinds: Vec<u8> = []
+    priv full: Vec<Block> = []
+    /// The block that still has room.
+    priv last: Block = Block {}
     /// There was more, and it was left behind because of the row limit.
     more: bool = false
     /// The columns that hold shapes, found once when the rows arrive. Most results have none.
@@ -40,42 +54,80 @@ pub fn Rows.new(move cols: Vec<Column>) -> Rows { Rows { cols } }
 
 pub fn Rows.width(r: Rows) -> u64 { r.cols.len() }
 
-pub fn Rows.count(r: Rows) -> u64 { if r.cols.is_empty() { 0 } else { r.kinds.len() / r.cols.len() } }
+/// How many cells there are.
+pub fn Rows.cells(r: Rows) -> u64 { r.last.first + r.last.kinds.len() }
 
-pub fn Rows.is_empty(r: Rows) -> bool { r.kinds.is_empty() }
+pub fn Rows.count(r: Rows) -> u64 { if r.cols.is_empty() { 0 } else { r.cells() / r.cols.len() } }
+
+pub fn Rows.is_empty(r: Rows) -> bool { r.cells() == 0 }
+
+/// Puts a block that is full away, taking no more room than it needs, and starts the next.
+@cold
+priv fn Rows.close_block(mut r: Rows) {
+    let first = r.cells()
+    let b = std.mem.replace(mut r.last, Block { first })
+    r.last.ends.reserve(b.ends.len())
+    r.last.kinds.reserve(b.kinds.len())
+    r.last.text.reserve(b.text.len())
+    let text = std.bytes.Bytes.with_capacity(b.text.len())
+    text.push_bytes(b.text.view_of())
+    b.text = text
+    r.full.push(b)
+}
+
+/// Ends the cell whose text was just added.
+@inline
+priv fn Rows.close_cell(mut r: Rows, kind: u8) {
+    r.last.ends.push(r.last.text.len().to_u32())
+    r.last.kinds.push(kind)
+    if r.last.kinds.len() >= BLOCK_CELLS || r.last.text.len() >= BLOCK_TEXT { r.close_block() }
+}
 
 /// Adds the next cell, filling rows from left to right.
 pub fn Rows.put(mut r: Rows, kind: u8, text: [u8]) {
-    r.text.push_bytes(text)
-    r.ends.push(r.text.len())
-    r.kinds.push(kind)
+    r.last.text.push_bytes(text)
+    r.close_cell(kind)
 }
 
 pub fn Rows.put_str(mut r: Rows, kind: u8, text: str) {
-    r.text.push_str(text)
-    r.ends.push(r.text.len())
-    r.kinds.push(kind)
+    r.last.text.push_str(text)
+    r.close_cell(kind)
 }
 
-pub fn Rows.put_null(mut r: Rows) {
-    r.ends.push(r.text.len())
-    r.kinds.push(NULL)
-}
+pub fn Rows.put_null(mut r: Rows) { r.close_cell(NULL) }
 
 /// Adds raw bytes as `0x…`.
 pub fn Rows.put_bytes(mut r: Rows, raw: [u8]) {
-    r.text.push_str("0x")
-    push_hex(mut r.text, raw)
-    r.ends.push(r.text.len())
-    r.kinds.push(BYTES)
+    r.last.text.push_str("0x")
+    push_hex(mut r.last.text, raw)
+    r.close_cell(BYTES)
+}
+
+/// Adds a cell that `write` writes, without making its text somewhere else first.
+pub fn Rows.put_with(mut r: Rows, kind: u8, write: |mut std.bytes.Bytes| -> ()) {
+    write(mut r.last.text)
+    r.close_cell(kind)
 }
 
 /// The place of a cell, counting along the rows.
 pub fn Rows.at(r: Rows, row: u64, col: u64) -> u64 { row * r.cols.len() + col }
 
+/// The full block a cell is in.
+priv fn Rows.block_of(r: Rows, i: u64) -> u64 {
+    // Nearly always every block before it has as many cells as fit.
+    let guess = i / BLOCK_CELLS
+    if guess < r.full.len() && r.full[guess].first <= i && i < r.full[guess].first + r.full[guess].kinds.len() { return guess }
+    let (lo, hi) = (0u64, r.full.len())
+    while hi - lo > 1 { let mid = (lo + hi) / 2; if r.full[mid].first <= i { lo = mid } else { hi = mid } }
+    lo
+}
+
 pub fn Rows.kind(r: Rows, row: u64, col: u64) -> u8 {
     let i = r.at(row, col)
-    if i < r.kinds.len() { r.kinds[i] } else { NULL }
+    if i >= r.cells() { return NULL }
+    if i >= r.last.first { return r.last.kinds[i - r.last.first] }
+    let k = r.block_of(i)
+    r.full[k].kinds[i - r.full[k].first]
 }
 
 pub fn Rows.is_null(r: Rows, row: u64, col: u64) -> bool { r.kind(row, col) == NULL }
@@ -83,9 +135,14 @@ pub fn Rows.is_null(r: Rows, row: u64, col: u64) -> bool { r.kind(row, col) == N
 /// The bytes of a cell.
 pub fn Rows.bytes(r: Rows, row: u64, col: u64) -> [u8] from { r } {
     let i = r.at(row, col)
-    if i >= r.ends.len() { return r.text.view_of()[0..0] }
-    let from = if i == 0 { 0 } else { r.ends[i - 1] }
-    r.text.view_of()[from..r.ends[i]]
+    if i >= r.cells() { return r.last.text.view_of()[0..0] }
+    if i >= r.last.first { return r.last.bytes(i - r.last.first) }
+    let k = r.block_of(i)
+    r.full[k].bytes(i - r.full[k].first)
+}
+
+priv fn Block.bytes(b: Block, i: u64) -> [u8] from { b } {
+    b.text.view_of()[(if i == 0 { 0 } else { b.ends[i - 1].to_u64() })..b.ends[i].to_u64()]
 }
 
 /// The text of a cell. Bytes that are not UTF-8 show as replacement marks.
@@ -102,14 +159,26 @@ pub fn Rows.column(r: Rows, name: str) -> Option<u64> {
 }
 
 /// Adds the rows of `more` under these. Both must have the same columns.
-pub fn Rows.append(mut r: Rows, more: Rows) {
+pub fn Rows.append(mut r: Rows, move more: Rows) {
     if more.cols.len() != r.cols.len() { return }
     r.join_maps(more)
-    let base = r.text.len()
-    r.text.push_bytes(more.text.view_of())
-    for e in more.ends { r.ends.push(base + e) }
-    for k in more.kinds { r.kinds.push(k) }
     r.more = more.more
+    more.full.push(std.mem.replace(mut more.last, Block {}))
+    for b in move more.full {
+        let n = b.kinds.len()
+        if n == 0 { continue }
+        if r.last.kinds.len() + n <= BLOCK_CELLS && r.last.text.len() + b.text.len() <= BLOCK_TEXT {
+            let base = r.last.text.len().to_u32()
+            r.last.text.push_bytes(b.text.view_of())
+            for e in b.ends { r.last.ends.push(base + e) }
+            for k in b.kinds { r.last.kinds.push(k) }
+            continue
+        }
+        if !r.last.kinds.is_empty() { r.close_block() }
+        b.first = r.last.first
+        r.last = Block { first: b.first + n }
+        r.full.push(b)
+    }
 }
 
 /// Takes away the first `n` rows.
@@ -127,13 +196,20 @@ pub fn Rows.drop_first(mut r: Rows, n: u64) {
 /// Keeps only the first `n` rows.
 pub fn Rows.cut(mut r: Rows, n: u64) {
     let cells = n * r.cols.len()
-    if cells >= r.kinds.len() { return }
-    r.kinds.truncate(cells)
-    r.ends.truncate(cells)
+    if cells >= r.cells() { return }
+    while cells < r.last.first { r.last = r.full.pop() ?? Block {} }
+    let left = cells - r.last.first
+    r.last.kinds.truncate(left)
+    r.last.ends.truncate(left)
+    r.last.text.truncate(if left == 0 { 0 } else { r.last.ends[left - 1].to_u64() })
 }
 
 /// How many bytes of memory the cells take.
-pub fn Rows.weight(r: Rows) -> u64 { r.text.len() + r.ends.len() * 9 }
+pub fn Rows.weight(r: Rows) -> u64 {
+    let n = r.last.text.len() + r.cells() * 5
+    for b in r.full { n += b.text.len() }
+    n
+}
 
 priv const HEX: str = "0123456789abcdef"
 

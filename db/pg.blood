@@ -291,8 +291,7 @@ priv fn pg_row(b: [u8], mut rows: Rows) fails { Fault } {
         let cell = b[i..i + len]
         let kind = rows.cols[c].kind
         if kind == BYTES && len >= 2 && cell[0] == '\\' && cell[1] == 'x' {
-            rows.text.push_str("0x")
-            rows.put(BYTES, cell[2..])
+            rows.put_with(BYTES) { mut out => out.push_str("0x"); out.push_bytes(cell[2..]) }
         } else if kind == BOOL && len == 1 { rows.put_str(BOOL, if cell[0] == 't' { "true" } else { "false" }) }
         else { rows.put(kind, cell) }
         i += len

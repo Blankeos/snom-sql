@@ -212,10 +212,10 @@ priv fn draw_settings(mut v: ui.View<Msg>, a: App) {
                 knob(mut v, l, "more", "Larger", "plus", CONTROL, false, .Pref(.Size(s.size + 0.5)))
             }
             labelled(mut v, l, "limit", "Row limit") { mut v =>
-                let all: Vec<u64> = [500, 1000, 5000, 50000]
+                let all: Vec<u64> = [500, 1000, 5000, 50000, 1_000_000]
                 let at: u64 = 9
                 for i in 0..all.len() { if all[i] == s.limit { at = i } }
-                choices(mut v, l, "pick", ["500", "1,000", "5,000", "50,000"], at) { i => .Pref(.Limit(match i { 0 => 500, 1 => 1000, 2 => 5000, _ => 50000 })) }
+                choices(mut v, l, "pick", ["500", "1,000", "5,000", "50,000", "1,000,000"], at) { i => .Pref(.Limit(all[i])) }
             }
             labelled(mut v, l, "helper", "Asking") { mut v =>
                 words_fill(mut v, "who", if s.helper.ready() { s.helper.label() } else { "Nobody yet" }, BODY, ui.FACE_REGULAR, if s.helper.ready() { l.ink } else { l.faint })

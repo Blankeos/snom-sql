@@ -1011,9 +1011,9 @@ priv fn OraDb.row(mut d: OraDb, mut rows: Rows) needs { Line } fails { Fault } {
     let width = d.got.cols.len()
     let bits = std.mem.replace(mut d.got.bits, [])
     for i in 0..width {
-        if i / 8 < bits.len() && bits[i / 8] & (1u8 << (i % 8).to_u8()) == 0 && rows.kinds.len() >= width {
+        if i / 8 < bits.len() && bits[i / 8] & (1u8 << (i % 8).to_u8()) == 0 && rows.cells() >= width {
             // The same as in the row above.
-            let row = rows.kinds.len() / width - 1
+            let row = rows.cells() / width - 1
             if rows.is_null(row, i) { rows.put_null() } else { let b = rows.bytes(row, i).to_vec(); rows.put(rows.kind(row, i), b.view_of()) }
             continue
         }
@@ -1056,7 +1056,7 @@ priv fn OraDb.cell(mut d: OraDb, c: OraCol, mut rows: Rows) needs { Line } fails
             if d.num()? == 0 { rows.put_null(); return }
             d.nums(2)?
             let place = d.value()? ?? []
-            d.got.far.push((rows.kinds.len(), place))
+            d.got.far.push((rows.cells(), place))
             rows.put_null()
         }
         O_JSON => {
@@ -1118,7 +1118,7 @@ priv fn OraDb.object(mut d: OraDb, c: OraCol, mut rows: Rows) needs { Line } fai
     if flags & 0x100000 != 0 { at += 4 }
     let left = b[std.num.min<u64>(at, b.len())..]
     if flags & 4 != 0 { rows.put(TEXT, left); return }
-    d.got.far.push((rows.kinds.len(), left.to_vec()))
+    d.got.far.push((rows.cells(), left.to_vec()))
     rows.put_null()
 }
 
@@ -1130,7 +1130,7 @@ priv fn OraDb.near(mut d: OraDb, mut rows: Rows) needs { Line } fails { Fault } 
     let full = Rows.new(rows.cols.clone())
     let next: u64 = 0
     let width = rows.width()
-    for i in 0..rows.kinds.len() {
+    for i in 0..rows.cells() {
         if next < far.len() && far[next].0 == i {
             let place = far[next].1.clone()
             next += 1
@@ -1157,7 +1157,7 @@ priv fn OraDb.near(mut d: OraDb, mut rows: Rows) needs { Line } fails { Fault } 
             } else { full.put(TEXT, b.view_of()) }
             continue
         }
-        if rows.is_null(i / width, i % width) { full.put_null() } else { full.put(rows.kinds[i], rows.bytes(i / width, i % width)) }
+        if rows.is_null(i / width, i % width) { full.put_null() } else { full.put(rows.kind(i / width, i % width), rows.bytes(i / width, i % width)) }
     }
     rows = move full
     d.got.code = code

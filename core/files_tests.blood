@@ -27,6 +27,23 @@ test "SQL inserts quote names and values" {
     assert whole_file(.Sql, .MySql) == "INSERT INTO t (`a`, `b\"`) VALUES\n  (1, 'x, \"y\"\nz'),\n  ('NaN', NULL);\n"
 }
 
+test "tabs, other alphabets and broken bytes in TSV" {
+    let r = Rows.new([Column { name: "a" }, Column { name: "b" }, Column { name: "c" }])
+    let broken: Vec<u8> = [65u8, 255u8]
+    r.put_str(TEXT, "日本語 🎉"); r.put_str(TEXT, "one\ttwo"); r.put(TEXT, broken.view_of())
+    let body = file_rows(.Tsv, r, 0, 1, true, .Postgres, "t")
+    assert tsv_part(r, 0, 0, 0, 2) == std.text.from_utf8_lossy(body.view_of())
+    assert std.text.from_utf8_lossy(body.view_of()) == "日本語 🎉\t\"one\ttwo\"\tA\u{fffd}\n"
+}
+
+test "part of a table for the clipboard" {
+    let r = Rows.new([Column { name: "a" }, Column { name: "b" }, Column { name: "c" }])
+    for i in 0..30_000u64 { r.put_str(NUMBER, "$i"); r.put_null(); r.put_str(TEXT, "x$i") }
+    assert tsv_part(r, 29_998, 29_999, 0, 2) == "29998\t\tx29998\n29999\t\tx29999\n"
+    assert tsv_part(r, 7, 7, 2, 2) == "x7\n"
+    assert tsv_part(r, 0, 29_999, 0, 2).len() == std.text.from_utf8_lossy(file_rows(.Tsv, r, 0, 30_000, true, .Postgres, "t").view_of()).len()
+}
+
 test "semicolons, a byte order mark and Windows lines" {
     let r = read_csv("\u{feff}a;b\r\n1;\"\"\r\n;2\r\n")
     assert r.count() == 2 && r.cols[0].name == "a" && !r.is_null(0, 1) && r.is_null(1, 0) && r.cell(1, 1) == "2"

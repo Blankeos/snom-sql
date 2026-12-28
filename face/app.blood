@@ -482,7 +482,7 @@ pub fn App.begin_cell(mut a: App, text: str, fresh: bool) {
         let now = t.value(t.grid.row, t.grid.col)
         let at: u64 = 0
         for k in 0..all.len() { if all[k] == now { at = k } }
-        a.menu = .Choice { x: f.x + GUTTER + (t.grid.left_of(t.grid.col) - t.grid.x).to_f32(), y: f.y + f.h - FOOT - f.grid + HEAD + ((t.grid.row + 1).to_f64() * ROW.to_f64() - t.grid.y).to_f32() + 2.0, at }
+        a.menu = .Choice { x: f.x + t.grid.gut + (t.grid.left_of(t.grid.col) - t.grid.x).to_f32(), y: f.y + f.h - FOOT - f.grid + HEAD + ((t.grid.row + 1).to_f64() * ROW.to_f64() - t.grid.y).to_f32() + 2.0, at }
         return
     }
     // Long values and values with lines in them get room of their own.

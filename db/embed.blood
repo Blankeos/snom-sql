@@ -99,8 +99,9 @@ pub fn embed_rows(h: u64, mut got: Outcome) needs { Line } fails { Fault } {
     let width: u64 = 0
     let known = false
     let stopped = false
+    let part: Vec<u8> = []
+    if Embedded.go(h) == 0 { fail Fault.lost("The Mac could not start a thread") }
     while true {
-        if Embedded.go(h) == 0 { fail Fault.lost("The Mac could not start a thread") }
         let s = loop {
             let s = Embedded.wait(h, 40)
             if s != 0 { break s }
@@ -110,27 +111,32 @@ pub fn embed_rows(h: u64, mut got: Outcome) needs { Line } fails { Fault } {
         // DuckDB knows its columns only once it has started.
         if !known { got.rows = Rows.new(embed_columns(h)); width = got.rows.width(); known = true }
         let size = Embedded.size(h, 0)
-        if size > 0 && width > 0 {
-            let part: Vec<u8> = Vec.filled(size, 0u8)
-            { let into: [u8] = part.slice_mut(0, size); Embedded.copy(h, 0, mut into) }
-            unpack(part.view_of(), mut got.rows)
-        }
+        if size > part.len() { part = Vec.filled(size + size / 8, 0u8) }
+        if size > 0 { let into: [u8] = part.slice_mut(0, size); Embedded.copy(h, 0, mut into) }
+        if s == 1 && (stopped || Stop.asked()) { fail Fault { text: "Stopped" } }
+        // The database gathers the next rows while these are put away.
+        if s == 1 && Embedded.go(h) == 0 { fail Fault.lost("The Mac could not start a thread") }
+        if width > 0 { unpack(part.view_of()[0..size], mut got.rows) }
         if s == 2 { break }
-        if stopped || Stop.asked() { fail Fault { text: "Stopped" } }
     }
     got.rows.more = Embedded.fact(h, 2) != 0
 }
 
 priv fn unpack(b: [u8], mut rows: Rows) {
+    let own: Vec<u8> = []
+    for c in rows.cols { own.push(c.kind) }
+    let col = rows.cells() % own.len()
     let i: u64 = 0
     while i + 5 <= b.len() {
         let kind = b[i]
         let n = b[i + 1].to_u64() | (b[i + 2].to_u64() << 8) | (b[i + 3].to_u64() << 16) | (b[i + 4].to_u64() << 24)
         i += 5
         if kind == NULL { rows.put_null() } else if kind == BYTES { rows.put_bytes(b[i..i + n]) } else {
-            let own = rows.cols[rows.kinds.len() % rows.cols.len()].kind
-            rows.put(if kind == TEXT && own != NUMBER && own != BYTES { own } else { kind }, b[i..i + n])
+            let k = own[col]
+            rows.put(if kind == TEXT && k != NUMBER && k != BYTES { k } else { kind }, b[i..i + n])
         }
+        col += 1
+        if col == own.len() { col = 0 }
         i += n
     }
 }
