@@ -86,7 +86,7 @@ pub fn give(e: Engine, ty: str, kind: u8, text: str, mut args: Vec<Option<str>>)
             .Pg => "${slot}::bytea"
             .Tds => "CONVERT(varbinary(max), ${slot}, 1)"
             .Duck if geo_type(e, ty) => "unhex(${slot})::${ty}"
-            .Click | .MySql | .Sqlite | .Hrana | .Duck => "unhex(${slot})"
+            .Click | .MySql | .Sqlite | .Hrana | .D1 | .Duck => "unhex(${slot})"
             .Oracle => "HEXTORAW(${slot})"
             .Trino | .Big => "from_hex(${slot})"
             .Snow => "TO_BINARY(${slot}, 'HEX')"
@@ -109,7 +109,7 @@ pub fn give(e: Engine, ty: str, kind: u8, text: str, mut args: Vec<Option<str>>)
         .Oracle => if ty.contains("LOCAL TIME ZONE") { "TO_TIMESTAMP_TZ(${slot}, 'YYYY-MM-DD HH24:MI:SS.FF TZH:TZM')" } else { slot }
         .Click | .Trino | .Snow | .Big => "CAST(${slot} AS ${ty})"
         // A column without a declared type compares text with text only.
-        .Sqlite | .Hrana => if kind == NUMBER { "CAST(${slot} AS NUMERIC)" } else { slot }
+        .Sqlite | .Hrana | .D1 => if kind == NUMBER { "CAST(${slot} AS NUMERIC)" } else { slot }
         _ => slot
     }
 }

@@ -33,6 +33,26 @@ test "other forms people paste" {
     assert read("libsql://mine.turso.io?authToken=abc").password == "abc"
 }
 
+test "D1 is an account and a database" {
+    let account = "0123456789abcdef0123456789abcdef"
+    let base = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+    let r = read("d1://${account}/shop")
+    assert r.profile.engine == .D1 && r.profile.user == account && r.profile.database == "shop" && r.profile.host == "" && r.profile.secure == .Check
+    assert r.profile.url() == "d1://${account}/shop" && r.profile.label() == "shop"
+    let t = read("d1://:secret@${account}/${base}")
+    assert t.password == "secret" && t.profile.user == account && t.profile.database == base && !t.profile.url().contains("secret")
+    let own = read("d1://${account}:t@127.0.0.1:8787/shop?sslmode=disable")
+    assert own.profile.host == "127.0.0.1" && own.profile.port == 8787 && own.profile.user == account && own.profile.secure == .Off
+    for x in ["https://dash.cloudflare.com/${account}/workers/d1/databases/${base}", "https://dash.cloudflare.com/${account}/workers/d1/databases/${base}?tab=metrics", "https://api.cloudflare.com/client/v4/accounts/${account}/d1/database/${base}/raw"] {
+        let p = read(x)
+        assert p.profile.engine == .D1 && p.profile.user == account && p.profile.database == base
+    }
+    assert read(account).profile.user == account
+    assert read(base).profile.engine == .D1 && read(base).profile.database == base
+    assert read_url("https://dash.cloudflare.com/login") is .None
+    assert read_url("0123456789abcdef") is .None
+}
+
 test "what is not a connection is left alone" {
     assert read_url("https://example.com") is .None
     assert read_url("select 1") is .None

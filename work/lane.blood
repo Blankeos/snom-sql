@@ -22,6 +22,8 @@ pub enum Job {
     Export { ask: Option<Ask>, sql: str, shape: Option<Shape>, format: Format, path: str, table: str }
     /// Adds the rows of a file to a table.
     Import { target: Target, rows: Rows, map: Vec<Option<u64>> }
+    /// Lists the databases of an account, to choose one. It opens no connection.
+    Bases { profile: Profile, password: str }
     /// Only for the lane that asks. It never opens a connection.
     Errand { errand: Errand }
     FindAgents
@@ -45,6 +47,7 @@ pub enum Job {
 pub enum News {
     Opened { greeting: str, databases: Vec<str> }
     Shut { fault: Fault }
+    Bases { found: Vec<BaseAt>, fault: Option<Fault> }
     Things { things: Vec<Thing> }
     Shape { shape: Shape }
     Plan { shapes: Vec<Shape> }
@@ -101,6 +104,11 @@ pub fn lane(id: u64, jobs: std.sync.Channel<Job>, out: std.sync.Channel<Note>) n
         if job is .Newest { from } {
             let (version, reached): (Option<str>, bool) = provide { Stop.On(id), Way.Direct } { try { (latest_version(from)?, true) } catch { _ => (.None, false) } }
             send_news(out, id, .Newest { version, reached })
+            continue
+        }
+        if job is .Bases { profile, password } {
+            let (found, fault): (Vec<BaseAt>, Option<Fault>) = provide { Stop.On(id), Way.Direct } { try { (d1_bases(profile, password)?.map { b => BaseAt { name: b.name.clone(), id: b.id.clone() } }, .None) } catch { f => ([], .Some(f)) } }
+            send_news(out, id, .Bases { found, fault })
             continue
         }
         if job is .FindAgents { send_news(out, id, .Agents { found: find_agents() }); continue }

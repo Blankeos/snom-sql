@@ -33,7 +33,7 @@ priv fn read_calls(list: str, mut out: Vec<Call>) {
 pub fn own_calls(e: Engine) -> Vec<Call> {
     let out: Vec<Call> = []
     if !e.traits().sql { return out }
-    let own: str = match e.traits().speech { .Pg => PG, .MySql => MY, .Sqlite | .Hrana => LITE, .Tds => TDS, .Duck => DUCK, .Click => CLICK, .Oracle => ORA, _ => PLAIN }
+    let own: str = match e.traits().speech { .Pg => PG, .MySql => MY, .Sqlite | .Hrana | .D1 => LITE, .Tds => TDS, .Duck => DUCK, .Click => CLICK, .Oracle => ORA, _ => PLAIN }
     read_calls(own, mut out)
     read_calls(ANY, mut out)
     out

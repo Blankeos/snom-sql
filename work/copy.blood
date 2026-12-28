@@ -422,7 +422,7 @@ pub fn Seat.restore(mut s: Seat, ask: CopyAsk, tool: str, sure: bool, room: str,
             // What was made for this goes again. It was empty a moment ago and nobody else knows of it.
             let left = there is .None && !f.text.contains("already exists") && !(try { provide { Stop.Never, Way.Tunnel(port) } { if fire { s.fire_drop(ask.into)? } else { s.fresh_db()?; s.db[0].drop_database(ask.into, made)? } } } catch { Fault { .. } => false })
             if left { f.hint = "${f.hint}${if f.hint.len() > 0 { "\n" } else { "" }}${ask.into} may be left half filled." }
-            else if own && !(e is .Dynamo) && there is .Some(_) && f.text != "Stopped" { f.hint = "${f.hint}${if f.hint.len() > 0 { "\n" } else { "" }}Some of it may be restored already." }
+            else if own && !(e is .Dynamo | .D1) && there is .Some(_) && f.text != "Stopped" { f.hint = "${f.hint}${if f.hint.len() > 0 { "\n" } else { "" }}Some of it may be restored already." }
             else if there is .Some(n) && n > 0 && !(ask.kind is .PgDump) { f.hint = "${f.hint}${if f.hint.len() > 0 { "\n" } else { "" }}Some of ${ask.into} may be replaced already." }
             fail f
         }

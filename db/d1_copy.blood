@@ -1,0 +1,254 @@
+/// Backups of Cloudflare D1. They are read a page at a time over the app's own connection, because D1's own export
+/// rounds whole numbers past 2^53 and shuts the database to everybody meanwhile. They go back through D1's import,
+/// which takes a whole file or nothing.
+namespace snom
+
+/// In front of a text that is written as hex, because JSON would not keep it as it is.
+priv const D1_HEX: str = "\u{E001}"
+/// D1 takes 100,000 bytes for a statement. A row that needs more is put together from pieces.
+priv const D1_LINE: u64 = 90_000
+priv const D1_PIECE: u64 = 40_000
+/// What one answer should weigh, and the most rows it may hold.
+priv const D1_WEIGHT: u64 = 4_000_000
+priv const D1_MOST: u64 = 20_000
+/// The whole text is held in memory for its sum.
+priv const D1_FILE: u64 = 1_000_000_000
+/// Where the pieces of long cells wait. It is gone when the file ends.
+priv const D1_PARTS: str = "\"snom_parts\""
+
+/// A text on one line, the way `sqlite3` and D1 write theirs.
+pub fn lite_line(text: str) -> str {
+    if text.contains("\0") { return "CAST(X'${std.enc.hex_str(bytes_of(text).view_of())}' AS TEXT)" }
+    let s = text.replace("'", "''")
+    let out = ""
+    let tail = ""
+    for (real, sign, code) in [("\n", "\\n", 10u64), ("\r", "\\r", 13)] {
+        if !s.contains(real) { continue }
+        // The sign must be nowhere in the text itself.
+        let mark = sign.clone()
+        let k: u64 = 0
+        while s.contains(mark) { k += 1; mark = "${sign}${k}" }
+        s = s.replace(real, mark)
+        out = "replace(${out}"
+        tail = "${tail},'${mark}',char(${code}))"
+    }
+    "${out}'${s}'${tail}"
+}
+
+/// A cell as it stands in a statement.
+priv fn d1_literal(r: Rows, row: u64, col: u64) -> str {
+    let cell = r.cell(row, col)
+    match r.kind(row, col) {
+        NULL => "NULL"
+        NUMBER => cell
+        BYTES => "X'${cell[2..]}'"
+        _ => if cell.starts_with(D1_HEX) { "CAST(X'${cell[D1_HEX.len()..]}' AS TEXT)" } else { lite_line(cell) }
+    }
+}
+
+/// Puts one row down, in pieces when a statement could not hold it. True when it needed them.
+priv fn d1_row(r: Rows, row: u64, into: str, mut s: Sink, mut parts: bool) needs { std.sys.Fs } fails { Fault } {
+    let all: Vec<str> = []
+    let size = into.len()
+    for k in 1..r.width() { let x = d1_literal(r, row, k); size += x.len() + 1; all.push(x) }
+    let split = size > D1_LINE
+    if split {
+        if !parts { s.put("CREATE TABLE ${D1_PARTS}(cell INTEGER, part INTEGER, v);\n")?; parts = true }
+        for k in 0..all.len() {
+            // Even a hundred cells of this size fit.
+            if all[k].len() <= 800 { continue }
+            let kind = r.kind(row, k + 1)
+            let raw = if kind == BYTES { from_hex(r.bytes(row, k + 1)) ?? [] } else if r.cell(row, k + 1).starts_with(D1_HEX) { from_hex(bytes_of("0x${r.cell(row, k + 1)[D1_HEX.len()..]}").view_of()) ?? [] } else { r.bytes(row, k + 1).to_vec() }
+            let at: u64 = 0
+            let n: u64 = 0
+            while at < raw.len() {
+                let end = std.num.min<u64>(at + D1_PIECE, raw.len())
+                s.put("INSERT INTO ${D1_PARTS} VALUES(${k},${n},X'${std.enc.hex_str(raw.view_of()[at..end])}');\n")?
+                at = end
+                n += 1
+            }
+            all[k] = "(SELECT CAST(group_concat(v, '') AS ${if kind == BYTES { "BLOB" } else { "TEXT" }}) FROM (SELECT v FROM ${D1_PARTS} WHERE cell = ${k} ORDER BY part))"
+        }
+    }
+    s.put("${into}${std.text.join(all, ",")});\n")?
+    if split { s.put("DELETE FROM ${D1_PARTS};\n")? }
+}
+
+/// Every row of a table, as statements.
+pub fn D1Db.rows_out(mut d: D1Db, name: str, cols: Vec<str>, keys: Vec<str>, mut s: Sink, mut parts: bool, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+    let e: Engine = .D1
+    let low: Vec<str> = []
+    let idents: Vec<str> = []
+    for c in cols { low.push(std.text.ascii_lower_str(c).clone()); idents.push(e.ident(c)) }
+    let into = "INSERT INTO ${e.ident(name)}(${std.text.join(idents, ",")}) VALUES("
+    // A column may be called rowid, and then that name is not the row's number.
+    let row_id = ""
+    for x in ["rowid", "_rowid_", "oid"] { if !low.contains(x.clone()) { row_id = x.clone(); break } }
+    if row_id.len() > 0 { let has = try { let _ = d.run("SELECT ${row_id} FROM ${e.ident(name)} LIMIT 1", [], 1)?; true } catch { f => { if f.gone || f.text == "Stopped" { fail f }; false } }; if !has { row_id = "" } }
+    let by: Vec<str> = []
+    if row_id.len() > 0 { by.push(row_id.clone()) } else { for k in keys { by.push(e.ident(k)) } }
+    let order = std.text.join(by, ", ")
+    let last = ""
+    let take: u64 = 500
+    let exact = false
+    while true {
+        if Stop.asked() { fail Fault { text: "Stopped" } }
+        let reads: Vec<str> = []
+        for c in idents { reads.push("CASE typeof(${c}) WHEN 'blob' THEN ${c} WHEN 'text' THEN ${if exact { "'${D1_HEX}' || hex(${c})" } else { c.clone() }} WHEN 'null' THEN NULL ELSE '${D1_MARK}' || quote(${c}) END") }
+        let sql = "SELECT ${if row_id.len() > 0 { "'${D1_MARK}' || ${row_id}" } else { "0" }}, ${std.text.join(reads, ", ")} FROM ${e.ident(name)}${if last.len() > 0 { " WHERE (${order}) > (${last})" } else { "" }}${if by.is_empty() { "" } else { " ORDER BY ${order}" }} LIMIT ${take}"
+        // Here there is somebody to tell about a wait.
+        d.patient = false
+        let raw = try { d.send([Order { sql }], true)? } catch {
+            f => {
+                d.patient = true
+                if f.code == D1_WAIT { d.rest(f, out, mut t)?; continue }
+                if f.gone || f.text == "Stopped" || take == 1 { fail f }
+                // Most likely the rows are long, and fewer of them will do.
+                take = std.num.max<u64>(take / 5, 1)
+                continue
+            }
+        }
+        d.patient = true
+        let b: [u8] = raw.view_of()
+        let all = d1_answers(b)?
+        if all.is_empty() { fail Fault.odd("an answer without a result") }
+        let got = Outcome {}
+        let _ = d1_rows(b, all[0], [], 0, false, mut got)?
+        let r: view Rows = got.rows
+        // A letter that JSON could not write may stand for bytes that are none.
+        if !exact && std.text.from_utf8_lossy(b).contains("\u{FFFD}") { exact = true; continue }
+        let n = r.count()
+        for i in 0..n { d1_row(r, i, into, mut s, mut parts)? }
+        t.rows += n
+        t.step.bytes = s.bytes + s.buf.len()
+        t.tell(out, false)
+        if n < take { break }
+        if row_id.len() > 0 { last = r.cell(n - 1, 0) } else {
+            let at: Vec<str> = []
+            for k in keys { for i in 0..cols.len() { if cols[i] == k { at.push(d1_literal(r, n - 1, i + 1)) } } }
+            last = std.text.join(at, ", ")
+        }
+        exact = false
+        take = std.num.max<u64>(1, std.num.min<u64>(D1_MOST, std.num.min<u64>(take * 4, take * D1_WEIGHT / std.num.max<u64>(b.len(), 1))))
+    }
+}
+
+/// Waits until Cloudflare takes requests again.
+priv fn D1Db.rest(d: D1Db, f: Fault, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+    let _ = d
+    let seconds = after_word(f.hint, "again in ") ?? 60
+    let was = t.step.now.clone()
+    t.step.now = "Waiting ${seconds} seconds, because Cloudflare asks for it"
+    t.tell(out, true)
+    for _ in 0..std.num.min<u64>(seconds, 600) * 5 { if Stop.asked() { fail Fault { text: "Stopped" } }; std.sys.Clock.sleep(std.time.millis(200)) }
+    t.step.now = was
+}
+
+/// Whether D1's import must not see a statement: it is one transaction already, and keeps its own tables.
+pub fn d1_skips(sql: str) -> bool {
+    let words: Vec<str> = []
+    for p in lex(sql, .D1) {
+        if p.part is .Space | .Note { continue }
+        words.push(std.text.ascii_lower_str(std.text.from_utf8_lossy(sql[p.at..p.end])).replace("\"", "").clone())
+        if words.len() == 6 { break }
+    }
+    if words.is_empty() { return true }
+    if words[0] == "begin" || words[0] == "commit" || words[0] == "end" { return true }
+    if words[0] == "pragma" { return true }
+    if words[0] == "create" || words[0] == "insert" || words[0] == "delete" { for w in words { if w.starts_with("_cf_") { return true } } }
+    false
+}
+
+/// Fills the database from a text, all of it or nothing.
+pub fn D1Db.bring_in(mut d: D1Db, mut s: CopySource, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+    if s.size > D1_FILE { fail Fault { text: "This file is too large to restore from here", hint: "Run wrangler d1 execute ${d.name} --remote --file with it. That takes up to 5 GB." } }
+    let all = std.bytes.Bytes.new()
+    all.push_str("PRAGMA defer_foreign_keys=TRUE;\n")
+    let hold = std.bytes.Bytes.new()
+    t.step.now = "Reading the file"
+    while true {
+        let some = s.statements(mut hold, .D1)?
+        if some.is_empty() { break }
+        for x in some {
+            if d1_skips(x) { continue }
+            if x.len() > 100_000 { fail Fault { text: "The file has a statement of ${size_text(x.len())}", hint: "D1 takes at most 100 KB for one. Nothing was changed. It begins with ${x[0..x.floor_char_boundary(60)]}" } }
+            all.push_str(x)
+            all.push_str(";\n")
+        }
+        if Stop.asked() { fail Fault { text: "Stopped" } }
+        t.step.bytes = s.at
+        t.tell(out, false)
+    }
+    let sum = std.enc.hex_str(std.crypto.md5(all.view_of()))
+    let raw = d.import_step("{\"action\":\"init\",\"etag\":\"${sum}\"}")?
+    let file = d1_word(raw, "filename")?
+    let to = d1_word(raw, "upload_url")?
+    // Without a place to send it, Cloudflare has this very file already.
+    if to.len() > 0 {
+        t.step.now = "Sending it to Cloudflare"
+        t.step.bytes = 0
+        t.step.size = all.len()
+        t.tell(out, true)
+        send_file_to(to, all, sum, out, mut t)?
+        raw = d.import_step("{\"action\":\"ingest\",\"etag\":\"${sum}\",\"filename\":${json_text(file)}}")?
+    }
+    t.step.now = "Cloudflare is filling the database"
+    t.step.size = 0
+    t.tell(out, true)
+    let mark = ""
+    while true {
+        let status = d1_word(raw, "status")?
+        let why = d1_word(raw, "error")?
+        if status == "complete" || why == "Not currently importing anything." { return }
+        if status == "error" || d1_word(raw, "success")? == "false" { fail d1_not_in(raw, why)? }
+        let next = d1_word(raw, "at_bookmark")?
+        if next.len() > 0 { mark = next }
+        for _ in 0..10u64 { if Stop.asked() { fail Fault { text: "Stopped", hint: "Cloudflare has the whole file and goes on with it." } }; std.sys.Clock.sleep(std.time.millis(100)) }
+        t.tell(out, false)
+        raw = d.import_step("{\"action\":\"poll\",\"current_bookmark\":${json_text(mark)}}")?
+    }
+}
+
+/// Why an import was refused. D1 goes back to how it was.
+priv fn d1_not_in(raw: std.bytes.Bytes, why: str) -> Fault fails { Fault } {
+    let b: [u8] = raw.view_of()
+    let said = why.clone()
+    if said.len() == 0 { if skim_field(b, skim(b)?, "result")? is .Some(r) { if skim_field(b, r, "errors")? is .Some(list) { for x in skim_list(b, list)? { said = skim_text(b, x); break } } } }
+    let f = d1_sql_fault(if said.len() > 0 { said } else { "D1 did not take the file" })
+    f.at = 0
+    f.hint = "${f.hint}${if f.hint.len() > 0 { "\n" } else { "" }}Nothing was changed."
+    f
+}
+
+/// A field of the result of a call.
+priv fn d1_word(raw: std.bytes.Bytes, name: str) -> str fails { Fault } { let b: [u8] = raw.view_of(); if skim_field(b, skim(b)?, "result")? is .Some(r) { skim_word(b, r, name)? } else { "" } }
+
+priv fn D1Db.import_step(mut d: D1Db, body: str) -> std.bytes.Bytes needs { Line } fails { Fault } { d.call("POST", "/${d.base}/import", body)? }
+
+/// Sends a file to where Cloudflare keeps it for the import. The address itself is the permission, so the token stays here.
+priv fn send_file_to(to: str, all: std.bytes.Bytes, sum: str, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
+    let .Some((scheme, rest)) = cut_at(to, "://") else { fail Fault.odd("no address to send the file to") }
+    let (place, target) = if cut_at(rest, "/") is .Some((a, b)) { (a, "/${b}") } else { (rest.clone(), "/") }
+    let (host, port): (str, u64) = if cut_last(place, ":") is .Some((h, n)) { (h, whole(n) ?? 443) } else { (place.clone(), if scheme == "https" { 443 } else { 80 }) }
+    if scheme != "https" && host != "127.0.0.1" && host != "localhost" { fail Fault.lost("Cloudflare gave an address that is not safe") }
+    let web = Web.open(host, port.to_u16(), if scheme == "https" { .Check } else { .Off })?
+    let wrong: Option<Fault> = try {
+        web.begin("PUT", target, [], all.len())?
+        let at: u64 = 0
+        while at < all.len() {
+            let end = std.num.min<u64>(at + 262_144, all.len())
+            web.push(all.view_of()[at..end])?
+            at = end
+            t.step.bytes = at
+            t.tell(out, false)
+            if Stop.asked() { fail Fault { text: "Stopped" } }
+        }
+        let h = web.answer()?
+        let _ = web.all()?
+        if h.status != 200 { fail Fault { text: "Cloudflare did not take the file (${h.status})", hint: "Nothing was changed." } }
+        if h.field("ETag").replace("\"", "") != sum { fail Fault { text: "The file arrived damaged", hint: "Nothing was changed. Try again." } }
+        .None
+    } catch { f => .Some(f) }
+    web.close()
+    if wrong is .Some(f) { fail f }
+}

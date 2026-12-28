@@ -10,7 +10,7 @@ cask "snom-sql" do
 
   url "https://github.com/Blankeos/snom-sql/releases/download/v#{version}/snom-sql-aarch64-apple-darwin.zip"
   name "snom-sql"
-  desc "Small, keyboard-first client for 23 databases"
+  desc "Small, keyboard-first client for 24 databases"
   homepage "https://github.com/Blankeos/snom-sql"
 
   livecheck do

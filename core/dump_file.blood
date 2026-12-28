@@ -121,6 +121,8 @@ pub fn read_file_head(b: [u8], packed: bool) -> FileHead {
         h.base = after(top, "Database: ")
         h.picks = text.contains("\nUSE `") || text.contains("\nCREATE DATABASE ")
     } else if top.starts_with("PRAGMA foreign_keys=OFF;") { h.kind = .LiteText; h.ends = "COMMIT;" }
+    // What wrangler d1 export writes. It has no last line that could be missed.
+    else if top.starts_with("PRAGMA defer_foreign_keys=TRUE;") { h.kind = .LiteText; h.maker = "wrangler" }
     else if top.starts_with("-- snom-sql backup of ") {
         h.maker = "snom-sql"
         h.base = after(top, "\n-- database: ")
@@ -147,7 +149,7 @@ priv fn oracle_owner(b: [u8]) -> Option<str> {
 
 /// The kind to take a text for when it does not say what it is: whatever text this database takes.
 pub fn plain_text_kind(e: Engine) -> Kind {
-    match e { .Postgres => .PgText, .MySql | .MariaDb | .TiDb => .MyText, .Sqlite | .LibSql => .LiteText, .Surreal => .Surql, _ => .None }
+    match e { .Postgres => .PgText, .MySql | .MariaDb | .TiDb => .MyText, .Sqlite | .LibSql | .D1 => .LiteText, .Surreal => .Surql, _ => .None }
 }
 
 /// A name for the file of a backup: the database and the day.

@@ -79,6 +79,7 @@ priv fn read_whole(path: str) -> Option<str> needs { std.sys.Fs } {
 
 /// Opens a file that was dropped or chosen: a database, or text to run or import.
 priv fn take_file(mut a: App, path: str) needs { std.sys.Fs } {
+    if is_wrangler(std.path.file_name(path) ?? "") || is_folder(path) { a.project(path); return }
     let low = std.text.ascii_lower_str(path).clone()
     let opens = low.ends_with(".sqlite") || low.ends_with(".sqlite3") || low.ends_with(".db") || low.ends_with(".db3") || low.ends_with(".gpkg") || low.ends_with(".duckdb") || low.ends_with(".ddb") || low.ends_with(".csv") || low.ends_with(".tsv")
     // Anything else could be a backup, which shows from what is in it.
@@ -147,6 +148,16 @@ priv fn serve(mut a: App, mut sh: ui.Window, mut d: Dirty, mut vault: Vault, lan
                         if !f.keep_ssh { let _ = vault.put("ssh-test", f.ssh_password) }
                     }
                     a.test_with(password, asks)
+                }
+                .Bases => {
+                    let f: Form = match a.sheet { .Form { form } => form.clone(), _ => continue }
+                    a.bases_with(if f.keep { vault.get(secret_name(f.profile.id)) } else { f.password.clone() })
+                }
+                .ProjectFolder => { let p = choose_folder(); if p.len() > 0 { a.project(p) } }
+                .LocalBases => {
+                    let f: Form = match a.sheet { .Form { form } => form.clone(), _ => continue }
+                    let (found, fault): (Vec<BaseAt>, Option<Fault>) = try { (find_local(f.folder)?, .None) } catch { x => ([], .Some(x)) }
+                    a.hear_bases(found, fault)
                 }
                 .Errand => {
                     // The key of the address it goes to, or of none.
@@ -463,6 +474,11 @@ pub fn window_loop(start: Start, lanes: Vec<std.sync.Channel<Job>>, out: std.syn
 pub fn App.report(a: App) -> str {
     let copy = if a.copying is .Some(c) { " copy=${c.at} into=${c.into} path=${c.path}${if c.fault is .Some(f) { " copy_fault=${f.text}" } else { "" }}${if c.end is .Some(e) { if e.fault is .Some(f) { " copy_error=${f.text}" } else { " copied=${e.bytes}" } } else { "" }}" } else { "" }
     if a.newer_shown().len() > 0 { copy.push(" newer=${a.newer_shown()}") }
+    if a.sheet is .Form { form: f } {
+        if f.bases is .Some(all) { copy.push(" bases=${std.text.join(all.map { b => b.name.clone() }, ",")}") }
+        if f.fault is .Some(x) { copy.push(" form_fault=${x.text}") }
+        if f.tried is .Some(x) { copy.push(" tried=${x}") }
+    }
     if !a.working() { return "home connections=${a.store.profiles.len()}${copy} toast=${a.toast}" }
     let s: view Session = a.sessions[a.here]
     let head = "${if a.pal is .Some(p) { "palette=${p.text}@${p.at} " } else { "" }}${s.profile.engine.name()} up=${s.link is .Up} things=${s.things.len()} tabs=${s.tabs.len()}"

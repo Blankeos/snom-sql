@@ -44,7 +44,7 @@ pub struct Profile {
 
 pub fn Profile.fresh(e: Engine) -> Profile {
     let t = e.traits()
-    let web_only = e is .Snowflake | .BigQuery | .LibSql | .Dynamo
+    let web_only = e is .Snowflake | .BigQuery | .LibSql | .Dynamo | .D1
     Profile {
         engine: e, port: t.port, user: t.user, database: t.database
         host: if t.file || web_only { "" } else { "localhost" }
@@ -56,6 +56,7 @@ pub fn Profile.fresh(e: Engine) -> Profile {
 pub fn Profile.label(p: Profile) -> str {
     if p.name.len() > 0 { return p.name.clone() }
     if p.engine.traits().file { return if p.path.len() > 0 { std.path.file_name(p.path) ?? p.path.clone() } else { p.engine.name() } }
+    if p.engine is .D1 && p.host.len() == 0 { return if p.database.len() > 0 { p.database.clone() } else { p.engine.name() } }
     // Redis only numbers its databases, and nearly everybody uses the first.
     if p.database.len() > 0 && !(p.engine is .Redis && p.database == "0") { return "${p.database} on ${p.host}" }
     if p.host.len() > 0 { return p.host.clone() }
@@ -65,6 +66,7 @@ pub fn Profile.label(p: Profile) -> str {
 /// One line that says where it is.
 pub fn Profile.place(p: Profile) -> str {
     if p.engine.traits().file { return p.path.clone() }
+    if p.engine is .D1 && p.host.len() == 0 { return "account ${if p.user.len() > 8 { "${p.user[0..8]}…" } else { p.user.clone() }}${if p.database.len() > 0 { "/${p.database}" } else { "" }}" }
     let who = if p.user.len() > 0 { "${p.user}@" } else { "" }
     let port = if p.port == p.engine.traits().port || p.port == 0 { "" } else { ":${p.port}" }
     let db = if p.database.len() > 0 { "/${p.database}" } else { "" }
@@ -138,10 +140,36 @@ pub fn cut_last(text: str, mark: str) -> Option<(str, str)> {
     .Some((text[0..i].clone(), text[i + mark.len()..text.len()].clone()))
 }
 
+/// Whether every letter is a hex digit, or a dash at one of `dashes`.
+priv fn hex_shape(text: str, dashes: Vec<u64>) -> bool {
+    for i in 0..text.len() { if (text.byte(i) == '-') != dashes.contains(i) || text.byte(i) != '-' && hex_of(text.byte(i)) is .None { return false } }
+    true
+}
+
+/// How Cloudflare writes the number of an account.
+pub fn is_account(text: str) -> bool { text.len() == 32 && hex_shape(text, []) }
+
+/// How it writes the number of a D1 database: `aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee`.
+pub fn is_uuid(text: str) -> bool { text.len() == 36 && hex_shape(text, [8, 13, 18, 23]) }
+
+/// A bare account or database number, or the address of a database in the dashboard or the API.
+priv fn read_cloudflare(text: str) -> Option<Profile> {
+    let p = Profile.fresh(.D1)
+    if is_account(text) { p.user = text.clone(); return .Some(p) }
+    if is_uuid(text) { p.database = text.clone(); return .Some(p) }
+    if !text.starts_with("https://dash.cloudflare.com/") && !text.starts_with("https://api.cloudflare.com/") { return .None }
+    for part in text.replace("?", "/").replace("#", "/").split("/") {
+        if p.user.len() == 0 && is_account(part) { p.user = part.clone() }
+        if p.database.len() == 0 && is_uuid(part) { p.database = part.clone() }
+    }
+    if p.user.len() == 0 { .None } else { .Some(p) }
+}
+
 /// Reads a connection URL, a path to a database file, or nothing it knows.
 pub fn read_url(pasted: str) -> Option<Pasted> {
     let text = pasted.trim().clone()
     if text.starts_with("jdbc:") { text = pasted.trim()[5..].clone() }
+    if read_cloudflare(text) is .Some(p) { return .Some(Pasted { profile: p, password: "" }) }
     if cut_at(text, "://") is .None {
         let low = std.text.ascii_lower_str(text)
         let is_path = text.starts_with("/") || text.starts_with("~") || text.starts_with("./")
@@ -188,6 +216,8 @@ pub fn read_url(pasted: str) -> Option<Pasted> {
         p.port = (std.num.parse_u64(port) ?? p.port.to_u64()).to_u16()
     } else if place.len() > 0 { p.host = place.clone() }
     p.host = percent_decode(p.host)
+    // `d1://ACCOUNT/DATABASE`. With a user in front, what stands there is a server of one's own.
+    if engine is .D1 && p.user.len() == 0 { p.user = p.host; p.host = "" }
     p.secure = secure_from(mut p, tls_word)
     for key in ["user", "username", "databaseName", "database", "password"] {
         let v = p.option(key)
@@ -218,6 +248,7 @@ priv fn secure_from(mut p: Profile, tls_word: bool) -> Secure {
 pub fn Profile.url(p: Profile) -> str {
     let t = p.engine.traits()
     if t.file { return p.path.clone() }
+    if p.engine is .D1 && p.host.len() == 0 { return "d1://${percent_encode(p.user)}/${percent_encode(p.database)}" }
     let who = if p.user.len() > 0 { "${percent_encode(p.user)}@" } else { "" }
     let db = if p.database.len() > 0 { "/${p.database}" } else { "" }
     let host = if p.host.contains(":") && !p.host.contains(",") { "[${p.host}]" } else { p.host.clone() }

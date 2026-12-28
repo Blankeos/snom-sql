@@ -116,6 +116,7 @@ test "only the version is taken from a greeting" {
     assert server_word(.Postgres, "PostgreSQL 16.4 (Debian) on 10.0.0.5") == "PostgreSQL 16.4"
     assert server_word(.MySql, "me@10.0.0.5") == "MySQL"
     assert server_word(.Mongo, "") == "MongoDB"
+    assert server_word(.D1, "Cloudflare D1, shop-2") == "Cloudflare D1"
 }
 
 test "no line of an answer sits under the box for asking" {

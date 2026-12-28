@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Drives the app off screen with real keys, then looks at the database and the saved files to see what truly happened."""
-import csv, datetime, json, os, pathlib, re, sqlite3, struct, subprocess, sys, tempfile, zipfile
+import csv, datetime, hashlib, hmac, json, os, pathlib, re, sqlite3, struct, subprocess, sys, tempfile, zipfile
 import xml.etree.ElementTree as xml
 from concurrent.futures import ThreadPoolExecutor
 
@@ -8,6 +8,7 @@ root = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(root / "scripts/fake"))
 sys.dont_write_bytecode = True
 from github import github
+from d1 import d1, SHOP, LOGS, READER
 binary = os.environ.get("SNOM_BIN", str(root / "build/dev"))
 top = pathlib.Path(tempfile.mkdtemp(prefix="snom-e2e."))
 sample = (root / "scripts/sample.sql").read_text()
@@ -525,6 +526,141 @@ def diagram_follows():
     assert any("tables=5 links=4" in s for s in said[1:]), said
 
 
+def cloud(more=0):
+    """A D1 account with the sample in its database shop."""
+    s = d1(more=more)
+    s.bases[SHOP].db.executescript(sample)
+    s.rows = lambda sql: s.bases[SHOP].db.execute(sql).fetchall()
+    return s
+
+
+def d1_browses():
+    """Known by its id, shown by its name, and nothing of Cloudflare's own in the list."""
+    s = cloud()
+    d = Desk("d1_browses")
+    said = d.play(*table("orders"), "say", "key end", "idle", "wait 60", "say", open=[s.url()])
+    assert "Cloudflare D1 up=true things=5" in said[0] and "rows=500" in said[0] and "total=5000" in said[0] and "rows=1000" in said[1], said
+    assert not [p for p in d.home.rglob("*") if p.is_file() and b"pretend-token" in p.read_bytes()] and "pretend-token" not in d.err
+
+
+def d1_saves():
+    """What is reviewed goes in one batch."""
+    s = cloud()
+    said = Desk("d1_saves").play(*NEW_NAME, *keys("down", "right", "enter", "cmd+a"), "type new@example.com", *keys("enter", "cmd+s"), "wait 80", "key cmd+enter", "idle", "wait 60", "say", open=[s.url()])
+    assert "2 rows saved" in said[0] and "draft=0" in said[0], said
+    assert s.rows("select id from customers where name = 'O''Brien; -- ?'") == [(1,)] and s.rows("select count(*) from customers where email = 'new@example.com'") == [(1,)]
+    assert len([c for c in s.calls if b"UPDATE" in c[2]]) == 1, "it was sent in pieces"
+
+
+def d1_saves_all_or_none():
+    s = cloud()
+    d = Desk("d1_batch")
+    said = d.play(*NEW_NAME, *keys("down", "right", "enter", "cmd+a"), "type person9@example.com", *keys("enter", "cmd+s"), "wait 80", "key cmd+enter", "idle", "wait 60", "say", open=[s.url()])
+    assert "sheet" in said[0] and "draft=2" in said[0], said
+    assert s.rows("select count(*) from customers where name like 'O''Brien%'") == [(0,)], "half a batch was saved"
+
+
+def d1_read_only():
+    s = cloud()
+    d = Desk("d1_readonly")
+    said = d.play("key cmd+n", "wait 80", f"type {s.url()}", "wait 80", "click 799,554", "wait 60", "key cmd+enter", "idle", "wait 60", "say",
+                  *run("insert into products (name, price) values ('x', 1)"), "key cmd+enter", "idle", "wait 60", "say", open=["--"])
+    assert json.loads((d.home / "connections.json").read_text())[0].get("read_only") is True, "the switch was missed"
+    assert "up=true" in said[0] and s.rows("select count(*) from products where name = 'x'") == [(0,)], said
+    assert not [c for c in s.calls if b"insert into" in c[2]], "it was sent"
+
+
+def d1_reader():
+    """A token that only reads: what it may not do is said, and nothing changes."""
+    s = cloud()
+    said = Desk("d1_reader").play(*run("insert into products (name, price) values ('x', 1)"), "say", open=[s.url(token=READER)])
+    assert "up=true" in said[0] and "error=" in said[0] and "token" in said[0].lower(), said
+    assert s.rows("select count(*) from products where name = 'x'") == [(0,)]
+
+
+def d1_big_numbers():
+    s = cloud()
+    s.bases[SHOP].db.execute("create table big(id integer primary key, n integer)")
+    s.bases[SHOP].db.execute("insert into big values (9007199254740993, 9223372036854775807)")
+    said = Desk("d1_big").play(*run("select n from big"), "say", *table("big"), "say", *keys("right"), "say", open=[s.url()])
+    assert "cell=9223372036854775807" in said[0] and "cell=9007199254740993" in said[1] and "cell=9223372036854775807" in said[2], said
+
+
+def d1_chooses():
+    """A link without a database lists them, over as many pages as it takes. One alone is taken."""
+    s = cloud(more=230)
+    s.page = 100
+    said = Desk("d1_chooses").play("key cmd+n", "wait 80", f"type {s.url('')}", "wait 700", "say", open=["--"])
+    listed = said[0].split("bases=")[1].split(" ")[0].split(",")
+    assert len(listed) == 232 and {"shop", "logs"} < set(listed), said
+    s = cloud()
+    del s.bases[LOGS]
+    said = Desk("d1_only").play("key cmd+n", "wait 80", f"type {s.url('')}", "wait 700", "key cmd+enter", "idle", "wait 60", "say", open=["--"])
+    assert "Cloudflare D1 up=true things=5" in said[0], said
+    said = Desk("d1_wrong").play("key cmd+n", "wait 80", f"type {s.url('', token='wrong')}", "wait 700", "say", open=["--"])
+    assert "form_fault=" in said[0] and "token" in said[0], said
+
+
+def d1_refusals():
+    for mood, words in {"busy": "too many", "down": "502", "big": "too much"}.items():
+        s = cloud()
+        s.mood = mood
+        said = Desk(f"d1_api_{mood}").play(*run("select 1"), "say", open=[s.url()])
+        why = re.split("fault=|error=", said[0].lower())[1:]
+        assert why and "html" not in why[0] and words in why[0], (mood, said)
+
+
+def d1_copies():
+    """Backed up and restored through the window. A limit reached halfway is waited out."""
+    s = cloud()
+    s.busy_at = 5
+    d = Desk("d1_copies")
+    said = d.play("menu 8", "wait 200", "key cmd+enter", "idle", "wait 60", "say", open=[s.url()])
+    assert "copied=" in said[0] and s.busy_at == 0, said
+    made = [f for f in d.home.glob("*.sql")]
+    assert len(made) == 1, list(d.home.iterdir())
+    s.busy_at = len(s.calls) + 9
+    said = d.play(f"drop {made[0]}", "idle", "wait 200", "shot restore", "key cmd+enter", "idle", "wait 60", "say", open=[s.url(LOGS)])
+    assert "copied=" in said[0] and s.busy_at == 0, said
+    for name in ("customers", "orders", "order_items", "products"):
+        assert s.rows(f"select * from {name}") == s.bases[LOGS].db.execute(f"select * from {name}").fetchall(), name
+
+
+def d1_tools():
+    """The list while typing, a file of every row, and an agent that is told names and never the account or the token."""
+    s = cloud()
+    d = Desk("d1_tools")
+    (d.home / "settings.json").write_text(json.dumps({"helper": {"kind": "Agent", "command": f"python3 {root}/scripts/fake/agent.py fine {d.dir}/agent.log", "base": "", "model": ""}}))
+    said = d.play(*spell("select * from "), "say", "key esc", *table("orders"), "key shift+cmd+e", "wait 80", "key cmd+enter", "idle", "wait 200",
+                  "key cmd+t", "key cmd+j", "wait 60", "type newest orders", "key enter", "idle", "wait 1500", "say", open=[s.url()])
+    assert "hints" in said[0] and "orders" in said[0], said
+    made = list(d.home.glob("*.csv"))
+    assert len(made) == 1 and len(list(csv.reader(made[0].open(newline="")))) == 5001, made
+    log = (d.dir / "agent.log").read_text()
+    assert "ask=" in said[1] and "customer_id" in log and "SQLite" in log and "0123456789abcdef" not in log and "pretend-token" not in log, said
+
+
+def d1_project():
+    """The file is found the way Wrangler names it, from what wrangler.toml says, a folder further down."""
+    d = Desk("d1_project")
+    api = d.dir / "mono/apps/api"
+    kept = api / ".wrangler/state/v3/d1/miniflare-D1DatabaseObject"
+    kept.mkdir(parents=True)
+    (d.dir / "mono/node_modules/x").mkdir(parents=True)
+    (d.dir / "mono/node_modules/x/wrangler.toml").write_text('[[d1_databases]]\nbinding="NO"\ndatabase_id="no"\n')
+    (api / "wrangler.toml").write_text('name = "api"\n[[d1_databases]]\nbinding = "DB"\ndatabase_name = "shop"\ndatabase_id = "one"\n')
+    said = d.play(f"drop {d.dir}/mono", "wait 100", "say", open=["--"])
+    assert "has not been made" in said[0], said
+    key = hashlib.sha256(b"miniflare-D1DatabaseObject").digest()
+    first = hmac.new(key, b"one", "sha256").digest()[:16]
+    d.path.rename(kept / f"{(first + hmac.new(key, first, 'sha256').digest()[:16]).hex()}.sqlite")
+    (kept / "metadata.sqlite").write_bytes(b"")
+    said = d.play(f"drop {api}/wrangler.toml", "wait 100", "say", "key cmd+enter", "idle", "wait 60", "say", open=["--"])
+    assert "bases=shop " in said[0] and "SQLite up=true things=5" in said[1], said
+    saved = json.loads((d.home / "connections.json").read_text())[0]
+    assert saved["name"] == "shop" and saved["engine"] == "Sqlite", saved
+
+
 def try_one(case):
     try:
         case()
@@ -535,8 +671,11 @@ def try_one(case):
         return f"FAIL {case.__name__}: {type(e).__name__} {e}"
 
 
-cases = [diagram_opens, diagram_from_a_table, diagram_remembers, diagram_narrows, diagram_moves, diagram_leaves, diagram_follows, edit_waits, edit_saves, edit_undone, delete_row, failed_batch, drop_asks, drop_agreed, wide_delete_asks, production_asks, read_only,
-         paging, mistakes, several, imports, backs_up, restores, plain_sql_is_no_backup, exports, exports_excel, excel_from_a_query, export_stops, structure, comes_back, keeps_no_password, asks_an_agent, switches, long_list, list_opens, list_taken, list_stays_away, closed_port, broken_file, shapes_index, map_file_opens, newer_told, newer_quiet, newer_off]
+cases = [diagram_opens, diagram_from_a_table, diagram_remembers, diagram_narrows, diagram_moves, diagram_leaves, diagram_follows, edit_waits, edit_saves, edit_undone, delete_row,
+         failed_batch, drop_asks, drop_agreed, wide_delete_asks, production_asks, read_only, paging, mistakes, several, imports, backs_up, restores, plain_sql_is_no_backup, exports,
+         exports_excel, excel_from_a_query, export_stops, structure, comes_back, keeps_no_password, asks_an_agent, switches, long_list, list_opens, list_taken, list_stays_away, closed_port,
+         broken_file, shapes_index, map_file_opens, newer_told, newer_quiet, newer_off, d1_browses, d1_saves, d1_saves_all_or_none, d1_read_only, d1_reader, d1_big_numbers, d1_chooses,
+         d1_refusals, d1_copies, d1_tools, d1_project]
 if len(sys.argv) > 1:
     cases = [c for c in cases if c.__name__ in sys.argv[1:]]
 with ThreadPoolExecutor(4) as pool:

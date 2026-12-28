@@ -16,7 +16,7 @@ pub fn Db.things(mut d: Db) -> Vec<Thing> needs { Line } fails { Fault } {
         .Dynamo => d.dynamo[0].things()?
         .Surreal => d.surreal_things()?
         .Trino => d.trino_things()?
-        .Hrana => d.lite_things()?
+        .Hrana | .D1 => d.lite_things()?
         .Duck => d.duck_things()?
         .Click => d.click_things()?
         .Mongo => d.mongo[0].things()?
@@ -39,7 +39,7 @@ pub fn Db.shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault } {
         .Dynamo => d.dynamo[0].shape(t)?
         .Surreal => d.surreal_shape(t)?
         .Trino => d.trino_shape(t)?
-        .Hrana => d.lite_shape(t)?
+        .Hrana | .D1 => d.lite_shape(t)?
         .Duck => d.duck_shape(t)?
         .Click => d.click_shape(t)?
         .Mongo => d.mongo[0].shape(t)?
@@ -54,6 +54,7 @@ pub fn Db.databases(mut d: Db) -> Vec<str> needs { Line } fails { Fault } {
     if !d.mongo.is_empty() { return d.mongo[0].names()? }
     if !d.redis.is_empty() { return d.redis[0].names()? }
     if !d.surreal.is_empty() { return d.surreal_names()? }
+    if !d.d1.is_empty() { return d.d1[0].names()? }
     if !d.snow.is_empty() {
         let r = d.run("SHOW TERSE DATABASES", [], 0)?
         let c = r.rows.column("name") ?? 1

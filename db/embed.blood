@@ -135,9 +135,13 @@ priv fn unpack(b: [u8], mut rows: Rows) {
     }
 }
 
-/// The columns, indexes and keys of a SQLite table. libSQL answers the same questions.
+/// What a SQLite database holds besides SQLite's own tables and those of the services built on it.
+/// Cloudflare keeps notes in `_cf_KV` and its like, and refuses to show them.
+pub const LITE_OWN: str = "name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT LIKE 'libsql\\_%' ESCAPE '\\' AND name NOT LIKE '\\_litestream\\_%' ESCAPE '\\' AND name NOT LIKE '\\_cf\\_%' ESCAPE '\\'"
+
+/// The columns, indexes and keys of a SQLite table. libSQL and D1 answer the same questions.
 pub fn Db.lite_things(mut d: Db) -> Vec<Thing> needs { Line } fails { Fault } {
-    let r = d.run("SELECT name, type FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'libsql_%' AND name NOT LIKE '_litestream_%' ORDER BY name COLLATE NOCASE", [], 0)?
+    let r = d.run("SELECT name, type FROM sqlite_master WHERE type IN ('table','view') AND ${LITE_OWN} ORDER BY name COLLATE NOCASE", [], 0)?
     let out: Vec<Thing> = []
     for i in 0..r.rows.count() { out.push(Thing { name: r.rows.cell(i, 0), sort: if r.rows.cell(i, 1) == "view" { .View } else { .Table } }) }
     out
@@ -146,28 +150,34 @@ pub fn Db.lite_things(mut d: Db) -> Vec<Thing> needs { Line } fails { Fault } {
 pub fn Db.lite_shape(mut d: Db, t: Thing) -> Shape needs { Line } fails { Fault } {
     let s = Shape { thing: t.clone() }
     let me = d.engine.literal(t.name)
-    let c = d.run("SELECT name, type, \"notnull\", dflt_value, pk, hidden FROM pragma_table_xinfo(${me}) WHERE hidden <> 1 ORDER BY cid", [], 0)?
-    for i in 0..c.rows.count() {
-        let ty = c.rows.cell(i, 1)
-        let key = whole(c.rows.cell(i, 4)) ?? 0
+    let all = d.several([
+        "SELECT name, type, \"notnull\", dflt_value, pk, hidden FROM pragma_table_xinfo(${me}) WHERE hidden <> 1 ORDER BY cid",
+        "SELECT l.name, coalesce(i.name, '(expression)'), l.\"unique\", l.origin FROM pragma_index_list(${me}) l, pragma_index_info(l.name) i ORDER BY l.origin = 'pk' DESC, l.name, i.seqno",
+        "SELECT f.id, f.\"from\", f.\"table\", coalesce(f.\"to\", (SELECT p.name FROM pragma_table_info(f.\"table\") p WHERE p.pk = f.seq + 1)) FROM pragma_foreign_key_list(${me}) f ORDER BY f.id, f.seq",
+        "SELECT m.name || ' ' || f.id, coalesce(f.\"to\", (SELECT p.name FROM pragma_table_info(${me}) p WHERE p.pk = f.seq + 1)), m.name, f.\"from\" FROM sqlite_master m, pragma_foreign_key_list(m.name) f WHERE m.type = 'table' AND lower(f.\"table\") = lower(${me}) ORDER BY m.name, f.id, f.seq",
+        "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND (name = ${me} OR tbl_name = ${me}) ORDER BY type <> 'table', name",
+    ])?
+    let c: view Rows = all[0].rows
+    for i in 0..c.count() {
+        let ty = c.cell(i, 1)
+        let key = whole(c.cell(i, 4)) ?? 0
         s.fields.push(Field {
-            name: c.rows.cell(i, 0), kind: kind_of_type(ty), nullable: c.rows.cell(i, 2) == "0" && key == 0,
+            name: c.cell(i, 0), kind: kind_of_type(ty), nullable: c.cell(i, 2) == "0" && key == 0,
             // A single INTEGER PRIMARY KEY is the row's own number, filled in by SQLite.
-            auto: std.text.ascii_lower_str(ty) == "integer" && key == 1 || c.rows.cell(i, 5) != "0",
-            type_name: ty, default: c.rows.cell(i, 3), key,
+            auto: std.text.ascii_lower_str(ty) == "integer" && key == 1 || c.cell(i, 5) != "0",
+            type_name: ty, default: c.cell(i, 3), key,
         })
     }
     let keys = s.fields.count { f => f.key > 0 }
     if keys > 1 { for i in 0..s.fields.len() { s.fields[i].auto = false } }
-    let ix = d.run("SELECT l.name, coalesce(i.name, '(expression)'), l.\"unique\", l.origin FROM pragma_index_list(${me}) l, pragma_index_info(l.name) i ORDER BY l.origin = 'pk' DESC, l.name, i.seqno", [], 0)?
-    for i in 0..ix.rows.count() { add_to_index(mut s.indexes, ix.rows.cell(i, 0), ix.rows.cell(i, 1), ix.rows.cell(i, 2) == "1", ix.rows.cell(i, 3) == "pk", "btree") }
-    let fk = d.run("SELECT f.id, f.\"from\", f.\"table\", coalesce(f.\"to\", (SELECT p.name FROM pragma_table_info(f.\"table\") p WHERE p.pk = f.seq + 1)) FROM pragma_foreign_key_list(${me}) f ORDER BY f.id, f.seq", [], 0)?
-    for i in 0..fk.rows.count() { add_to_bond(mut s.bonds, fk.rows.cell(i, 0), fk.rows.cell(i, 1), "", fk.rows.cell(i, 2), fk.rows.cell(i, 3)) }
-    let back = d.run("SELECT m.name || ' ' || f.id, coalesce(f.\"to\", (SELECT p.name FROM pragma_table_info(${me}) p WHERE p.pk = f.seq + 1)), m.name, f.\"from\" FROM sqlite_master m, pragma_foreign_key_list(m.name) f WHERE m.type = 'table' AND lower(f.\"table\") = lower(${me}) ORDER BY m.name, f.id, f.seq", [], 0)?
-    for i in 0..back.rows.count() { add_to_bond(mut s.inbound, back.rows.cell(i, 0), back.rows.cell(i, 1), "", back.rows.cell(i, 2), back.rows.cell(i, 3)) }
-    let made = d.run("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND (name = ${me} OR tbl_name = ${me}) ORDER BY type <> 'table', name", [], 0)?
+    let ix: view Rows = all[1].rows
+    for i in 0..ix.count() { add_to_index(mut s.indexes, ix.cell(i, 0), ix.cell(i, 1), ix.cell(i, 2) == "1", ix.cell(i, 3) == "pk", "btree") }
+    let fk: view Rows = all[2].rows
+    for i in 0..fk.count() { add_to_bond(mut s.bonds, fk.cell(i, 0), fk.cell(i, 1), "", fk.cell(i, 2), fk.cell(i, 3)) }
+    let back: view Rows = all[3].rows
+    for i in 0..back.count() { add_to_bond(mut s.inbound, back.cell(i, 0), back.cell(i, 1), "", back.cell(i, 2), back.cell(i, 3)) }
     let parts: Vec<str> = []
-    for i in 0..made.rows.count() { parts.push("${made.rows.cell(i, 0)};") }
+    for i in 0..all[4].rows.count() { parts.push("${all[4].rows.cell(i, 0)};") }
     s.ddl = std.text.join(parts, "\n\n")
     s
 }

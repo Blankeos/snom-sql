@@ -1,0 +1,56 @@
+/// Finds the databases Wrangler keeps in a project on this Mac.
+namespace snom
+
+priv struct Found { bases: Vec<BaseAt>, named: Vec<str>, folders: u64 = 0 }
+
+/// How deep below the chosen folder a project is looked for, and in how many folders at most.
+priv const LEVELS: u64 = 4
+priv const FOLDERS: u64 = 3000
+
+/// The databases in a folder, in the projects below it, or beside a file of Wrangler's.
+pub fn find_local(chosen: str) -> Vec<BaseAt> needs { std.sys.Fs, Embedded } fails { Fault } {
+    let path = full_path(chosen.trim())
+    while path.len() > 1 && path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    // The hidden folder itself, or anything in it, stands for its project.
+    if cut_at(path, "/.wrangler") is .Some((before, _)) { path = before.clone() }
+    else if is_wrangler(std.path.file_name(path) ?? "") { path = (std.path.parent(path) ?? "/").clone() }
+    if !is_folder(path) { fail Fault { text: "There is no folder there", hint: path.clone() } }
+    let f = Found { bases: [], named: [] }
+    f.look(path, 0)
+    if !f.bases.is_empty() { return f.bases }
+    if !f.named.is_empty() { fail Fault { text: "${f.named[0]} has not been made on this Mac yet", hint: "Run wrangler dev and use the database once, then look again." } }
+    fail Fault { text: "No D1 database in this folder", hint: "Choose the one with wrangler.toml or wrangler.json in it." }
+}
+
+pub fn is_wrangler(name: str) -> bool { name == "wrangler.toml" || name == "wrangler.json" || name == "wrangler.jsonc" }
+
+pub fn is_folder(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false } }
+
+priv fn Found.look(mut f: Found, dir: str, deep: u64) needs { std.sys.Fs } {
+    if f.folders >= FOLDERS { return }
+    f.folders += 1
+    let all = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    let bound: Vec<Bound> = []
+    for e in all {
+        if !is_wrangler(e.name) { continue }
+        let text = try { std.sys.Fs.read_text(std.path.join(dir, e.name))? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+        for b in wrangler_bases(text, e.name.ends_with(".toml")) { bound.push(b.clone()) }
+    }
+    let project = std.path.file_name(dir) ?? dir.clone()
+    let kept = std.path.join(dir, LOCAL_D1)
+    let files: Vec<str> = []
+    if (all.any { e => e.name == ".wrangler" }) {
+        for e in try { std.sys.Fs.list(kept)? } catch { std.sys.IoError { .. } => [] } { if e.name.ends_with(".sqlite") && e.name != "metadata.sqlite" { files.push(e.name.clone()) } }
+    }
+    for b in bound {
+        f.named.push(b.name.clone())
+        let file = local_file(b.id)
+        if !files.contains(file) { continue }
+        files.retain { x => x != file }
+        f.bases.push(BaseAt { name: b.name.clone(), note: if b.env.len() > 0 { "${project}, ${b.env}" } else { project.clone() }, id: std.path.join(kept, file) })
+    }
+    // A database the project no longer names, or names some other way.
+    for x in files { f.bases.push(BaseAt { name: x[0..std.num.min<u64>(x.len() - 7, 8)].clone(), note: "${project}, not in its config", id: std.path.join(kept, x) }) }
+    if deep >= LEVELS { return }
+    for e in all { if e.kind is .Dir && !e.name.starts_with(".") && e.name != "node_modules" { f.look(std.path.join(dir, e.name), deep + 1) } }
+}

@@ -143,6 +143,10 @@ pub struct Session {
 @derive(Eq, Show)
 pub enum Line2 { Schema { name: str, shut: bool, count: u64 }, Item { ix: u64 } }
 
+/// A database to choose in the form. `id` is its number at Cloudflare, or its file on this Mac.
+@derive(Eq, Show)
+pub struct BaseAt { name: str, note: str = "", id: str }
+
 /// The form for a connection.
 pub struct Form {
     profile: Profile
@@ -159,10 +163,16 @@ pub struct Form {
     testing: bool = false
     tried: Option<str> = .None
     fault: Option<Fault> = .None
+    /// D1 as Wrangler keeps it on this Mac: the project's folder, and the file chosen in it.
+    local: bool = false
+    folder: str = ""
+    /// What there is to choose from, once it has been asked for.
+    bases: Option<Vec<BaseAt>> = .None
+    looking: bool = false
 }
 
 @derive(Copy, Eq, Show)
-pub enum Blank { Url, Name, Host, Port, User, Password, Database, Path, Options, SshHost, SshPort, SshUser, SshKey, SshPassword }
+pub enum Blank { Folder, Url, Name, Host, Port, User, Password, Database, Path, Options, SshHost, SshPort, SshUser, SshKey, SshPassword }
 
 @derive(Copy, Eq, Show)
 pub enum Hunt { Commands, Tables, History, Themes, Board }
@@ -228,6 +238,8 @@ pub enum Need {
     /// A picture came from the thread that draws.
     Plate
     PickFile, ImportFile, ExportFile { name: str }, DatabaseFile
+    /// The databases of the account in the form, those below its folder, or a folder to choose first.
+    Bases, LocalBases, ProjectFolder
     Secret { name: str, text: str }, Connect { id: u64 }, Test, Errand, Title { text: str }, Shade, NewTheme, OpenUrl { url: str }, Reveal { path: str }, Quit
 }
 
@@ -244,7 +256,7 @@ pub enum Msg {
     Pal(Option<Hunt>), PalText(str), PalMove(i64), PalPick(u64)
     ShowMenu(Menu), Toasted, CopyText(str)
     // Home and the form
-    HomeText(str), HomeMove(i64), Connect(u64), Edit(u64), Forget(u64), Double(u64), Fresh(Engine), Fill(Blank, str), FormEngine(Engine), FormSecure(Secure), FormStage(Stage), FormFlag(Flag), FormTest, FormSave, FormGo, FormFile
+    HomeText(str), HomeMove(i64), Connect(u64), Edit(u64), Forget(u64), Double(u64), Fresh(Engine), Fill(Blank, str), FormEngine(Engine), FormSecure(Secure), FormStage(Stage), FormFlag(Flag), FormTest, FormSave, FormGo, FormFile, FormLocal(bool), FormFolder, FormBases, FormBase(u64)
     // Connection
     Schema(str), OpenThing(u64), ThingMenu(u64, f32, f32), SideText(str), SideMove(i64), SideGo, SideShut(str), DropThing(u64, bool), Session(u64), Leave(u64), Database(str), Retry
     Pick(u64), Close(u64), Move(u64, u64)

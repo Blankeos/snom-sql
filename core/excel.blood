@@ -48,7 +48,7 @@ pub fn Excel.new(r: Rows, e: Engine, name: str) -> Excel {
     for c in 0..std.num.min<u64>(r.width(), EXCEL_COLS) {
         let t = std.text.ascii_lower_str(r.cols[c].type_name).clone()
         // SQLite has no exact decimals: what is not whole is a binary number, whatever its column says.
-        let float = e.traits().speech is .Sqlite | .Hrana || binary_type(t)
+        let float = e.traits().speech is .Sqlite | .Hrana | .D1 || binary_type(t)
         lanes.push(Lane { mark: column_mark(c), float, places: type_places(t), shape: shapes.contains(c), name: r.cols[c].name.clone() })
     }
     Excel { lanes, engine: e, name: name.clone() }

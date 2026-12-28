@@ -9,7 +9,7 @@ test "every engine has its own word, and finds itself by it" {
         assert t.name.len() > 0 && t.mark.len() == 2
         assert t.file || t.port > 0
     }
-    assert seen.len() == 23
+    assert seen.len() == 24
 }
 
 test "names are quoted so they cannot break out" {

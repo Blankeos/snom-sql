@@ -31,7 +31,7 @@ pub fn Kind.ext(k: Kind) -> str {
 /// The files a database can be written to, the best one first. Empty when there is no way from here.
 pub fn Engine.kinds(e: Engine) -> Vec<Kind> {
     match e {
-        .Postgres => [.PgDump, .PgText], .Cockroach => [.CockText], .MySql | .MariaDb | .TiDb => [.MyText], .Sqlite => [.LiteFile, .LiteText], .LibSql => [.LiteText], .DuckDb => [.DuckFile]
+        .Postgres => [.PgDump, .PgText], .Cockroach => [.CockText], .MySql | .MariaDb | .TiDb => [.MyText], .Sqlite => [.LiteFile, .LiteText], .LibSql | .D1 => [.LiteText], .DuckDb => [.DuckFile]
         .ClickHouse => [.ClickTar], .Mongo => [.Archive], .SqlServer => [.Bacpac], .Redis => [.RedisText, .Rdb], .Cassandra | .Scylla => [.CqlText], .Firebird => [.Gbak], .Surreal => [.Surql], .Dynamo => [.DynamoText]
         .Oracle => [.OracleDump]
         .Redshift | .Greengage | .Trino | .Snowflake | .BigQuery => []
@@ -96,7 +96,7 @@ pub fn Kind.tool(k: Kind, e: Engine, restore: bool) -> str {
         .PgText => if restore { "psql" } else { "pg_dump" }
         .MyText => if e is .MariaDb { if restore { "mariadb" } else { "mariadb-dump" } } else { if restore { "mysql" } else { "mysqldump" } }
         .LiteFile => "sqlite3"
-        .LiteText => if e is .LibSql { "" } else { "sqlite3" }
+        .LiteText => if e is .LibSql | .D1 { "" } else { "sqlite3" }
         .Archive => if restore { "mongorestore" } else { "mongodump" }
         .Bacpac => "sqlpackage", .Gbak => "gbak", .Rdb => "redis-cli"
         _ => ""

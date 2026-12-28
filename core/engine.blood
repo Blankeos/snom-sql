@@ -5,7 +5,7 @@ namespace snom
 pub enum Engine {
     Postgres, Cockroach, Redshift, Greengage
     MySql, MariaDb, TiDb
-    Sqlite, LibSql, DuckDb
+    Sqlite, LibSql, D1, DuckDb
     ClickHouse, Mongo, SqlServer, Redis
     Cassandra, Scylla, Firebird, Oracle
     Trino, Surreal, Dynamo, Snowflake, BigQuery
@@ -13,11 +13,11 @@ pub enum Engine {
 
 /// How an engine is spoken to underneath.
 @derive(Copy, Eq, Show)
-pub enum Speech { Pg, MySql, Sqlite, Duck, Click, Mongo, Tds, Redis, Cql, Fire, Oracle, Hrana, Trino, Surreal, Dynamo, Snow, Big }
+pub enum Speech { Pg, MySql, Sqlite, Duck, Click, Mongo, Tds, Redis, Cql, Fire, Oracle, Hrana, D1, Trino, Surreal, Dynamo, Snow, Big }
 
 pub fn engines() -> Vec<Engine> {
     [
-        .Postgres, .MySql, .Sqlite, .Mongo, .SqlServer, .MariaDb, .Redis, .ClickHouse, .DuckDb, .LibSql,
+        .Postgres, .MySql, .Sqlite, .Mongo, .SqlServer, .MariaDb, .Redis, .ClickHouse, .DuckDb, .LibSql, .D1,
         .Cockroach, .Redshift, .Oracle, .Snowflake, .BigQuery, .Dynamo, .Cassandra, .Scylla, .Trino,
         .TiDb, .Firebird, .Surreal, .Greengage,
     ]
@@ -66,6 +66,7 @@ pub fn Engine.traits(e: Engine) -> Traits {
         .TiDb => Traits { id: "tidb", name: "TiDB", speech: .MySql, port: 4000, mark: "Ti", tint: 0xDC150B, user: "root" }
         .Sqlite => Traits { id: "sqlite", name: "SQLite", speech: .Sqlite, mark: "Sq", tint: 0x3D8FCB, file: true, databases: false }
         .LibSql => Traits { id: "libsql", name: "libSQL / Turso", speech: .Hrana, port: 443, mark: "Li", tint: 0x2FBFA5, web: true, databases: false }
+        .D1 => Traits { id: "d1", name: "Cloudflare D1", speech: .D1, port: 443, mark: "D1", tint: 0xE07A3F, web: true, databases: false }
         .DuckDb => Traits { id: "duckdb", name: "DuckDB", speech: .Duck, mark: "Dk", tint: 0xE3B900, file: true, databases: false, schemas: true }
         .ClickHouse => Traits { id: "clickhouse", name: "ClickHouse", speech: .Click, port: 8123, mark: "Ch", tint: 0xEFB700, web: true, transactions: false, user: "default", database: "default" }
         .Mongo => Traits { id: "mongodb", name: "MongoDB", speech: .Mongo, port: 27017, mark: "Mo", tint: 0x47A248, sql: false, transactions: false, alters: false, database: "test" }
@@ -93,6 +94,7 @@ pub fn engine_of(word: str) -> Option<Engine> {
         "mssql" | "tds" | "azuresql" => return .Some(.SqlServer)
         "rediss" | "valkey" | "valkeys" => return .Some(.Redis)
         "turso" => return .Some(.LibSql)
+        "cloudflare" => return .Some(.D1)
         "cockroachdb" => return .Some(.Cockroach)
         "scylladb" | "cql" => return .Some(.Scylla)
         "surreal" => return .Some(.Surreal)
@@ -159,6 +161,7 @@ pub fn Engine.untried(e: Engine) -> str {
     match e {
         .Snowflake => "Tried against a stand-in only, never a real Snowflake account."
         .BigQuery => "Tried against an emulator only, never Google's own service."
+        .D1 => "Tried against Cloudflare's own local D1 and a stand-in for its API, never the hosted service."
         .Dynamo => "Tried against DynamoDB Local, never AWS itself."
         .Redshift => "Speaks PostgreSQL's protocol. Not tried against a real cluster."
         .Greengage => "Tried against the PostgreSQL it is built on, not Greengage itself."

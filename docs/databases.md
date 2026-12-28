@@ -29,11 +29,33 @@ The connection form says so too.
 
 | Database | Tried against | Good to know |
 | --- | --- | --- |
+| Cloudflare D1 | Cloudflare's own local engine (Wrangler 4.177) and a stand-in for its API | An account and a token, or a project on this Mac. Never the hosted service. [More](#cloudflare-d1) |
 | DynamoDB | DynamoDB Local | Access key, secret and region. Never AWS itself. |
 | BigQuery | an emulator and a stand-in | A token, or the path of a service account's key file. Never Google's service. |
 | Snowflake | a stand-in only | A token or a private key. Never a real account. |
 | Amazon Redshift | nothing | Speaks PostgreSQL's protocol, with its own catalog queries. |
 | Greengage | PostgreSQL 9.4, which version 6 is built on | |
+
+## Cloudflare D1
+
+**At Cloudflare.** The account ID, an [API token](https://dash.cloudflare.com/?to=/:account/api-tokens) and a database, which can be chosen from a list. The token needs the account permission **D1: Read**, or **D1: Edit** to change things and to restore. It is kept in the Keychain. `d1://ACCOUNT/DATABASE` and the address of a database in the dashboard can be pasted.
+
+**On this Mac.** Choose a project's folder, or drop it on the window. The app reads its `wrangler.toml`, `wrangler.json` or `wrangler.jsonc` and opens the SQLite file that `wrangler dev` keeps in `.wrangler/state`. That is plain SQLite, with nothing below to mind.
+
+| | |
+| --- | --- |
+| Edits | One batch: all of them are saved, or none |
+| Several statements typed at once | One request each. The ones before a failure stay. There is no `BEGIN` |
+| Whole numbers past 2^53 | D1 rounds them on the way. Tables and `SELECT`s ask for them as text, so every digit is right. What a `RETURNING` gives cannot be asked again, and is marked `≈` |
+| Infinity in a typed statement | NULL, as D1 sends it |
+| Stop | Stops waiting. D1 has no way to be told, and may finish |
+| Too much for D1 | 100 columns in an answer, 100 KB in a statement, 2 MB in a value, 30 seconds. The app says which it was |
+| Too many requests | 1,200 in five minutes for a person. The app says how long to wait. A backup waits by itself |
+| `_cf_` tables | Cloudflare's own, not shown and not backed up |
+
+A backup is read a page at a time, so the database goes on answering. Cloudflare's own export blocks it and rounds large numbers. A restore does block it until it is done, and leaves it as it was when it fails. Virtual tables, like those of full-text search, cannot be backed up.
+
+`scripts/try-d1` tries the hosted service, with a token of yours and databases it makes and deletes.
 
 ## Shapes
 
@@ -92,6 +114,7 @@ Fields of a PostgreSQL row have numbers instead of names. Times with a zone are 
 | Cassandra | the app, one keyspace | the app | 5.0 |
 | ScyllaDB | the app, one keyspace | the app | 6.2.3. Decimals keep their value, not their trailing zeros. |
 | libSQL, Turso | the app | the app, into an empty one | sqld. Turso's own service is untested. |
+| Cloudflare D1 | the app | the app, into an empty one, with D1's own import | The local engine and a stand-in, never the hosted service. |
 | SurrealDB | the app, with its export | the app | 3 |
 | DynamoDB | the app | the app, into an account without those tables | DynamoDB Local, never AWS |
 | Amazon Redshift, Greengage, Trino, Snowflake, BigQuery | no | no | They only copy on their own servers or to a bucket, or keep no data. The app says what to run instead. |

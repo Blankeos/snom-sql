@@ -171,9 +171,13 @@ pub fn App.hear_msg(mut a: App, msg: Msg) {
         .FormSecure(x) => a.with_form { mut f => f.profile.secure = x }
         .FormStage(x) => a.with_form { mut f => f.profile.stage = x }
         .FormFlag(x) => a.with_form { mut f => match x { .Show => f.show = !f.show, .ReadOnly => f.profile.read_only = !f.profile.read_only, .Tunnel => { f.profile.tunnel.on = !f.profile.tunnel.on; f.more = true }, .More => f.more = !f.more, .Asks => f.profile.asks = if f.profile.may_ask() { .No } else { .Yes } } }
-        .FormTest => { a.with_form { mut f => { f.testing = true; f.tried = .None; f.fault = .None } }; a.need(.Test) }
+        .FormLocal(on) => a.with_form { mut f => { f.local = on; f.bases = .None; f.tried = .None; f.fault = .None } }
+        .FormFolder => a.need(.ProjectFolder)
+        .FormBases => a.ask_bases()
+        .FormBase(n) => a.pick_base(n)
+        .FormTest => if a.wants_base() { a.ask_bases() } else { a.with_form { mut f => { f.testing = true; f.tried = .None; f.fault = .None } }; a.need(.Test) }
         .FormSave => { let _ = a.save_form() }
-        .FormGo => { let id = a.save_form(); if id > 0 { a.need(.Connect { id }) } }
+        .FormGo => if a.wants_base() { a.ask_bases() } else { let id = a.save_form(); if id > 0 { a.need(.Connect { id }) } }
         .FormFile => a.need(.DatabaseFile)
         .Schema(name) => if a.working() { if a.sessions[s].shut.contains(name.clone()) { let _ = a.sessions[s].shut.remove(name) } else { let _ = a.sessions[s].shut.insert(name.clone()) } }
         .SideShut(_) => {}
@@ -629,6 +633,8 @@ pub fn App.take_url(mut a: App, text: str) {
             q.stage = f.profile.stage
             q.read_only = f.profile.read_only
             q.tunnel = f.profile.tunnel.clone()
+            f.local = false
+            f.bases = .None
             f.port = "${q.port}"
             f.profile = q
             // A URL holds the password in plain sight, so it leaves the field once it has been read.
@@ -639,6 +645,7 @@ pub fn App.take_url(mut a: App, text: str) {
             f.more = f.more || f.profile.options.len() > 0
         }
     }
+    if got is .Some(p) && p.password.len() > 0 && a.wants_base() { a.ask_bases() }
 }
 
 pub fn App.form_engine(mut a: App, e: Engine) {
@@ -651,9 +658,11 @@ pub fn App.form_engine(mut a: App, e: Engine) {
         q.read_only = f.profile.read_only
         q.tunnel = f.profile.tunnel.clone()
         // What the person typed stays; what the last engine suggested goes.
-        if f.profile.host.len() > 0 && f.profile.host != "localhost" && !e.traits().file { q.host = f.profile.host.clone() }
-        if f.profile.user.len() > 0 && f.profile.user != old.user { q.user = f.profile.user.clone() }
-        if f.profile.database.len() > 0 && f.profile.database != old.database { q.database = f.profile.database.clone() }
+        // D1 has an account and a token where others have a server, so nothing goes from one to the other.
+        let kin = !(e is .D1) && !(f.profile.engine is .D1)
+        if kin && f.profile.host.len() > 0 && f.profile.host != "localhost" && !e.traits().file { q.host = f.profile.host.clone() }
+        if kin && f.profile.user.len() > 0 && f.profile.user != old.user { q.user = f.profile.user.clone() }
+        if kin && f.profile.database.len() > 0 && f.profile.database != old.database { q.database = f.profile.database.clone() }
         if e.traits().file { q.path = f.profile.path.clone() }
         f.port = "${q.port}"
         f.profile = q
@@ -703,6 +712,7 @@ pub fn App.fill(mut a: App, b: Blank, t: str) {
             .Password => { f.password = if f.show { t.clone() } else { unmask(f.password, t) }; f.keep = false }
             .Database => f.profile.database = t.clone()
             .Path => f.profile.path = t.clone()
+            .Folder => { f.folder = t.clone(); f.profile.path = ""; f.bases = .None }
             .Options => f.profile.options = t.clone()
             .SshHost => f.profile.tunnel.host = t.trim().clone()
             .SshPort => { f.ssh_port = t.clone(); f.profile.tunnel.port = std.num.min<u64>(std.num.parse_u64(t.trim()) ?? 22, 65535).to_u16() }
@@ -713,28 +723,121 @@ pub fn App.fill(mut a: App, b: Blank, t: str) {
     }
 }
 
+/// What the form stands for. A D1 database on this Mac is a SQLite file like any other.
+pub fn Form.settled(f: Form) -> Profile {
+    let p = f.profile.clone()
+    if !(p.engine is .D1) { return p }
+    p.tunnel.on = false
+    if !f.local { p.path = ""; return p }
+    let q = Profile.fresh(.Sqlite)
+    q.id = p.id
+    q.name = p.name.clone()
+    q.path = p.path.clone()
+    q.stage = p.stage
+    q.read_only = p.read_only
+    q.asks = p.asks
+    q
+}
+
+/// Whether the form is for D1 and no database is chosen yet. Then trying it lists them.
+priv fn App.wants_base(a: App) -> bool {
+    let f: Form = match a.sheet { .Form { form } => form.clone(), _ => return false }
+    if !(f.profile.engine is .D1) { return false }
+    if f.local { f.profile.path.len() == 0 && f.folder.trim().len() > 0 } else { f.profile.database.trim().len() == 0 && f.profile.missing().len() == 0 }
+}
+
+/// Asks for the databases there are to choose from. The list closes when it was open.
+pub fn App.ask_bases(mut a: App) {
+    let f: Form = match a.sheet { .Form { form } => form.clone(), _ => return }
+    if f.looking { return }
+    if f.bases is .Some(_) { a.with_form { mut g => g.bases = .None }; return }
+    let why = if f.local { "" } else { f.profile.missing() }
+    if why.len() > 0 { a.with_form { mut g => { g.fault = .Some(Fault.of(why)); g.tried = .None } }; return }
+    a.with_form { mut g => { g.looking = true; g.fault = .None; g.tried = .None } }
+    a.need(if f.local { .LocalBases } else { .Bases })
+}
+
+/// Sends for the databases of the form's account.
+pub fn App.bases_with(mut a: App, password: str) {
+    let f: Form = match a.sheet { .Form { form } => form.clone(), _ => return }
+    a.job(LANES, .Bases { profile: f.settled(), password: password.clone() })
+}
+
+pub fn App.hear_bases(mut a: App, found: Vec<BaseAt>, fault: Option<Fault>) {
+    let f: Form = match a.sheet { .Form { form } => form.clone(), _ => return }
+    if !f.looking { return }
+    let none = found.is_empty() && fault is .None
+    a.with_form { mut g => {
+        g.looking = false
+        g.bases = if found.is_empty() { .None } else { .Some(found.clone()) }
+        g.fault = if none { .Some(Fault.of("This account has no D1 databases yet")) } else { fault.clone() }
+    } }
+    // One is no choice.
+    if found.len() == 1 { a.pick_base(0) }
+}
+
+/// The databases that have what was typed in their name, and where each is in the list. All, once one is named whole.
+pub fn Form.offered(f: Form) -> Vec<(u64, BaseAt)> {
+    let out: Vec<(u64, BaseAt)> = []
+    let .Some(all) = f.bases else { return out }
+    let typed = if f.local { "" } else { std.text.ascii_lower_str(f.profile.database.trim()).clone() }
+    let whole_name = all.any { b => std.text.ascii_lower_str(b.name) == typed || b.id == typed }
+    for i in 0..all.len() { if whole_name || typed.len() == 0 || std.text.ascii_lower_str(all[i].name).contains(typed) { out.push((i, all[i].clone())) } }
+    out
+}
+
+pub fn App.pick_base(mut a: App, n: u64) {
+    a.with_form { mut f =>
+        let .Some(all) = f.bases.clone() else { return }
+        if n >= all.len() { return }
+        let b = all[n].clone()
+        if f.local { f.profile.path = b.id.clone() } else { f.profile.database = b.name.clone(); f.bases = .None }
+        // A file's own name says nothing, so the connection takes the database's.
+        if f.local && (f.profile.name.len() == 0 || all.any { x => x.name == f.profile.name }) { f.profile.name = b.name.clone() }
+        f.fault = .None
+        f.tried = .None
+    }
+}
+
+/// A project's folder, or its Wrangler file, was chosen or dropped.
+pub fn App.project(mut a: App, path: str) {
+    if !(a.sheet is .Form { .. }) { a.fresh_form(.D1) }
+    a.with_form { mut f => {
+        if !(f.profile.engine is .D1) { let id = f.profile.id; let name = f.profile.name.clone(); f.profile = Profile.fresh(.D1); f.profile.id = id; f.profile.name = name }
+        f.local = true
+        f.folder = path.clone()
+        f.profile.path = ""
+        f.bases = .None
+        f.looking = false
+    } }
+    a.ask_bases()
+}
+
 /// What is missing before a connection can be tried.
 pub fn Profile.missing(p: Profile) -> str {
     let t = p.engine.traits()
+    if p.engine is .D1 { return if p.user.trim().len() == 0 { "The account ID is missing" } else { "" } }
     if t.file { return if p.path.len() == 0 { "Choose a file first" } else { "" } }
     if p.host.len() == 0 && !(p.engine is .Dynamo | .BigQuery) { return "The host is missing" }
     if p.tunnel.on && p.tunnel.host.len() == 0 { return "The SSH host is missing" }
     ""
 }
 
+priv fn Form.lacks(f: Form) -> str { if f.profile.engine is .D1 && f.local { if f.profile.path.len() == 0 { "Choose the project's folder first" } else { "" } } else { f.profile.missing() } }
+
 /// Saves the form. Gives the connection's number, or 0 when something is missing.
 pub fn App.save_form(mut a: App) -> u64 {
     let f: Form = match a.sheet { .Form { form } => form.clone(), _ => return 0 }
-    let why = f.profile.missing()
+    let why = f.lacks()
     if why.len() > 0 { a.with_form { mut g => g.fault = .Some(Fault.of(why)) }; return 0 }
-    let p = f.profile.clone()
+    let p = f.settled()
     if p.id == 0 {
         p.id = a.store.new_id()
         a.store.profiles.push(p.clone())
         a.need(.SaveSettings)
     } else { for k in 0..a.store.profiles.len() { if a.store.profiles[k].id == p.id { a.store.profiles[k] = p.clone() } } }
     a.need(.SaveProfiles)
-    if !f.keep { a.need(.Secret { name: secret_name(p.id), text: f.password.clone() }) }
+    if !f.keep { a.need(.Secret { name: secret_name(p.id), text: if p.engine.traits().file { "" } else { f.password.clone() } }) }
     if !f.keep_ssh { a.need(.Secret { name: ssh_name(p.id), text: f.ssh_password.clone() }) }
     for k in 0..a.sessions.len() { if a.sessions[k].profile.id == p.id { a.sessions[k].profile.name = p.name.clone(); a.sessions[k].profile.stage = p.stage } }
     a.sheet = .None
@@ -744,9 +847,9 @@ pub fn App.save_form(mut a: App) -> u64 {
 /// Tries the form's connection on a lane of its own.
 pub fn App.test_with(mut a: App, password: str, asks: str) {
     let f: Form = match a.sheet { .Form { form } => form.clone(), _ => return }
-    let why = f.profile.missing()
+    let why = f.lacks()
     if why.len() > 0 { a.with_form { mut g => { g.testing = false; g.fault = .Some(Fault.of(why)) } }; return }
-    a.job(LANES, .Open { profile: f.profile.clone(), password: password.clone(), asks: asks.clone(), quiet: false })
+    a.job(LANES, .Open { profile: f.settled(), password: password.clone(), asks: asks.clone(), quiet: false })
     a.job(LANES, .Close)
 }
 
