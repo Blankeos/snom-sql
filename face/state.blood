@@ -177,7 +177,7 @@ pub struct Offer { name: str, note: str = "", keys: str = "", act: Act, also: st
 pub enum Act {
     None, NewQuery, NewConnection, Home, Settings, Keys, History, Tables, Export, Import, Backup, Restore, Reload, SideBar, Details, Vim, Shade, System, Themes, NewTheme, Newest, AddRow, Filter, Show { side: Side }, CloseTab, Disconnect, Run, RunAll, Save, Format, Ask, Helper
     Look { id: str }, Open { ix: u64 }, Structure { ix: u64 }, Past { ix: u64 }, Kept { id: u64 }, Connect { id: u64 }, Session { ix: u64 }, Database { name: str }
-    Diagram, InDiagram { ix: u64 }, BoardGo { key: str }
+    Diagram, DiagramOf { name: str }, InDiagram { ix: u64 }, BoardGo { key: str }
 }
 
 @derive(Copy, Eq, Show)
