@@ -300,12 +300,11 @@ priv fn Plan.add_loose(mut p: Plan, g: Graph, net: Net, mass: f64) {
     for i in rest { total += g.cards[i].h + CARD_GAP }
     let room: f64 = 0.0
     for t in tall { room += t }
-    // So many columns on every shelf, each as full as the others.
+    // So many columns on every shelf, filled from the top.
     let count = (total / room).ceil().max(1.0)
-    let most = (total / (count * room)).min(1.0)
     let k: u64 = 0
     for r in 0..p.shelves.len() {
-        let own = tall[r] * most
+        let own = tall[r]
         for _ in 0..count.to_u64() {
             if k >= rest.len() { break }
             let col: Vec<u64> = []
