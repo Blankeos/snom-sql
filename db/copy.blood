@@ -147,7 +147,7 @@ priv fn Teller.wrote(mut t: Teller, s: Sink, out: std.sync.Channel<Note>) needs 
 
 /// Runs a text statement by statement.
 priv fn Db.text_in(mut d: Db, base: str, mut s: CopySource, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
-    if !d.d1.is_empty() { d.d1[0].bring_in(mut s, out, mut t)?; return }
+    if !d.d1.is_empty() { d.d1[0].patient = true; d.d1[0].bring_in(mut s, out, mut t)?; return }
     let hold = std.bytes.Bytes.new()
     while true {
         let all = s.statements(mut hold, d.engine)?
@@ -180,6 +180,7 @@ priv fn Db.text_in(mut d: Db, base: str, mut s: CopySource, out: std.sync.Channe
 /// The same text that `sqlite3` writes with `.dump`, so either can read it.
 priv fn Db.lite_out(mut d: Db, ask: CopyAsk, mut s: Sink, out: std.sync.Channel<Note>, mut t: Teller) needs { Line } fails { Fault } {
     let e = d.engine
+    if !d.d1.is_empty() { d.d1[0].patient = true }
     s.put("PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\n")?
     let all = d.run("SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE sql IS NOT NULL AND ${LITE_OWN} ORDER BY rowid", [], 0)?
     let shadow: Vec<str> = []
@@ -193,6 +194,7 @@ priv fn Db.lite_out(mut d: Db, ask: CopyAsk, mut s: Sink, out: std.sync.Channel<
             t.next(out, name)
             // Generated columns fill themselves in.
             let c = d.run("SELECT name, pk FROM pragma_table_xinfo(${e.literal(name)}) WHERE hidden = 0 ORDER BY cid", [], 0)?
+            if c.rows.count() == 0 { fail Fault { text: "${name} was dropped while this was being backed up", hint: "Back it up again." } }
             let cols: Vec<str> = []
             let reads: Vec<str> = []
             for i in 0..c.rows.count() { cols.push(e.ident(c.rows.cell(i, 0))); reads.push("quote(${e.ident(c.rows.cell(i, 0))})") }
