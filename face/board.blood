@@ -503,7 +503,7 @@ priv fn Board.lead(mut b: Board, k: u64) {
         if t.from != k && t.to != k { continue }
         many += 1
         // Beyond a few dozen nobody can follow them anyway, and looking for a way around everything takes time.
-        out.push((i, if many <= 32 { free_way(b.g, t) } else { plain_way(b.g, t) }))
+        out.push((i, if many <= 24 { free_way(b.g, t) } else { plain_way(b.g, t) }))
     }
     b.loose = out
 }
