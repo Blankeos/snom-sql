@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""Makes the picture at the top of the README: scripts/collage [--ask] [--maps] [OUT.webp]
+"""Makes the picture at the top of the README: scripts/collage [--ask] [OUT.webp]
 
 Photographs the app off screen on made-up data, and lays the pictures out with art/collage/page.html.
 SNOM_BIN is the app to photograph and SNOM_ZIP its download; use the released ones, so the README shows what people get.
 --ask asks Claude Code for real and keeps its answer in art/collage/ask.png; without it the kept picture is used.
---maps adds the card for maps, and needs an app that has them. Needs Chrome and cwebp.
+Needs Chrome and cwebp.
 """
 import json, os, pathlib, re, shutil, sqlite3, subprocess, sys
 
 root = pathlib.Path(__file__).resolve().parent.parent
-maps = "--maps" in sys.argv
 names = [a for a in sys.argv[1:] if not a.startswith("--")]
 out = pathlib.Path(names[0]) if names else root / "docs/pictures/features.webp"
 binary = os.environ.get("SNOM_BIN", str(root / "dist/snom-sql.app/Contents/MacOS/snom-sql"))
@@ -43,7 +42,29 @@ def shop(path):
             db.execute("INSERT INTO baskets VALUES (?, ?, ?)", (1042 + i, f"2026-11-{3 + i:02d}", json.dumps(order)))
 
 
-def shoot(name, steps, size, shade="Light", theme="plain", places=False, **settings):
+# A shop as it looks once it has grown: each table with its own columns, and what they point at.
+GROWN = {
+    "customers": "id, name TEXT, email TEXT UNIQUE, joined DATE",
+    "addresses": "id, customer_id > customers, street TEXT, city TEXT, country CHAR(2)",
+    "suppliers": "id, name TEXT, country CHAR(2)",
+    "categories": "id, parent_id > categories, name TEXT",
+    "products": "id, supplier_id > suppliers, category_id > categories, sku TEXT UNIQUE, name TEXT, price NUMERIC",
+    "orders": "id, customer_id > customers, address_id > addresses, status TEXT, placed DATETIME, total NUMERIC",
+    "order_items": "id, order_id > orders, product_id > products, quantity INTEGER, price NUMERIC",
+    "payments": "id, order_id > orders, method TEXT, amount NUMERIC, paid DATETIME",
+    "shipments": "id, order_id > orders, carrier TEXT, tracking TEXT, sent DATETIME",
+    "reviews": "id, product_id > products, customer_id > customers, stars INTEGER, body TEXT",
+}
+
+
+def grown(path):
+    with sqlite3.connect(path) as db:
+        for name, cols in GROWN.items():
+            made = [f"{c.split(' > ')[0]} INTEGER REFERENCES {c.split(' > ')[1]}(id)" if ">" in c else "id INTEGER PRIMARY KEY" if c == "id" else c for c in cols.split(", ")]
+            db.execute(f"CREATE TABLE {name} ({', '.join(made)})")
+
+
+def shoot(name, steps, size, shade="Light", theme="plain", places=False, fill=shop, **settings):
     """One picture of the app, in a settings folder of its own."""
     d = work / name
     (d / "home").mkdir(parents=True)
@@ -51,7 +72,7 @@ def shoot(name, steps, size, shade="Light", theme="plain", places=False, **setti
     if places:
         subprocess.run([sys.executable, root / "scripts/places.py", path], check=True, stdout=subprocess.DEVNULL)
     else:
-        shop(path)
+        fill(path)
     title = "Places" if places else "Shop"
     (d / "home/connections.json").write_text(json.dumps([{"id": 1, "name": title, "engine": "Sqlite", "path": str(path), "stage": "Dev"}]))
     (d / "home/settings.json").write_text(json.dumps({"shade": shade, "theme": theme, **settings}))
@@ -81,8 +102,8 @@ if "--ask" in sys.argv:
     shoot("ask", ["key cmd+b", "key cmd+t", *typed(start), "key cmd+enter", "idle", "key cmd+j", "wait 200", "type top 10, without returned orders", "key enter", "wait 40000"],
           "720x560", helper={"kind": "Agent", "command": "npx -y @agentclientprotocol/claude-agent-acp"})
     shutil.copy(shots / "ask.png", root / "art/collage/ask.png")
-if maps:
-    shoot("map", [*table("districts"), "key cmd+k", "type map", "wait 100", "key enter", "idle", "wait 500", "click 757,621", "wait 200", "click 734,581", "wait 400"], "1000x640", places=True)
+shoot("diagram", ["key cmd+b", "key cmd+k", "type diagram", "wait 100", "key enter", "idle", "wait 300", "key cmd+f", "type orders", "key enter", "idle", "wait 300", "type 0", "idle", "wait 300"], "1200x720", fill=grown)
+shoot("map", [*table("districts"), "key cmd+k", "type map", "wait 100", "key enter", "idle", "wait 500", "click 757,621", "wait 200", "click 734,581", "wait 400"], "1000x640", places=True)
 
 
 # Every engine the app knows, in its own order, with its name and colour.
@@ -96,12 +117,9 @@ logos = "".join(f'<div><i style="--c:#{engines[k][1]};--m:url(logos/{f}.svg)"></
 fill = {
     "count": str(len(order)),
     "logos": f"{logos}<div><b>+{len(others)}</b>more</div>",
-    "others": ", ".join(others),
+    "others": ", ".join(n.replace(" ", "&nbsp;") for n in others),
     "size": f"{package.stat().st_size / 1e6:.1f} MB",
     "themes": "".join(f'<div style="background-image:url(shots/{t}-{s.lower()}.png)"></div>' for t, s in THEMES),
-    "map": '<section class="wide map"><h2>Maps</h2><p>PostGIS, GeoJSON and GeoPackage, drawn offline. Colour them by any column.</p><div class="shot"></div></section>' if maps else "",
-    "json_title": "JSON that folds" if maps else "JSON you can read",
-    "json_line": "Open only the part you need" if maps else "Laid out beside its row",
 }
 page = (root / "art/collage/page.html").read_text()
 for name, text in fill.items():
@@ -110,7 +128,8 @@ for name, text in fill.items():
 for folder in ("logos", "agents"):
     shutil.copytree(root / "art/collage" / folder, work / folder)
 shutil.copy(root / "art/collage/ask.png", shots / "ask.png")
-tall = 380 + 16 + 440 + 16 + (436 if maps else 0) + 366
+# The rows of the page, and the space between them.
+tall = 387 + 710 + 420 + 440 + 380 + 4 * 16
 picture = work / "page.png"
 subprocess.run([chrome, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--allow-file-access-from-files", "--force-device-scale-factor=2", "--default-background-color=00000000",
                 f"--user-data-dir={work / 'chrome'}", f"--window-size=1000,{tall}", f"--screenshot={picture}", (work / "page.html").as_uri()], check=True, capture_output=True, timeout=60)

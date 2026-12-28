@@ -15,7 +15,10 @@
   .logos div { height: 100px; border-radius: 14px; background: #fff; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; font-size: 16px; line-height: 1; color: #2B343E }
   .logos i { width: 36px; height: 36px; background: var(--c); -webkit-mask: var(--m) center / contain no-repeat }
   .logos b { font: 600 32px/36px system-ui, "SF Pro Display", sans-serif; color: #12181F }
-  .others { margin-top: 18px; font-size: 17px }
+  .others { margin-top: 18px; font-size: 17px; height: 46px; text-wrap: balance }
+
+  .diagram { height: 710px }
+  .diagram .shot { left: 30px; top: 118px; right: 30px; bottom: 0; border-radius: 12px 12px 0 0; background-image: url(shots/diagram.png); background-size: 1567px; background-position: -313px -66px }
 
   .map { height: 420px }
   .map .shot { left: 330px; top: 28px; right: 0; bottom: 0; border-radius: 12px 0 0 0; background-image: url(shots/map.png); background-size: 892px; background-position: -222px -36px }
@@ -44,8 +47,9 @@
     <div class="logos">{{logos}}</div>
     <p class="others">{{others}}</p>
   </section>
-  {{map}}
-  <section class="json"><h2>{{json_title}}</h2><p>{{json_line}}</p><div class="shot"></div></section>
+  <section class="wide diagram"><h2>See how it all connects</h2><p>Every table and its keys, laid out for you. Drag, narrow it down, export.</p><div class="shot"></div></section>
+  <section class="wide map"><h2>Maps</h2><p>PostGIS, GeoJSON and GeoPackage, drawn offline. Colour them by any column.</p><div class="shot"></div></section>
+  <section class="json"><h2>JSON that folds</h2><p>Open only the part you need</p><div class="shot"></div></section>
   <section class="ask"><h2>Ask the AI you already have</h2><p>It suggests. You accept. It never runs anything.</p>
     <div class="agents"><span><img src="agents/claude.svg" height="26">Claude Code</span><span><img src="agents/openai.svg" height="46" class="roomy">Codex</span><span><img src="agents/opencode.svg" height="24">OpenCode</span><span><img src="agents/acp.svg" height="17">Any ACP agent</span></div><div class="shot"></div></section>
   <div class="stack">
