@@ -169,9 +169,11 @@ pub fn graph_of(shapes: Vec<Shape>, schema: Option<str>, open: Set<str>) -> Grap
             let there = shape_key(Thing { schema: b.schema.clone(), name: b.table.clone() })
             // SQLite does not mind how a name is capitalised.
             let to = at.get(there) ?? loose.get(std.text.ascii_lower_str(there)) ?? g.cards.len()
+            // A key is a key, also when the table it points at is not in view.
+            for c in g.cards[k].places(b.cols) { g.cards[k].lines[c].points = true }
             if to == g.cards.len() { continue }
             let t = Tie { from: k, to, cols: g.cards[k].places(b.cols), to_cols: g.cards[to].places(b.to_cols), name: b.name.clone() }
-            for c in t.cols { g.cards[k].lines[c].points = true; if g.cards[k].lines[c].nullable && !g.cards[k].lines[c].key { t.maybe = true } }
+            for c in t.cols { if g.cards[k].lines[c].nullable && !g.cards[k].lines[c].key { t.maybe = true } }
             for c in t.to_cols { g.cards[to].lines[c].pointed = true }
             t.one = unique_on(s, b.cols)
             g.ties.push(t)

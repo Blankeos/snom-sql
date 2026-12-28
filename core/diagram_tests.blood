@@ -161,6 +161,8 @@ test "one schema alone, and links between several" {
     assert g.schemas == 2 && g.ties.len() == 2
     let one = graph_of(all, .Some("sales"), Set.new())
     assert one.cards.len() == 2 && one.ties.len() == 1
+    // The key to the other schema is still a key.
+    assert one.cards[1].thing.name == "orders" && one.cards[1].lines[1].points
 }
 
 test "views stay out, and names may differ in their capitals" {
@@ -182,6 +184,15 @@ test "tables without links stand at the side, by name" {
     let far: f64 = 0.0
     for c in g.cards { if c.thing.name != "settings" { far = far.max(c.x + c.w) } }
     for c in g.cards { if c.thing.name == "settings" { assert c.x > far } }
+}
+
+test "a few tables without links make one column" {
+    let all = store_tables()
+    for n in ["x1", "x2"] { all.push(table_of("", n, ["a"])) }
+    let (g, _) = laid(all)
+    let xs: Vec<f64> = []
+    for c in g.cards { if c.thing.name.starts_with("x") || c.thing.name == "settings" { xs.push(c.x) } }
+    assert xs.len() == 3 && xs[0] == xs[1] && xs[1] == xs[2]
 }
 
 test "a dragged card keeps its place, and links go around it" {
