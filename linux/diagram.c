@@ -21,6 +21,9 @@ static uint32_t whole(Marks *m) {
 static double number(Marks *m) { uint32_t n = whole(m); float f; memcpy(&f, &n, 4); if (!isfinite(f)) { m->bad = 1; return 0; } return f; }
 static uint8_t byte_of(Marks *m) { if (m->p >= m->end) { m->bad = 1; return 0; } return *m->p++; }
 
+// `hypot` would need a newer system than the rest of the app does.
+static double length(double x, double y) { return sqrt(x * x + y * y); }
+
 // How much of a pixel is covered, from 0 to 1, by ink on top of what is there.
 static void blend(Paper *g, int x, int y, double part, uint32_t c) {
     if (x < 0 || y < 0 || x >= g->w || y >= g->h || part <= 0) return;
@@ -37,7 +40,7 @@ static void box(Paper *g, double x, double y, double w, double h, double round, 
     int x1 = within(ceil(x + w) + 1, g->w), y1 = within(ceil(y + h) + 1, g->h);
     for (int j = within(floor(y) - 1, g->h); j < y1; j++) for (int i = within(floor(x) - 1, g->w); i < x1; i++) {
         double dx = fabs(i + 0.5 - cx) - w / 2 + round, dy = fabs(j + 0.5 - cy) - h / 2 + round;
-        double far = hypot(fmax(dx, 0), fmax(dy, 0)) + fmin(fmax(dx, dy), 0) - round;
+        double far = length(fmax(dx, 0), fmax(dy, 0)) + fmin(fmax(dx, dy), 0) - round;
         blend(g, i, j, 0.5 - far, c);
     }
 }
@@ -46,7 +49,7 @@ static void box(Paper *g, double x, double y, double w, double h, double round, 
 static double cover(const double a[2], const double b[2], double half, double x, double y) {
     double dx = b[0] - a[0], dy = b[1] - a[1], len = dx * dx + dy * dy, px = x - a[0], py = y - a[1];
     double t = len > 0 ? fmin(fmax((px * dx + py * dy) / len, 0), 1) : 0;
-    return fmin(fmax(half + 0.5 - hypot(px - t * dx, py - t * dy), 0), 1);
+    return fmin(fmax(half + 0.5 - length(px - t * dx, py - t * dy), 0), 1);
 }
 
 // From `a` to `b`. `was` is where the line came from before `a`: what it covered there is not covered twice.

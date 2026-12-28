@@ -15,7 +15,7 @@ A system counts as working once the real app ran on it. Here is what ran where, 
 | PostgreSQL: TLS, refused certificates, SSH tunnel | yes | yes | not tried | no |
 | Passwords | Keychain | Secret Service (gnome-keyring) | not tried | no |
 | DuckDB, `pg_dump` and back | yes | yes | not tried | no |
-| Size of the download | 5.5 MB | 7.8 MB | 8.1 MB | |
+| Size of the download | 5.9 MB | 8.5 MB | 8.9 MB | |
 
 ¹ An emulated Intel processor that also had to draw in software. Four at once ran out of time, alone they pass.
 

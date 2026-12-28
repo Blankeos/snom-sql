@@ -35,6 +35,11 @@ jobs:
       - uses: ./.github/actions/install-blood
       - run: blood test
       - run: scripts/package-linux.sh
+      - name: Nothing newer than glibc 2.34
+        run: |
+          newest=$(objdump -T dist/*/snom-sql dist/*/lib/* | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)
+          echo "$newest"
+          [ "$(printf '%s\nGLIBC_2.34\n' "$newest" | sort -V | tail -1)" = GLIBC_2.34 ]
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.runner }}
