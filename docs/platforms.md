@@ -9,7 +9,7 @@ A system counts as working once the real app ran on it. Here is what ran where, 
 | `scripts/e2e` | 61 of 61 | 61 of 61 | 61 of 61 ¹ | not run |
 | A real window: drawing, clicks | yes | Wayland and X11 | X11 | no |
 | Typing and running a query | yes | yes | yes | no |
-| A diagram as a PNG | yes | yes | not tried | no |
+| A diagram as a PNG | yes | yes | yes | no |
 | Clipboard, dark mode, 2× | yes | yes | not tried | no |
 | SQLite | yes | yes | yes | no |
 | PostgreSQL: TLS, refused certificates, SSH tunnel | yes | yes | not tried | no |
