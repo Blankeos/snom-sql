@@ -502,12 +502,42 @@ def d1_chooses():
 
 
 def d1_refusals():
-    for mood, words in {"busy": "too many", "down": "", "big": "too much"}.items():
+    for mood, words in {"busy": "too many", "down": "502", "big": "too much"}.items():
         s = cloud()
         s.mood = mood
         said = Desk(f"d1_api_{mood}").play(*run("select 1"), "say", open=[s.url()])
-        why = (said[0].split("fault=") + said[0].split("error=") + [""])[1].lower()
-        assert why and "html" not in why and words in why, (mood, said)
+        why = re.split("fault=|error=", said[0].lower())[1:]
+        assert why and "html" not in why[0] and words in why[0], (mood, said)
+
+
+def d1_copies():
+    """Backed up and restored through the window. A limit reached halfway is waited out."""
+    s = cloud()
+    s.busy_at = 5
+    d = Desk("d1_copies")
+    said = d.play("menu 8", "wait 200", "key cmd+enter", "idle", "wait 60", "say", open=[s.url()])
+    assert "copied=" in said[0] and s.busy_at == 0, said
+    made = [f for f in d.home.glob("*.sql")]
+    assert len(made) == 1, list(d.home.iterdir())
+    s.busy_at = len(s.calls) + 9
+    said = d.play(f"drop {made[0]}", "idle", "wait 200", "shot restore", "key cmd+enter", "idle", "wait 60", "say", open=[s.url(LOGS)])
+    assert "copied=" in said[0] and s.busy_at == 0, said
+    for name in ("customers", "orders", "order_items", "products"):
+        assert s.rows(f"select * from {name}") == s.bases[LOGS].db.execute(f"select * from {name}").fetchall(), name
+
+
+def d1_tools():
+    """The list while typing, a file of every row, and an agent that is told names and never the account or the token."""
+    s = cloud()
+    d = Desk("d1_tools")
+    (d.home / "settings.json").write_text(json.dumps({"helper": {"kind": "Agent", "command": f"python3 {root}/scripts/fake/agent.py fine {d.dir}/agent.log", "base": "", "model": ""}}))
+    said = d.play(*spell("select * from "), "say", "key esc", *table("orders"), "key shift+cmd+e", "wait 80", "key cmd+enter", "idle", "wait 200",
+                  "key cmd+t", "key cmd+j", "wait 60", "type newest orders", "key enter", "idle", "wait 1500", "say", open=[s.url()])
+    assert "hints" in said[0] and "orders" in said[0], said
+    made = list(d.home.glob("*.csv"))
+    assert len(made) == 1 and len(list(csv.reader(made[0].open(newline="")))) == 5001, made
+    log = (d.dir / "agent.log").read_text()
+    assert "ask=" in said[1] and "customer_id" in log and "SQLite" in log and "0123456789abcdef" not in log and "pretend-token" not in log, said
 
 
 def d1_project():
@@ -543,7 +573,7 @@ def try_one(case):
 
 cases = [edit_waits, edit_saves, edit_undone, delete_row, failed_batch, drop_asks, drop_agreed, wide_delete_asks, production_asks, read_only,
          paging, mistakes, several, imports, backs_up, restores, plain_sql_is_no_backup, exports, exports_excel, excel_from_a_query, export_stops, structure, comes_back, keeps_no_password, asks_an_agent, switches, long_list, list_opens, list_taken, list_stays_away, closed_port, broken_file, shapes_index, map_file_opens, newer_told, newer_quiet, newer_off,
-         d1_browses, d1_saves, d1_saves_all_or_none, d1_read_only, d1_reader, d1_big_numbers, d1_chooses, d1_refusals, d1_project]
+         d1_browses, d1_saves, d1_saves_all_or_none, d1_read_only, d1_reader, d1_big_numbers, d1_chooses, d1_refusals, d1_copies, d1_tools, d1_project]
 if len(sys.argv) > 1:
     cases = [c for c in cases if c.__name__ in sys.argv[1:]]
 with ThreadPoolExecutor(4) as pool:

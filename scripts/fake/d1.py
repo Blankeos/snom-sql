@@ -3,7 +3,7 @@
 
 It keeps each database in SQLite and answers like the real one: a batch is one transaction, numbers pass through a
 double, blobs are lists, and what D1 forbids is forbidden. `calls` holds every request, for tests to look at."""
-import hashlib, json, math, re, sqlite3, sys, threading, time
+import hashlib, json, math, re, sqlite3, sys, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -170,6 +170,9 @@ class Api(BaseHTTPRequestHandler):
         try:
             if s.mood == "slow" and self.path.endswith("/raw"):
                 time.sleep(3)
+            if s.busy_at and len(s.calls) >= s.busy_at:
+                s.busy_at = 0
+                raise Refused(429, 10429, "Rate limited. Please wait and consider throttling your request speed", retry_after="1")
             if s.mood == "busy":
                 raise Refused(429, 10429, "Rate limited. Please wait and consider throttling your request speed", retry_after="42")
             if s.mood == "down":
@@ -180,7 +183,7 @@ class Api(BaseHTTPRequestHandler):
         except Refused as e:
             self.give(e.status, {"errors": [{"code": e.code, "message": e.message}], "messages": [], "success": False, "result": None}, **e.more)
 
-    do_GET = do_POST = do_PUT = handle_all
+    do_GET = do_POST = do_PUT = do_DELETE = handle_all
 
     def fine(self, result, status=200, **more):
         self.give(status, {"errors": [], "messages": [], "success": True, "result": result, **more})
@@ -199,6 +202,12 @@ class Api(BaseHTTPRequestHandler):
         token = (self.headers.get("Authorization") or "").removeprefix("Bearer ")
         if token not in (WHOLE, READER) or parts[3] != ACCOUNT:
             raise Refused(401 if token not in (WHOLE, READER) else 403, 10000, "Authentication error")
+        if len(parts) == 6 and self.command == "POST":
+            if token == READER:
+                raise Refused(403, 10000, "Authentication error")
+            name, new = json.loads(raw)["name"], str(uuid.uuid4())
+            s.bases[new] = Base(name)
+            return self.fine({"uuid": new, "name": name, "version": "production"})
         if len(parts) == 6:
             q = {k: v[0] for k, v in parse_qs(url.query).items()}
             page, per = int(q.get("page", 1)), min(int(q.get("per_page", 1000)), s.page)
@@ -208,6 +217,9 @@ class Api(BaseHTTPRequestHandler):
         base = s.bases.get(parts[6])
         if not base:
             raise Refused(404, 7404, f"The database {parts[6]} could not be found")
+        if len(parts) == 7 and self.command == "DELETE":
+            del s.bases[parts[6]]
+            return self.fine(None)
         if len(parts) == 7:
             return self.fine({"uuid": parts[6], "name": base.name, "version": "production", "num_tables": 1, "file_size": 4096})
         body = json.loads(raw)
@@ -246,7 +258,7 @@ def d1(port=0, more=0):
     """Starts one on a thread. `more` adds databases that hold nothing, so that lists have pages."""
     s = ThreadingHTTPServer(("127.0.0.1", port), Api)
     s.daemon_threads = True
-    s.calls, s.files, s.mood, s.page = [], {}, "", 1000
+    s.calls, s.files, s.mood, s.page, s.busy_at = [], {}, "", 1000, 0
     s.bases = {SHOP: Base("shop"), LOGS: Base("logs")}
     for i in range(more):
         s.bases[f"cccccccc-bbbb-4ccc-8ddd-{i:012d}"] = Base(f"more-{i:03d}")
